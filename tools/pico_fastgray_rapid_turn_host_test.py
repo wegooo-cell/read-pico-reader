@@ -53,6 +53,7 @@ enum { E0470_TURN_RTL = 0, E0470_TURN_LTR = 1 };
 #define READER_RAPID_TURN 1
 #define READER_RAPID_GAP_MS 500
 #define READER_RAPID_SETTLE_MS 700
+#define READER_RAPID_SAVE_MAX_TURNS 48
 #define READER_TICKET_DAY_MS UINT64_C(86400000)
 
 #define W 1216
@@ -103,6 +104,7 @@ static int test_effect = 3, test_full_pages = 0, test_images = 0;
 static bool test_low_ghost, test_immersive, test_touch_pending, test_fail_push, test_draw_locked, test_rapid_enabled = true;
 static int test_push_calls, test_water_calls, test_dc_calls, test_footer_commits, test_white_pushes;
 static int test_saves;
+static int64_t test_load_ms, test_paint_ms;
 static EpdRect test_areas[16];
 static int test_modes[16];
 static const EpdWaveform *test_waves[16];
@@ -139,7 +141,7 @@ static void invalidate_prep(void) {}
 static void app_font_activate_reading(void) {}
 static void app_font_activate_system(void) {}
 static void copy_text(char *d, size_t n, const char *s) { snprintf(d, n, "%s", s); }
-static bool load_chapter(app_ctx_t *ctx, size_t ch, size_t off, bool last) { (void)ctx; (void)off; (void)last; s_chapter = ch; s_page = 0; return true; }
+static bool load_chapter(app_ctx_t *ctx, size_t ch, size_t off, bool last) { (void)ctx; (void)off; test_now_ms += test_load_ms; s_chapter = ch; s_page = last ? 9 : 0; return true; }
 static void skip_hidden_image_pages(app_ctx_t *ctx, int dir) { (void)ctx; (void)dir; }
 static size_t current_toc_position(void) { return s_chapter; }
 static int book_toc_open(size_t pos) { return (int)pos; }
@@ -233,6 +235,7 @@ static app_redraw_t paint_reading(app_ctx_t *ctx, enum EpdDrawMode mode) {
     s_reader_turn_pending = false;
     s_rapid_turn_pending = false;
     s_reader_image_refresh_pending = test_images > 0;
+    test_now_ms += test_paint_ms;
     fill_kept_page(s_page);
     memcpy(ctx->fb, kept_fb, FB_BYTES);
     s_area = reader_area();
@@ -241,7 +244,7 @@ static app_redraw_t paint_reading(app_ctx_t *ctx, enum EpdDrawMode mode) {
 }
 '''
 
-for name in ('set_reader_view', 'present', 'reader_turn_chrome', 'turn_page', 'reader_rapid_settle_tick', 'before_lock'):
+for name in ('set_reader_view', 'present', 'reader_turn_chrome', 'reader_dc_recover_count', 'turn_page', 'reader_rapid_settle_tick', 'before_lock'):
     unit += function(name, BOOK) + '\n'
 
 unit += r'''
@@ -286,6 +289,7 @@ static void reset_test(void) {
     test_touch_pending = false;
     test_fail_push = false;
     test_now_ms = 10000;
+    test_load_ms = test_paint_ms = 0;
     reader_rapid_reset();
     test_push_calls = test_water_calls = test_dc_calls = test_footer_commits = test_white_pushes = test_saves = 0;
 }
@@ -448,16 +452,49 @@ int main(void) {
     assert(!s_rapid_turn_pending && !s_rapid_settle_due && !s_rapid_cleanup_due);
     assert(test_push_calls == 1 && test_waves[0] == &E0470_FULL_WAVEFORM && test_modes[0] == MODE_GC16);
 
-    // 6B. 低残影 15 页 DC 恢复：不进入快翻 DU，执行轻量 DC 恢复并清理状态。
+    // 6B. 低残影 DC 恢复只数整屏推白：快翻中间页不计数、连翻途中不插入整屏压黑；
+    //     停手定稿计一次；第 15 次落在慢翻时执行轻量 DC 恢复并清理快翻状态。
+    reset_test();
+    test_low_ghost = true;
+    drive_turn(&ctx, 1, 1000);  // slow: count 1
+    for (int i = 0; i < 20; ++i) {
+        if (s_page + 1 >= book_layout_page_count()) s_page = 0;
+        test_push_calls = 0;
+        drive_turn(&ctx, 1, 100);
+        assert(test_push_calls == 1 && test_waves[0] == &E0470_FOLLOW_WAVEFORM && test_modes[0] == MODE_DU);
+    }
+    assert(test_dc_calls == 0 && s_dc_recover_pages == 1 && !s_reader_dc_recover && s_rapid_settle_due);
+    advance_ms(&ctx, READER_RAPID_SETTLE_MS);
+    settle = reader_rapid_settle_tick(&ctx);
+    assert(settle == APP_REDRAW_AREA && present(&ctx, settle));
+    assert(test_dc_calls == 0 && s_dc_recover_pages == 2);
+    // 计数到 14 时快翻仍走 DU，不触发 DC。
     reset_test();
     test_low_ghost = true;
     drive_turn(&ctx, 1, 1000);
-    drive_turn(&ctx, 1, 100);
-    assert(s_rapid_settle_due);
     s_dc_recover_pages = 14;
-    test_dc_calls = 0;
+    test_push_calls = 0;
     drive_turn(&ctx, 1, 100);
-    assert(test_dc_calls == 1 && !s_rapid_settle_due && !s_rapid_turn_pending && !s_rapid_cleanup_due);
+    assert(test_dc_calls == 0 && test_push_calls == 1 && test_modes[0] == MODE_DU && s_rapid_settle_due);
+    assert(s_dc_recover_pages == 14);
+    // 定稿前先慢翻：第 15 次推白落在这次慢翻上，执行 DC 恢复并清掉快翻状态。
+    drive_turn(&ctx, 1, 600);
+    assert(test_dc_calls == 1 && s_dc_recover_pages == 0 && !s_reader_dc_recover);
+    assert(!s_rapid_settle_due && !s_rapid_turn_pending && !s_rapid_cleanup_due);
+    // 第 15 次落在停手定稿：由 DC 恢复代替灰阶定稿，并合并欠下的周期清理。
+    reset_test();
+    test_low_ghost = true;
+    test_full_pages = 2;
+    drive_turn(&ctx, 1, 1000);
+    drive_turn(&ctx, 1, 100);   // rapid, cleanup deferred
+    assert(s_rapid_cleanup_due && s_rapid_settle_due);
+    s_dc_recover_pages = 14;
+    advance_ms(&ctx, READER_RAPID_SETTLE_MS);
+    test_push_calls = test_dc_calls = test_footer_commits = 0;
+    settle = reader_rapid_settle_tick(&ctx);
+    assert(settle == APP_REDRAW_AREA && present(&ctx, settle));
+    assert(test_dc_calls == 1 && test_push_calls == 0 && test_footer_commits == 1);
+    assert(!s_reader_dc_recover && !s_reader_cleanup && !s_rapid_settle_due && !s_rapid_cleanup_due);
 
     // 6C. 快翻 DU 推屏失败不会把 s_rapid_settle_due 卡死为 true。
     reset_test();
@@ -489,7 +526,64 @@ int main(void) {
     set_reader_view(TOC);
     assert(!s_rapid_settle_due && !s_rapid_cleanup_due && !s_rapid_turn_pending && s_turn_done_ms == -1000000);
 
-    puts("PASS: Pico fast-gray rapid BW turns, body-only threshold, 700ms idle settle, cleanup coalescing and cancellation boundaries");
+    // 6E. 跨章同步冷加载：间隔按加载完成后的实际时间计算，超过 500 ms 直接出灰阶，不推黑白 DU、不挂定稿。
+    for (int dir = 1; dir >= -1; dir -= 2) {
+        reset_test();
+        s_chapter = dir > 0 ? 0 : 1;
+        s_page = dir > 0 ? 8 : 1;
+        drive_turn(&ctx, dir, 1000);  // slow, now on the chapter edge
+        assert(s_page == (dir > 0 ? 9u : 0u));
+        test_load_ms = 800;
+        test_push_calls = 0;
+        drive_turn(&ctx, dir, 100);   // crosses chapter with an 800 ms cold load
+        assert(s_chapter == (dir > 0 ? 1u : 0u));
+        assert(test_push_calls == 1 && test_waves[0] == &gray8_turn_waveform && test_modes[0] == MODE_GL16 && test_full_flags[0]);
+        assert(!s_rapid_settle_due && test_footer_commits >= 1);
+    }
+    // 预加载命中但新章首页未预绘：加载+保存 260 ms、渲染 260 ms，推屏前已超过 500 ms，也直接出灰阶。
+    reset_test();
+    s_page = 8;
+    drive_turn(&ctx, 1, 1000);
+    test_load_ms = 260;
+    test_paint_ms = 260;
+    test_push_calls = 0;
+    drive_turn(&ctx, 1, 100);
+    assert(s_chapter == 1 && test_push_calls == 1 && test_waves[0] == &gray8_turn_waveform && test_modes[0] == MODE_GL16);
+    assert(!s_rapid_settle_due);
+    // 预加载命中（加载很快）时跨章仍保持快翻。
+    reset_test();
+    s_page = 8;
+    drive_turn(&ctx, 1, 1000);
+    test_load_ms = 50;
+    test_push_calls = 0;
+    drive_turn(&ctx, 1, 100);
+    assert(s_chapter == 1 && test_push_calls == 1 && test_waves[0] == &E0470_FOLLOW_WAVEFORM && test_modes[0] == MODE_DU);
+    assert(s_rapid_settle_due);
+
+    // 6F. 连翻推迟到期的进度保存：中间页不写、计数继续累加；达到上限才在连翻中写一次；之后的慢翻照常保存。
+    reset_test();
+    drive_turn(&ctx, 1, 1000);
+    s_unsaved = 8;
+    s_save_due = true;
+    s_save_due_turns = 8;
+    test_push_calls = 0;
+    drive_turn(&ctx, 1, 100);
+    assert(test_saves == 0 && s_save_due && s_save_due_turns == 9);
+    assert(test_push_calls == 1 && test_waves[0] == &E0470_FOLLOW_WAVEFORM && test_modes[0] == MODE_DU);
+    s_save_due_turns = READER_RAPID_SAVE_MAX_TURNS;
+    if (s_page + 1 >= book_layout_page_count()) s_page = 0;
+    test_push_calls = 0;
+    drive_turn(&ctx, 1, 100);
+    assert(test_saves == 1 && test_push_calls == 1 && test_modes[0] == MODE_DU);
+    s_unsaved = 8;
+    s_save_due = true;
+    s_save_due_turns = 8;
+    if (s_page + 1 >= book_layout_page_count()) s_page = 0;
+    test_push_calls = 0;
+    drive_turn(&ctx, 1, 1000);
+    assert(test_saves == 2 && test_push_calls == 1 && test_waves[0] == &gray8_turn_waveform);
+
+    puts("PASS: Pico fast-gray rapid BW turns, body-only threshold, 700ms idle settle, cleanup coalescing, rapid-exempt DC counting, cold cross-chapter gap, deferred rapid saves and cancellation boundaries");
     return 0;
 }
 '''

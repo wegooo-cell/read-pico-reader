@@ -63,6 +63,7 @@ static bool s_reader_fullscreen,s_clear_confirm,s_reader_text_frame,s_reader_tur
 static bool s_water_turn_pending,s_reader_cleanup,draw_locked,load_failed;
 #define READER_RAPID_TURN 1
 #define READER_RAPID_GAP_MS 500
+#define READER_RAPID_SAVE_MAX_TURNS 48
 static bool s_rapid_turn_pending __attribute__((unused)),s_rapid_settle_due __attribute__((unused)),s_rapid_cleanup_due __attribute__((unused)),s_rapid_settle_pending __attribute__((unused));
 static int64_t s_turn_done_ms __attribute__((unused))=-1000000;
 static int s_water_turn_dir;
@@ -152,7 +153,10 @@ unit+='static bool s_rc_auto_turning,s_rc_auto_waiting;\nstatic reader_auto_cloc
 unit += function('ticket_count_turn',ROOT/'main/apps/book_ticket_reader.inc')+'\n'
 unit += function('apply_reader_indent', BOOK) + '\n'
 for name in ('reader_zoom_reset', 'app_book_request_open', 'app_book_request_open_from_home', 'app_book_request_resume',
-             'toggle_reader_fullscreen', 'apply_reader_option', 'reader_turn_chrome', 'turn_page'):
+             'toggle_reader_fullscreen', 'apply_reader_option', 'reader_turn_chrome', 'reader_dc_recover_count', 'turn_page'):
+    # 低残影 DC 计数辅助只在 Pico 翻页里存在。/ The low-ghost DC counter helper exists only in the Pico turn path.
+    if name == 'reader_dc_recover_count' and 'static void reader_dc_recover_count(' not in BOOK.read_text():
+        continue
     unit += function(name, BOOK) + '\n'
 unit += r'''
 #define UI_LOCK_WIDTH 684

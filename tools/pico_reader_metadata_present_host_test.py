@@ -36,6 +36,7 @@ enum {READER_PANEL_TOUCH_SETTINGS=80,READER_PANEL_TOUCH_MORE,BULK};
 enum {EPD_ROT_PORTRAIT=1,EPD_ROT_INVERTED_LANDSCAPE,EPD_ROT_INVERTED_PORTRAIT};
 static bool s_rc_full_was_visible,s_shelf_key_paint_pending,s_txt_opening,s_chapter_display_pending;
 #define READER_RAPID_SETTLE_MS 700
+#define READER_RAPID_SAVE_MAX_TURNS 48
 static bool s_rapid_turn_pending,s_rapid_settle_due,s_rapid_cleanup_due,s_rapid_settle_pending;
 static int64_t s_turn_done_ms=-1000000;
 #define reader_rapid_threshold_body(fb,area) ((void)(fb),(void)(area))

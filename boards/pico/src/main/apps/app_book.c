@@ -597,6 +597,7 @@ static uint8_t s_save_due_turns;
 #endif
 #define READER_RAPID_GAP_MS 500
 #define READER_RAPID_SETTLE_MS 700
+#define READER_RAPID_SAVE_MAX_TURNS 48
 static bool s_rapid_turn_pending, s_rapid_settle_due, s_rapid_cleanup_due, s_rapid_settle_pending;
 static int64_t s_turn_done_ms = -1000000;
 
@@ -7657,11 +7658,16 @@ static bool reader_turn_chrome(app_ctx_t *ctx) {
     if(changed){invalidate_prep();s_reader_text_frame=false;}
     return changed;
 }
+// 记一次整屏推白；低残影模式累计 15 次后挂起 DC 恢复，关闭低残影时清零。
+// Count one whole-panel white push; low-ghost mode arms DC recovery at 15, and disabling it resets.
+static void reader_dc_recover_count(void) {
+    if (!app_settings_low_ghost()) { s_dc_recover_pages = 0; return; }
+    if (++s_dc_recover_pages >= 15) { s_dc_recover_pages = 0; s_reader_dc_recover = true; }
+}
 static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if(!s_rc_auto_turning)rc_pause_auto();
     if (!s_text || s_clear_confirm) return APP_REDRAW_NONE;
     reader_zoom_reset();
-    const bool rapid_gap = ctx->now_ms - s_turn_done_ms < READER_RAPID_GAP_MS;
     s_rapid_settle_pending = false;
 #ifdef KIIKO_TURN_TIMING
     tt_begin(dir);
@@ -7708,17 +7714,10 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     else s_turns = 0;
     s_reader_cleanup = full_pages > 0 && s_turns >= full_pages;
     if (s_reader_cleanup) s_turns = 0;
-    // 低残影模式每 15 页做一次 DC 恢复，抵消整屏推白累积的电荷。
-    // Low-ghost mode runs a DC recovery every 15 turns to offset the charge accumulated by the
-    // whole-screen white push.
-    if (app_settings_low_ghost()) {
-        if (++s_dc_recover_pages >= 15) { s_dc_recover_pages = 0; s_reader_dc_recover = true; }
-    } else {
-        s_dc_recover_pages = 0;
-    }
     if (s_unsaved < 8) ++s_unsaved;
+    bool save_now = false;
     if (s_unsaved >= 8 && !s_save_failed) {
-        if (s_save_due && s_save_due_turns >= 8) TT_SPAN(save, save_progress());
+        if (s_save_due && s_save_due_turns >= 8) save_now = true;
         else {
             s_save_due = true;
             if (s_save_due_turns < UINT8_MAX) ++s_save_due_turns;
@@ -7728,6 +7727,11 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     // 预渲染未命中时也使用 GL16；到达设定页数后在本次翻页整屏全刷。
     // A cache miss still uses GL16; the selected turn count triggers a full-screen refresh on this turn.
     app_redraw_t redraw = paint_reading(ctx, MODE_GL16);
+    // 快翻间隔按推屏前的实际时间计算，包含章节/分段加载、保存与未预绘页的渲染：
+    // 用户已经等过这些时间，就不能再推黑白中间页、再等一次定稿。
+    // Measure the rapid gap just before the push, including chapter/part loads, saves and cold page
+    // rendering: once the user has already waited that long, skip the BW frame and second settle.
+    const bool rapid_gap = esp_timer_get_time() / 1000 - s_turn_done_ms < READER_RAPID_GAP_MS;
     s_reader_turn_pending = !chrome_changed && redraw == APP_REDRAW_AREA && from_text_frame &&
         book_layout_page_image_count(s_page) == 0 && !app_settings_book_background_path()[0];
     s_water_turn_pending = !chrome_changed && redraw == APP_REDRAW_AREA && !s_reader_cleanup &&
@@ -7736,7 +7740,22 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     s_water_turn_dir = dir > 0 ? E0470_TURN_RTL : E0470_TURN_LTR;
     const uint8_t turn_fx = app_settings_reader_turn_effect();
     const bool rapid = READER_RAPID_TURN && s_reader_turn_pending && rapid_gap &&
-        app_settings_reader_rapid_turn() && (turn_fx == 0 || turn_fx == 3) && !s_reader_dc_recover;
+        app_settings_reader_rapid_turn() && (turn_fx == 0 || turn_fx == 3);
+    // 低残影模式每 15 次整屏推白做一次 DC 恢复，抵消推白累积的电荷。快翻中间页只推 8 帧
+    // 跟随 DU、没有推白，不计数，避免连翻途中插入整屏压黑；停手定稿另计一次。
+    // Low-ghost mode runs a DC recovery every 15 whole-panel white pushes to offset their charge.
+    // Rapid middle frames are 8-frame follow DU without a white push, so they do not count and
+    // never interrupt a burst with the full-panel dark drive; the idle settle counts once.
+    if (!rapid) reader_dc_recover_count();
+    // 连翻中间页推迟到期的进度保存，停手后由空闲保存写入；连翻过长时仍按上限写一次。
+    // 保存放在快翻判断之后，耗时不计入间隔，避免连翻途中被打断成灰阶整页。
+    // Rapid middle frames defer a due progress save to the idle save after the burst, with a cap
+    // for very long bursts. Saving after the rapid decision keeps its time out of the gap, so it
+    // never breaks a burst into a gray full-page turn.
+    if (save_now) {
+        if (rapid && s_save_due_turns < READER_RAPID_SAVE_MAX_TURNS) ++s_save_due_turns;
+        else TT_SPAN(save, save_progress());
+    }
     s_rapid_turn_pending = rapid && !s_reader_cleanup;
     if (rapid && s_reader_cleanup) {
         // 快翻中不插周期清理，留到停手定稿时合并执行。
@@ -10363,6 +10382,10 @@ static app_redraw_t reader_rapid_settle_tick(app_ctx_t* ctx) {
     const app_redraw_t settle = paint_reading(ctx, MODE_GL16);
     s_reader_cleanup = s_rapid_cleanup_due;
     s_rapid_cleanup_due = false;
+    // 定稿是一次整屏灰阶推白，计入低残影 DC 计数；到点时由 DC 恢复代替本次定稿（其末尾含 GC16）。
+    // The settle is one whole-panel gray push and counts toward low-ghost DC; when due, the DC
+    // recovery (ending in GC16) replaces this settle.
+    if (settle == APP_REDRAW_AREA) reader_dc_recover_count();
     s_rapid_settle_pending = settle == APP_REDRAW_AREA;
     s_reader_turn_pending = !s_reader_cleanup && settle == APP_REDRAW_AREA &&
         book_layout_page_image_count(s_page) == 0 && !app_settings_book_background_path()[0];
