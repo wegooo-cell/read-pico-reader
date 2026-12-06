@@ -236,7 +236,7 @@ static const ui_locale_pair_t s_pairs[] = {
     {"传输完成后，新内容会自动出现在书架或字体列表。","New content appears on the shelf or in the font list after upload."},
     {"传输未完成，请检查网络后重试","Transfer incomplete. Check network and retry"},
     {"传输正在结束，请稍后再试","Transfer is stopping. Retry shortly"},
-    {"作者与进度 · 每页 4 本","Author & progress · 4 books per page"},
+    {"作者与进度 · 每页 8 本","Author & progress · 8 books per page"},
     {"作者未知","Unknown author"},
     {"你好。","Hello."},
     {"使用 TF 卡中的 JPG / PNG 图片","Use JPG / PNG images from the TF card"},

@@ -1358,7 +1358,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     }
     if (s_page == SETTINGS_SHELF_STYLE) {
         static const char *const styles[] = {"深色书轨", "亚克力书架", "液态玻璃书架", "列表书架"};
-        static const char *const descriptions[] = {"每页 9 本", "每页 9 本", "薄玻璃挡条 · 每页 9 本", "作者与进度 · 每页 4 本"};
+        static const char *const descriptions[] = {"每页 9 本", "每页 9 本", "薄玻璃挡条 · 每页 9 本", "作者与进度 · 每页 8 本"};
         for (int i = 0; i < SHELF_STYLE_CHOICES; ++i) {
             int y = 263 + i * 253 - s_style_scroll;
             if (y + 230 < 242 || y >= settings_viewport_end()) continue;

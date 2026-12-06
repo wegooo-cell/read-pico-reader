@@ -394,8 +394,8 @@ static int settings_main_row_height(void) {
 // 设置行图标：32 像素盒，在行高 68 里垂直居中；墨色统一，避免一行一个灰度。
 // Setting row icons: a 32 px box centred in the 68 px row with one shared ink level.
 #define SETTINGS_UNLOCK_ICON 18
-// 行尾画开关、状态取低残影设置（图标本身不画）。/ Row-end switch bound to the low-ghost setting (no glyph).
-#define SETTINGS_LOWGHOST_SWITCH_ICON 22
+// 低残影使用独立标记，不占用图标表编号。/ Low-ghost uses a sentinel outside the icon table.
+#define SETTINGS_LOWGHOST_SWITCH_ICON (-1)
 #define SETTINGS_ICON_PX 32
 #define SETTINGS_ICON_INK UI_GRAY_BLACK
 // 主页面滚动上限：把最后一组的最后一行刚好推到导航栏之上，多留 8px 余量。
@@ -1212,7 +1212,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     }
     if (s_page == SETTINGS_SHELF_STYLE) {
         static const char *const styles[] = {"深色书轨", "亚克力书架", "液态玻璃书架", "列表书架"};
-        static const char *const descriptions[] = {"每页 9 本", "每页 9 本", "薄玻璃挡条 · 每页 9 本", "作者与进度 · 每页 4 本"};
+        static const char *const descriptions[] = {"每页 9 本", "每页 9 本", "薄玻璃挡条 · 每页 9 本", "作者与进度 · 每页 8 本"};
         for (int i = 0; i < SHELF_STYLE_CHOICES; ++i) {
             int y = 263 + i * 253 - s_style_scroll;
             if (y + 230 < 242 || y >= settings_viewport_end()) continue;
