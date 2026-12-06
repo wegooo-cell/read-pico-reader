@@ -1678,6 +1678,21 @@ static bool pack_glyph_tree(int root_gid) {
     tree[tree_n++] = root_gid;
 
     uint8_t* arena = font_data + work_glyf_off;
+    // Pass 1: discover the composite closure (blobs are read into the arena start as scratch).
+    for (int i = 0; i < tree_n; i++) {
+        uint32_t len = file_glyph_len(tree[i]);
+        if (len > TTF_GLYF_ARENA) return false;
+        if (len < 2) continue;
+        if (!file_read_at(file_glyf_off + file_glyph_off(tree[i]), arena, len)) return false;
+        if (!enqueue_composite_children(arena, len, tree, &tree_n)) return false;
+    }
+    // loca[gid+1] is both the end of gid and the start of gid+1: pack in ascending gid order so
+    // adjacent gids stay contiguous (BFS order let 'grave'(65) overwrite the start of 'a'(66)).
+    for (int i = 1; i < tree_n; i++) {
+        int v = tree[i], j = i - 1;
+        while (j >= 0 && tree[j] > v) { tree[j + 1] = tree[j]; j--; }
+        tree[j + 1] = v;
+    }
     uint32_t packed = 0;
     for (int i = 0; i < tree_n; i++) {
         int gid = tree[i];
@@ -1705,9 +1720,6 @@ static bool pack_glyph_tree(int root_gid) {
         packed = (packed + 3u) & ~3u;
         if (packed > TTF_GLYF_ARENA) return false;
         set_work_loca(gid + 1, packed);
-        if (used >= 2 && !enqueue_composite_children(blob, used, tree, &tree_n)) {
-            return false;
-        }
     }
     packed_root = root_gid;
     packed_weight = current_weight;
