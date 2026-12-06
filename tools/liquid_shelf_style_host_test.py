@@ -45,11 +45,13 @@ typedef struct {int type,x0,y0,x,y;} ui_gesture_event_t;
 #define UI_GRAY_WHITE 255
 #define UI_GRAY_BLACK 0
 #define EPD_DRAW_ALIGN_LEFT 0
-#define EPD_DRAW_ALIGN_CENTER 1
+#define EPD_DRAW_ALIGN_RIGHT 1
+#define EPD_DRAW_ALIGN_CENTER 2
 #define SETTINGS_SCROLL_MAX 1000
 static int s_page=SETTINGS_SHELF_STYLE,s_style_scroll,s_main_scroll,s_ble_scroll,viewport=1088,style=2;
 static bool s_scroll_drag_consumed,s_scroll_present_pending;
 static unsigned glass,acrylic,headers,footers,cards,titles;
+static char list_description[96];
 static int settings_viewport_end(void){return viewport;}
 static int settings_content_end(void){return viewport;}
 static int app_settings_shelf_style(void){return style;}
@@ -74,6 +76,7 @@ static void ui_text(uint8_t *fb,int x,int y,int px,const char *s,int a,bool i){u
 static void ui_text_box(uint8_t *fb,EpdRect r,int px,const char *s,int a,bool i){
  (void)fb;(void)px;(void)a;(void)i;assert(r.x>=68&&r.x+r.width<=582&&r.y>=242&&r.y+r.height<viewport);
  if(!strcmp(s,"液态玻璃书架"))++titles;
+ if(strstr(s,"作者与进度"))snprintf(list_description,sizeof(list_description),"%s",s);
 }
 static void epd_draw_circle(int x,int y,int r,int c,uint8_t *fb){(void)x;(void)y;(void)r;(void)c;(void)fb;}
 static void epd_fill_circle(int x,int y,int r,int c,uint8_t *fb){(void)x;(void)y;(void)r;(void)c;(void)fb;}
@@ -114,9 +117,55 @@ unit += 'static void paint(uint8_t *fb){' + render + '}\n'
 unit += function('scroll_gesture', source) + '\n'
 unit += 'static app_redraw_t scroll_event(const ui_gesture_event_t *ev){' + scroll + 'return APP_REDRAW_NONE;}\n'
 unit += 'static app_redraw_t tap(int x,int y){ui_gesture_event_t e={.type=UI_GESTURE_TAP,.x0=x,.y0=y};const ui_gesture_event_t *ev=&e;' + choose + 'return APP_REDRAW_NONE;}\n'
+low_ghost_marker = re.search(r'^#define SETTINGS_LOWGHOST_SWITCH_ICON .*', text, re.M)
+if low_ghost_marker:
+    unit += low_ghost_marker[0] + '\n'
+    unit += re.search(r'^#define SETTINGS_UNLOCK_ICON .*', text, re.M)[0] + '\n'
+    unit += r'''
+#define SETTINGS_ROW_H 82
+#define UI_ICON_CHEVRON_RIGHT 0
+static bool covers_on, low_ghost_on, expected_switch;
+static unsigned switches;
+static int last_icon;
+static bool app_settings_shelf_covers(void){return covers_on;}
+static bool app_settings_low_ghost(void){return low_ghost_on;}
+static bool app_settings_shelf_progress_badges(void){return false;}
+static int app_settings_wake_presses(void){return 1;}
+static void settings_switch(uint8_t *fb,int y,bool active){
+ (void)fb;(void)y;assert(active==expected_switch);++switches;
+}
+static void setting_icon(uint8_t *fb,int icon,int x,int y){(void)fb;(void)x;(void)y;last_icon=icon;}
+static void settings_divider(uint8_t *fb,int y,int x,int w){(void)fb;(void)y;(void)x;(void)w;}
+static int ui_text_effective_px(int px){return px;}
+static int ui_text_fixed_width_px(int px,const char *s){(void)px;(void)s;return 0;}
+static void fit_value(char *s,int w){(void)s;(void)w;}
+static void ui_draw_icon(uint8_t *fb,int x,int y,int px,int icon,int gray){
+ (void)fb;(void)x;(void)y;(void)px;(void)icon;(void)gray;assert(false);
+}
+'''
+    unit += function('setting_group', source) + '\n'
+    unit += 'static void check_shelf_cover_switch(uint8_t *fb){\n'
+    unit += re.search(r'^    const int personal_icons\[\].*;', text, re.M)[0] + '\n'
+    unit += r'''
+ const char *cover_label[]={"书架封面显示"}, *low_ghost_label[]={"低残影模式"}, *values[]={""};
+ const int low_ghost_mark[]={SETTINGS_LOWGHOST_SWITCH_ICON};
+ for(int enabled=0;enabled<=1;++enabled){
+  covers_on=enabled;low_ghost_on=!covers_on;
+  switches=0;expected_switch=covers_on;
+  setting_group(fb,250,"个性化功能",299,&personal_icons[2],cover_label,values,1);
+  assert(switches==1&&last_icon==personal_icons[2]);
+  switches=0;expected_switch=low_ghost_on;
+  setting_group(fb,250,"显示",299,low_ghost_mark,low_ghost_label,values,1);
+  assert(switches==1&&last_icon==14);
+ }
+}
+'''
 unit += r'''
 int main(void){
  const int expected[]={1,2,6,5};uint8_t fb=0;
+#ifdef SETTINGS_LOWGHOST_SWITCH_ICON
+ check_shelf_cover_switch(&fb);
+#endif
  for(unsigned choice=0;choice<4;++choice){
   style=expected[choice];int rows=style==5?8:9;assert(shelf_rows()==rows);
   for(int i=0;i<rows;++i){EpdRect hit=row_rect(i),cover=shelf_cover_image(i);
@@ -135,10 +184,13 @@ int main(void){
   assert(scroll_event(&swipe)==APP_REDRAW_AREA&&s_scroll_present_pending);
   assert(s_style_scroll>0&&s_style_scroll<=176);
   int offset=s_style_scroll;
-  headers=footers=0;paint(&fb);assert(headers==1&&footers==1);
+  headers=footers=0;list_description[0]=0;paint(&fb);assert(headers==1&&footers==1);
   assert(tap(300,225)==APP_REDRAW_NONE&&style==6);
   assert(tap(10,1050)==APP_REDRAW_NONE&&style==6);
   assert(tap(300,263+3*253+100-offset)==APP_REDRAW_PAGE&&style==5);
+  char expected_description[96];
+  snprintf(expected_description,sizeof(expected_description),"作者与进度 · 每页 %d 本",shelf_rows());
+  assert(!strcmp(list_description,expected_description));
   s_page=SETTINGS_SHELF_STYLE;swipe.type=UI_GESTURE_SWIPE_D;swipe.y=1200;
   assert(scroll_event(&swipe)==APP_REDRAW_AREA&&s_style_scroll==0);
  }

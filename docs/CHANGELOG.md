@@ -1,3 +1,8 @@
+## 书架设置（未发布 / Unreleased）
+
+- 修复 Pico 设置中「书架封面显示」误用低残影状态。书架样式说明与实际分页一致，列表每页 8 本，网格每页 9 本。
+- Pico settings shows the correct shelf cover switch state. Shelf style descriptions now match pagination, with eight books per list page and nine per grid page.
+
 ## 第二批修正（未发布 / Unreleased）
 
 - 封面迁移遇到建目录、读取目标状态或改名失败时保留唯一旧缓存；目标已存在时保留旧副本供损坏回退，不阻塞其他文件迁移。
