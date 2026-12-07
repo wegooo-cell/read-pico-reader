@@ -15,6 +15,7 @@ unit=r'''
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#define KIIKO_BOARD_METALIO47 1
 #define TTF_FONT_PATH_MAX 256
 #define TTF_FONT_BUILTIN "builtin"
 #define ESP_LOGW(...) ((void)0)
@@ -66,7 +67,7 @@ static void ui_nav_status_font_context(bool a,bool b){(void)a;(void)b;}
 '''
 names=['font_file','system_path','activate','app_font_activate_system','app_font_activate_reading','app_font_retry_active','app_font_recover_media','app_font_begin_lock','app_font_end_lock']
 with tempfile.TemporaryDirectory() as folder:
- p=Path(folder);f=p/'context.c';f.write_text(select_source((R/'main/font/app_font_context.c').read_text(),'metalio47'))
+ p=Path(folder);f=p/'context.c';f.write_text(select_source((R/'main/font/app_font_context.c').read_text().replace('static const char *system_path(void)', 'static const char *pico_system_path(void)'), 'metalio47'))
  for name in names:unit+=function(name,f)+'\n'
  unit+=r'''
 static void reset(void){pending=abnormal=false;sd_ready=face_ready=true;now_us=0;external_opens=builtin_opens=0;

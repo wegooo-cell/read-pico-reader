@@ -34,6 +34,7 @@ static esp_partition_t target={.size=sizeof(image)}, rescue={.size=2048};
 static bool bad_identity,bad_hash,bad_end,interrupted;
 static unsigned phase, first_writes, body_writes, canceled, erases, chosen;
 
+static void update_progress(size_t offset,size_t total){assert(offset<=total);}
 static const esp_partition_t *main_partition(void){return &target;}
 static const esp_partition_t *esp_ota_get_running_partition(void){return &rescue;}
 static bool image_matches(const uint8_t *data,size_t len){return !bad_identity&&len>=512&&data[0]==0xe9;}

@@ -20,17 +20,7 @@ unit = PREFIX + text[start:end] + r'''
 #define _swap_int(a,b) do{int saved=(a);(a)=(b);(b)=saved;}while(0)
 enum EpdRotation{EPD_ROT_LANDSCAPE,EPD_ROT_PORTRAIT,EPD_ROT_INVERTED_LANDSCAPE,EPD_ROT_INVERTED_PORTRAIT};
 enum EpdDrawMode{MODE_DU=1,MODE_GL16=5,MODE_PACKING_1PPB_DIFFERENCE=0x100};
-enum EpdDrawError{EPD_DRAW_SUCCESS,EPD_DRAW_EMPTY_LINE_QUEUE,EPD_DRAW_FAILED_ALLOC};
-enum {MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2};
-static void *heap_caps_aligned_alloc(size_t align,size_t size,int caps) {
- (void)align;(void)size;(void)caps;abort();
-}
-static void reader_white_mask(uint8_t *mask,const uint8_t *pixels,int w,int h,EpdRect area) {
- (void)mask;(void)pixels;(void)w;(void)h;(void)area;abort();
-}
-static void epd_lcd_set_phase_mask(const uint8_t *mask,int phase) {
- (void)mask;(void)phase;abort();
-}
+enum EpdDrawError{EPD_DRAW_SUCCESS,EPD_DRAW_EMPTY_LINE_QUEUE};
 typedef struct{int unused;}EpdWaveform;
 typedef struct{uint8_t *front_fb,*back_fb,*difference_fb;bool *dirty_lines;uint8_t *dirty_columns;const EpdWaveform *waveform;}EpdiyHighlevelState;
 static _Alignas(16) uint8_t front[B],back[B],diff[W*H],cols[W/2],old[B];
@@ -79,7 +69,7 @@ static void check(EpdRect logical){
  if(!same)front[expected.y*W/2+dirty_x/2]^=(uint8_t)(7u<<(4*(dirty_x&1)));
  memcpy(old,back,B);scans=0;
  EpdiyHighlevelState h={front,back,diff,rows,cols,NULL};
- assert(hl_update_area(&h,MODE_GL16,25,logical,full,exact,0,0,-1)==(fail?EPD_DRAW_EMPTY_LINE_QUEUE:EPD_DRAW_SUCCESS));
+ assert(hl_update_area(&h,MODE_GL16,25,logical,full,exact,0,0)==(fail?EPD_DRAW_EMPTY_LINE_QUEUE:EPD_DRAW_SUCCESS));
  assert(scans==1);
  for(int y=0;y<H;++y)for(int x=0;x<W;++x){
   assert(pixel(back,x,y)==(!fail&&inside(x,y)?pixel(front,x,y):pixel(old,x,y)));
@@ -104,8 +94,8 @@ int main(void){
  // No-op/empty updates must not submit a scan or alter either framebuffer.
  EpdiyHighlevelState h={front,back,diff,rows,cols,NULL};
  rotation=0;scans=0;
- assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,0,W,H},false,false,0,0,-1)==EPD_DRAW_SUCCESS);
- assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,0,0,3},true,false,0,0,-1)==EPD_DRAW_SUCCESS);
+ assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,0,W,H},false,false,0,0)==EPD_DRAW_SUCCESS);
+ assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,0,0,3},true,false,0,0)==EPD_DRAW_SUCCESS);
  assert(!scans&&!memcmp(front,back,B));
  // Nonaligned reading body neighbors the first row of the real footer.
  // Body has one changed pixel in the same on-screen row as changed page digits.
@@ -116,11 +106,11 @@ int main(void){
  front[33*W/2+1057/2]=0x0f;
  memcpy(old,back,B);
  expected=(EpdRect){176,0,872,H};
- assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,176,H,872},false,true,0,0,-1)==EPD_DRAW_SUCCESS);
+ assert(hl_update_area(&h,MODE_GL16,25,(EpdRect){0,176,H,872},false,true,0,0)==EPD_DRAW_SUCCESS);
  assert(pixel(back,1045,33)==0&&pixel(back,1051,33)==15&&pixel(back,1057,33)==15);
  memcpy(old,back,B);
  expected=(EpdRect){1051,33,7,1};
- assert(hl_update_area(&h,MODE_DU,25,(EpdRect){H-34,1051,1,7},false,true,0,0,-1)==EPD_DRAW_SUCCESS);
+ assert(hl_update_area(&h,MODE_DU,25,(EpdRect){H-34,1051,1,7},false,true,0,0)==EPD_DRAW_SUCCESS);
  assert(pixel(back,1051,33)==0&&pixel(back,1057,33)==0);
  puts("PASS: text and footer sharing a32-column group retain independent, exact physical history");
  puts("PASS: real Pico diff/highlevel 32-column scan masks and success-only commits; immersive/footer/standard crops,4 rotations,odd nibbles,narrow/aligned areas and failures");

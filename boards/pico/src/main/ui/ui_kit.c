@@ -18,6 +18,7 @@
 #include "ui_locale_format.h"
 #endif
 #include "ui_kit.h"
+#include <stdio.h>
 #include "book_cover_auto.h"
 #include <math.h>
 
@@ -643,10 +644,18 @@ void ui_text_composite_vc(uint8_t *fb, int x, int center_y, int px, const char *
     int above = 0, below = 0;
     if ((!s_system_ttf || ttf_font_is_builtin()) && ui_font_has_text(text)) {
         ui_font_measure_line_px(px, text, &above, &below);
+#ifdef ESP_PLATFORM
         ui_font_draw_ui_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4);
+#else
+        ui_font_draw_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4, 15, false);
+#endif
     } else {
         ttf_measure_line_px(px, text, &above, &below);
+#ifdef ESP_PLATFORM
         ttf_draw_ui_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4);
+#else
+        ttf_draw_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4, 15);
+#endif
     }
 }
 

@@ -5502,8 +5502,6 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
             return true;
         }
     }
-    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL || ctx->request_app) {
-    }
     if (s_view == READING && s_reader_panel == READER_PANEL_MARGINS && redraw == APP_REDRAW_AREA) {
         const bool fast = s_margin_drag.preview_bits != NULL;
         guard_draw_result(ctx->hl, s_margin_drag.editing ? update_display_ui_control(ctx->hl, s_area)

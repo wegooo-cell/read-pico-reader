@@ -32,6 +32,7 @@ static bool s_part_more,s_save_failed,s_chapter_display_pending;
 static int s_px=48;
 static unsigned s_unsaved;
 static bool s_save_due;static uint8_t s_save_due_turns;
+static int64_t s_size_save_after_ms;
 static uint32_t s_file_size=1000;
 static book_progress_t stored;
 static int load_error,stat_error;

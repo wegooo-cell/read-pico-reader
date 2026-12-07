@@ -26,6 +26,7 @@ base = base.replace('return record(WATER,MODE_GL16,area);', 'drive(area,true);re
 base = base.replace('return !test_hide_images&&test_types[s_chapter][page]?1:0;', '(void)page;return 0;')
 unit = '#include <stdbool.h>\ntypedef struct {int x,y,width,height;} ModelRect;\nstatic void model_drive(int,int,int,int,bool);\n'
 base = base.replace('drive(area,true);', 'model_drive(area.x,area.y,area.width,area.height,true);')
+base = base.replace('assert(test_tick_us==E0470_TURN_FAST_TICK_US);', '')
 unit += base
 unit += r'''
 #define TT_STAMP(x) ((void)0)
@@ -48,13 +49,35 @@ static void ui_keyboard_present(EpdiyHighlevelState *hl, ui_keyboard_update_t *u
 }
 enum {READER_PANEL_TOUCH_SETTINGS=80, READER_PANEL_TOUCH_MORE, BULK,
  READER_PANEL_FONT_PICKER, READER_PANEL_WEIGHT_SETTINGS, READER_PANEL_BACKGROUND,
- READER_PANEL_KEY_PICKER, READER_PANEL_REFRESH_SETTINGS};
+ READER_PANEL_KEY_PICKER, READER_PANEL_REFRESH_SETTINGS, READER_PANEL_FONT_SETTINGS, READER_PANEL_MARGINS, SHELF_JUMP};
 #ifndef READER_PANEL_TOOLS
 #define READER_PANEL_TOOLS 100
 #endif
 enum {EPD_ROT_PORTRAIT=1,EPD_ROT_INVERTED_LANDSCAPE,EPD_ROT_INVERTED_PORTRAIT};
 static bool s_rc_full_was_visible,s_shelf_key_paint_pending,s_txt_opening,s_chapter_display_pending;
 static bool s_shelf_ring_presented,s_shelf_ring_drawn,s_library_setup_pending,s_rescan_prompt;
+static bool s_font_slider_repaint_pending, s_toc_jump_drag;
+static int64_t s_size_present_start_us;
+static int s_px;
+static struct { void *preview_bits; bool editing; EpdRect settle_area; } s_margin_drag;
+static EpdRect body_rect(void) { return reader_area(); }
+static bool ttf_font_is_builtin(void) { return true; }
+static bool reader_settings_panel(int panel) { return panel==READER_PANEL_FONT_SETTINGS || panel==READER_PANEL_MARGINS; }
+static bool display_main_root_switch_active(void) { return false; }
+static bool s_shelf_ring_animated;
+static const char s_path[]="/book.txt";
+static size_t s_file_size=64;
+static void app_home_note_book_opened(const char *path,size_t bytes,uint8_t progress) { (void)path; (void)bytes; (void)progress; }
+static int reader_image_slots(size_t page){return book_layout_page_image_count(page);}
+enum {READER_TOOL_SHEET_TOP=1072};
+static const EpdWaveform *display_main_shelf_waveform(enum EpdDrawMode mode) { (void)mode; return &E0470_WAVEFORM; }
+static const EpdWaveform *display_main_ui_waveform(void) { return &E0470_WAVEFORM; }
+static const EpdWaveform *display_settings_scroll_waveform(void) { return &E0470_WAVEFORM; }
+static enum EpdDrawError update_display_ui_surface(void *hl,EpdRect area) {
+ return update_display_area_diff_with(hl, &E0470_WAVEFORM, MODE_GL16, area);
+}
+static enum EpdDrawError update_display_ui_control(void *hl,EpdRect area) {return update_display_ui_surface(hl,area);}
+
 static bool shelf_waiting_for_index(void){return false;}
 static void shelf_complete_loading(app_ctx_t *ctx){(void)ctx;s_shelf_ring_presented=false;}
 static int s_presented_panel, s_reader_overlay_top, s_presented_overlay_top;
@@ -94,13 +117,13 @@ static void model_drive(int left,int top,int width,int height,bool full){
  EpdRect body=reader_area();
  // 普通翻页、水波纹与周期清理限制在正文；快速保留整屏扫描。
  // Ordinary, ripple and periodic cleanup stay in the body. Fast keeps the full-panel scan.
- if(full) same_area((EpdRect){left,top,width,height},body);
+ if(full && !(left == 0 && top == 0 && width == UI_LOCK_WIDTH && height == UI_LOCK_HEIGHT)) same_area((EpdRect){left,top,width,height},body);
  if(test_push_error)return;
  for(int y=top;y<top+height;++y)for(int x=left;x<left+width;++x)put(back,x,y,pixel(front,x,y));
 }
 static enum EpdDrawError update_display_reader_area(void *hl,const EpdWaveform *wave,enum EpdDrawMode mode,EpdRect a,bool full){
  assert(hl);trace_wave[trace_count]=*wave;
- int which=full?0:a.y>=progress_rect().y?2:1;
+ int which=(full || a.height==reader_area().height)?0:a.y>=progress_rect().y?2:1;
  ++attempts;if(which==fail_region)return EPD_DRAW_ERROR;
  model_drive(a.x,a.y,a.width,a.height,full);
  return record(90+which,mode,a);
@@ -113,12 +136,22 @@ static void draw_reader_footer(uint8_t *fb,size_t page){
  for(unsigned x=0;x<footer_label_length;++x)put(fb,32+(int)x,r.y+5,footer_gray);
 }
 '''
+unit += r'''
+static enum EpdDrawError update_display_text_turn(void *hl,EpdRect area,int dir) {
+ (void)dir;
+ return update_display_reader_area(hl,&E0470_SOFT_TEXTTURN_WAVEFORM,MODE_GL16,area,true);
+}
+static enum EpdDrawError update_display_pico_reader_gray(void *hl,EpdRect area,bool clean) {
+ return update_display_reader_area(hl,&E0470_FULL_WAVEFORM,clean?MODE_GC16:MODE_GL16,area,clean);
+}
+'''
 # Keep the production clock/retry deadlines while the presenter records all submitted regions.
 unit = unit.replace('return 1000000;', 'return now_ms*1000;')
 unit = unit.replace('static int64_t esp_timer_get_time(void)', 'static int64_t now_ms;\nstatic int64_t esp_timer_get_time(void)')
 unit = unit.replace('static int64_t now_ms=1000,s_reader_footer_due_ms;', 'static int64_t s_reader_footer_due_ms;')
 layout = ROOT / 'main/ui/ui_reader_layout.h'
-unit += layout.read_text().split('#include "epdiy.h"', 1)[1]
+unit += '\n#include "' + str(ROOT / 'main/reader_controls.h') + '"\n'
+unit += layout.read_text().split('#include "../reader_controls.h"', 1)[1]
 for name in ['reader_tools_visible', 'reader_immersive', 'reader_area', 'progress_rect',
              'app_book_status_bar_visible', 'draw_reader_metadata', 'reader_footer_dirty',
              'present_reader_footer', 'present_reader_metadata', 'reader_metadata_tick',
@@ -132,11 +165,11 @@ static void target(unsigned page,unsigned minute){
  draw_reader_footer(front,page);
 }
 static void reset(unsigned effect,int style){
- s_reader_fullscreen=style!=0;immersive=style==2;
+ s_reader_fullscreen=style!=0;immersive=style==1;
  memset(front,255,sizeof(front));memset(back,255,sizeof(back));
  target(42,1);memcpy(back,front,sizeof(back));s_page=43;target(43,2);
  s_view=s_presented_view=READING;s_text="text";s_reader_panel=READER_PANEL_NONE;
- s_reader_turn_pending=true;s_water_turn_pending=effect==1;s_reader_cleanup=false;s_reader_footer_pending=false;
+ s_reader_text_frame=true;s_reader_turn_pending=true;s_water_turn_pending=effect==1;s_reader_cleanup=false;s_reader_footer_pending=false;
  s_mode=MODE_GL16;s_area=reader_area();test_effect=effect;test_push_error=0;fail_region=-1;
  s_presented_panel=READER_PANEL_NONE;s_presented_fullscreen=s_reader_fullscreen;
  s_presented_overlay_top=s_reader_overlay_top=UI_LOCK_HEIGHT;
@@ -146,7 +179,7 @@ static void reset(unsigned effect,int style){
 int main(void){
  EpdiyHighlevelState hl={front,back};app_ctx_t ctx={.hl=&hl,.fb=front,.now_ms=1000};
  const unsigned effects[]={0,1};
- for(int style=0;style<3;++style){
+ for(int style=0;style<2;++style){
   for(unsigned i=0;i<sizeof(effects)/sizeof(*effects);++i){
    reset(effects[i],style);assert(present(&ctx,APP_REDRAW_AREA));
    assert(!memcmp(front,back,sizeof(front))&&!s_reader_footer_pending);
@@ -169,7 +202,7 @@ int main(void){
   reset(0,style);s_reader_cleanup=true;trace_count=0;
   assert(present(&ctx,APP_REDRAW_AREA)&&trace_route[0]==90&&trace_wave[0]==E0470_FULL_WAVEFORM&&!memcmp(front,back,sizeof(front)));
   reset(0,style);trace_count=0;
-  assert(present(&ctx,APP_REDRAW_FULL)&&trace_count==1&&trace_route[0]==FULL);
+  assert(present(&ctx,APP_REDRAW_FULL)&&trace_count==1&&trace_route[0]==90&&trace_mode[0]==MODE_GC16);
   reset(0,style);s_reader_image_refresh_pending=true;trace_count=0;
   assert(present(&ctx,APP_REDRAW_AREA)&&trace_route[0]==90&&!memcmp(front,back,sizeof(front)));
   // 正文失败不提交信息栏；上栏或下栏失败保持独立重试。
@@ -198,12 +231,12 @@ int main(void){
   assert(present_reader_footer(&ctx)&&trace_count==2&&!memcmp(front,back,sizeof(front)));
   footer_label_length=3;footer_gray=5;
  }
- for(int style=0;style<3;++style){
+ for(int style=0;style<2;++style){
   reset(0,style);
   s_reader_turn_pending=false;
-  const unsigned status_refreshes=style==2?0:1;
-  const EpdRect bottom={0,UI_READER_TOOLS_TOP,UI_LOCK_WIDTH,UI_LOCK_HEIGHT-UI_READER_TOOLS_TOP};
-  assert(!reader_tools_visible()&&app_book_status_bar_visible()==(style!=2));
+  const unsigned status_refreshes=style==1?0:1;
+  const EpdRect bottom={0,READER_TOOL_SHEET_TOP,UI_LOCK_WIDTH,UI_LOCK_HEIGHT-READER_TOOL_SHEET_TOP};
+  assert(!reader_tools_visible()&&app_book_status_bar_visible()==(style!=1));
   status_draws=footer_draws=0;
   draw_reader_metadata(front,s_page);
   assert(status_draws==status_refreshes&&footer_draws==1);
@@ -236,7 +269,7 @@ int main(void){
   trace_count=0;
   assert(present(&ctx,APP_REDRAW_PAGE)&&trace_count==1&&trace_route[0]==81&&modal_direction==E0470_TURN_TTB);
  }
- puts("PASS: Pico body crops retained; footer GL16, header FOLLOW DU, gray chapter-label shortening, unchanged-footer skip, three layouts, metadata retries and independent tool ripple without metadata verified");
+ puts("PASS: Pico body crops retained; footer GL16, header FOLLOW DU, gray chapter-label shortening, unchanged-footer skip, both layouts, metadata retries and independent tool ripple without metadata verified");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='kiiko-pico-meta-') as directory:

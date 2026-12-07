@@ -68,8 +68,10 @@ void app_settings_set_clock_12h(bool enabled);
 bool app_settings_low_ghost(void);
 void app_settings_set_low_ghost(bool enabled);
 #else
+#if KIIKO_PICO_RESCUE_LAYOUT
 /// 保留旧显示驱动的默认档。/ Retain the default profile for the public display driver.
 static inline bool app_settings_low_ghost(void) { return false; }
+#endif
 typedef enum {
     APP_NAV_ROUNDED, APP_NAV_SQUARE, APP_NAV_MINIMAL, APP_NAV_STYLE_COUNT
 } app_nav_style_t;
