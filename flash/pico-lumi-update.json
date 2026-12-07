@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "board": "RDP-G01-W",
+  "project": "Read_Pico_Lumi",
+  "layout": "pico-lumi-rescue-v1",
+  "version": "0.5.0-alpha.3",
+  "minimum_base_version": "0.5.0-alpha.2",
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-alpha.3.bin",
+  "size": 4540352,
+  "sha256": "a5df0a5219c96ba3d69cdb64ea71cdc956b27c4846c978a0749127378bc71df7",
+  "notes": "从 Alpha 2 验证 GitHub Pages 公网 OTA，仅递增测试版本。"
+}
