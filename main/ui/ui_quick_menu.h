@@ -25,10 +25,14 @@
 #define UI_QUICK_SLIDER_RANGE (UI_QUICK_SLIDER_Y1-UI_QUICK_SLIDER_Y0)
 #include "ui_quick_brightness.h"
 #else
-#define UI_QUICK_HEIGHT 264
-#define UI_QUICK_CIRCLE_Y 156
-#define UI_QUICK_RADIUS 54
-#define UI_QUICK_HIT_RADIUS 66
+#define UI_QUICK_HEIGHT 200
+#define UI_QUICK_READER_HEIGHT 268
+#define UI_QUICK_CIRCLE_Y 130
+#define UI_QUICK_KEY_Y UI_QUICK_CIRCLE_Y
+#define UI_QUICK_KEY_RADIUS 38
+#define UI_QUICK_KEY_CENTER_X(i) (((i) * 2 + 1) * UI_LOCK_WIDTH / 8)
+#define UI_QUICK_PANEL_RADIUS 42
+#define UI_QUICK_HIT_RADIUS UI_QUICK_KEY_RADIUS
 #endif
 
 typedef enum {
@@ -70,7 +74,8 @@ void ui_quick_menu_draw(uint8_t *fb, bool wifi, bool bluetooth, bool frontlight,
 /// 独立圆钮的绘图与内部刷新范围；不重新合成下层。/ Draw one control without recomposing the underlay.
 bool ui_quick_menu_draw_button(uint8_t *fb, unsigned index, bool enabled, bool pressed, EpdRect *dirty);
 #else
-void ui_quick_menu_draw(uint8_t *fb, bool wifi, bool bluetooth,bool soften_text);
+void ui_quick_menu_draw(uint8_t *fb, bool wifi, bool bluetooth,
+                        const char *chapter_title, const char *page_label);
 /// 当前按住的圆键，取消/滑出/释放时为-1。/ The held key, or -1 after cancellation, movement or release.
 #endif
 int ui_quick_menu_pressed(const ui_quick_menu_t *menu);

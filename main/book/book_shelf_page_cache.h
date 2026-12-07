@@ -37,3 +37,15 @@ bool book_shelf_page_stage_covers(const uint8_t *fb);
 bool book_shelf_page_capture(const uint8_t *fb,unsigned favorite_edges,uint64_t now_ms);
 bool book_shelf_page_copy_cover(uint8_t *fb,unsigned row,EpdRect destination);
 unsigned book_shelf_page_favorite_edges(void);
+/// 检查成品而不切页。/ Check for finished artwork without activating it.
+bool book_shelf_page_memory_ready(book_shelf_page_key_t key, book_shelf_page_layout_t layout);
+/// 预算包括临时画布、成品和保留内存。/ Budget for the temporary canvas, finished art and reserve.
+size_t book_shelf_page_prime_required_free(book_shelf_page_layout_t layout, size_t scratch_bytes);
+/// 内存吃紧时释放非当前页。/ Reclaim inactive pages under memory pressure.
+bool book_shelf_page_trim_inactive(size_t min_free);
+/// 空闲逐张采集无遮盖封面，完成底图后才允许页面命中。
+/// Capture unobscured covers during idle, then publish only the finished base.
+bool book_shelf_page_prime_begin(book_shelf_page_key_t key, book_shelf_page_layout_t layout);
+void book_shelf_page_prime_cover(const uint8_t *fb, unsigned row);
+bool book_shelf_page_prime_finish(const uint8_t *fb, unsigned favorite_edges);
+void book_shelf_page_prime_cancel(void);

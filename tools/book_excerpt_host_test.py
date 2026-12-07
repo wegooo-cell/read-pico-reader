@@ -73,7 +73,35 @@ int main(void){
  assert(book_index_cache_prepare("/sdcard/book.epub","quote",1,path,sizeof(path),&key));cache=book_index_cache_open_write(path,&key,temp,sizeof(temp));assert(cache);assert(book_index_cache_finish_write(cache,temp,path,true));read_quote(0,NULL);
  offer(5,first);read_quote(5,first);book=fopen("/sdcard/book.epub","ab");assert(book);fputc('x',book);fclose(book);read_quote(5,NULL);
  assert(!book_excerpt_load(NULL,0,NULL));
+ const char *source="/sdcard/book.epub";
+ const char *opening="Chapter one starts here.", *middle="A second chapter starts by the river.";
+ char checkpoint[256];
+ snprintf(checkpoint,sizeof(checkpoint),"Heading one\n%s\nHeading two\n%s\n",opening,middle);
+ const size_t next_heading=(size_t)(strstr(checkpoint,"Heading two")-checkpoint);
+ const size_t next_body=(size_t)(strstr(checkpoint,middle)-checkpoint);
+ blk_t headings[]={{.offset=0,.len=11,.reader_heading=BOOK_HEADING_TXT,.image=-1},
+                   {.offset=next_heading,.len=11,.reader_heading=BOOK_HEADING_TXT,.image=-1}};
+ html_text_t current_text={.utf8=checkpoint,.len=strlen(checkpoint),.blocks=headings,.count=2,.part_base=4096};
+ book_progress_t position={.file_size=17,.chapter=11,.byte_off=4096+next_body};
+ struct stat st;assert(!stat(source,&st));position.file_size=(uint32_t)st.st_size;
+ char output[BOOK_EXCERPT_CAP];
+ before=writes;
+ book_excerpt_offer_position(source,&position,&current_text,true,0,false);
+ assert(writes==before&&book_excerpt_load_position(source,&position,output)&&!strcmp(output,middle));
+ book_excerpt_offer_position(source,&position,&current_text,true,0,true);
+ assert(writes==before+1);memset(&s_ticket_excerpt,0,sizeof(s_ticket_excerpt));
+ assert(book_excerpt_load_position(source,&position,output)&&!strcmp(output,middle));
+ --position.byte_off;
+ assert(!book_excerpt_load_position(source,&position,output)&&!output[0]);
+ const char *fragment="没有标点也可以从当前正文提取这段书摘";
+ html_text_t fragment_text={.utf8=(char*)fragment,.len=strlen(fragment)};
+ position.byte_off=0;
+ book_excerpt_offer_position(source,&position,&fragment_text,true,0,false);
+ assert(book_excerpt_load_position(source,&position,output)&&strstr(output,"没有标点")&&strstr(output,"…"));
+ ++position.file_size;
+ assert(!book_excerpt_load_position(source,&position,output)&&!output[0]);
  puts("PASS: actual chapter-scoped excerpt extraction/cache, same-chapter reuse without writes, next/back jumps, empty chapter, skipped headings/images/links, UTF-8, payload corruption, old version and changed source");
+ puts("PASS: locked-reader checkpoint, chapter bounds, stored and live quotes, and UTF-8 fragment fallback");
 }
 '''
 with tempfile.TemporaryDirectory() as folder:

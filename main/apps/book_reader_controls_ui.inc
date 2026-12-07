@@ -1,9 +1,35 @@
 // 中文：阅读设置和手势示意共用命中矩形；绘图不执行存储或翻页。
 // English: Reading sheets and gesture diagrams share hit rectangles; painting never stores or turns pages.
-static int rc_root_top(void) { return 576; }
-static EpdRect rc_done_rect(void){return(EpdRect){36,1141,612,58};}
+static int rc_root_top(void) {
+#if KIIKO_BOARD_METALIO47
+    return 576;
+#else
+    return 704;
+#endif
+}
+static EpdRect rc_done_rect(void) {
+#if KIIKO_BOARD_METALIO47
+    return (EpdRect){36,1141,612,58};
+#else
+    return ui_nav_reader_back_rect();
+#endif
+}
 static EpdRect rc_tab_rect(int i){return(EpdRect){40+i*202,rc_root_top()+100,200,46};}
-static EpdRect rc_grid_rect(int i) { return (EpdRect){36+(i%2)*314,746+(i/2)*152,298,138}; }
+static EpdRect rc_grid_rect(int i) {
+#if KIIKO_BOARD_METALIO47
+    return (EpdRect){36+(i%2)*314,746+(i/2)*152,298,138};
+#else
+    return (EpdRect){36+(i%2)*314,rc_root_top()+162+(i/2)*132,298,120};
+#endif
+}
+static EpdRect rc_gesture_card(int i) {
+#if KIIKO_BOARD_METALIO47
+    return (EpdRect){36,746+i*132,612,110};
+#else
+    return rc_grid_rect(i);
+#endif
+}
+#if KIIKO_BOARD_METALIO47
 static EpdRect rc_heading_link_rect(void) { return (EpdRect){36,1048,612,78}; }
 enum { RC_HEADING_TOP = 576 };
 static EpdRect rc_heading_align_rect(int i) { return (EpdRect){36+i*208,680,196,54}; }
@@ -15,17 +41,15 @@ static bool rc_heading_back_hit(int x, int y) {
 }
 static const char *const rc_heading_styles[APP_BOOK_HEADING_COUNT] = {"粗竖线","扉页横线","阶梯题头","章号侧栏"};
 static const char *const rc_heading_aligns[APP_BOOK_HEADING_ALIGN_COUNT] = {"居中","左对齐","右对齐"};
-#include "kiiko_board_config.h"
-// 两板各显示三种效果，PICO快速保留原灰阶ID3用于兼容备份。
-// Both boards expose three effects; Pico fast retains gray ID3 for backup compatibility.
-#ifndef RC_EFFECT_COUNT
-#define RC_EFFECT_COUNT 3
 #endif
-static unsigned rc_effect_id(unsigned index) {
-    return KIIKO_BOARD_READER_TURN_EFFECT_MAX == 3 && index == 2 ? 3 : index;
-}
+#include "kiiko_board_config.h"
+enum { RC_DISPLAY_COUNT = KIIKO_BOARD_METALIO47 ? 4 : 2 };
+#ifndef RC_EFFECT_COUNT
+#define RC_EFFECT_COUNT (KIIKO_BOARD_READER_TURN_EFFECT_MAX + 1)
+#endif
+static unsigned rc_effect_id(unsigned index) { return index; }
 static const char *rc_effect_name(unsigned index) {
-    const char *const names[] = {"普通", "水波纹", KIIKO_BOARD_READER_TURN_EFFECT_MAX == 3 ? "快速" : "速读黑白"};
+    const char *const names[] = {"普通", "水波纹", "速读黑白"};
     return names[index < RC_EFFECT_COUNT ? index : 0];
 }
 static unsigned rc_effect_next(unsigned effect) {
@@ -35,10 +59,26 @@ static unsigned rc_effect_next(unsigned effect) {
 }
 static EpdRect rc_effect_rect(int i) {
     const int w = (612 - 12 * (RC_EFFECT_COUNT - 1)) / RC_EFFECT_COUNT;
+#if KIIKO_BOARD_METALIO47
     return (EpdRect){36 + i * (w + 12), 786, w, 68};
+#else
+    return (EpdRect){36 + i * (w + 12), rc_root_top()+194, w, 52};
+#endif
 }
-static EpdRect rc_refresh_rect(void) { return (EpdRect){36,882,612,84}; }
-static EpdRect rc_auto_card(int column) { return (EpdRect){36+column*314,994,298,126}; }
+static EpdRect rc_refresh_rect(void) {
+#if KIIKO_BOARD_METALIO47
+    return (EpdRect){36,882,612,84};
+#else
+    return (EpdRect){36,rc_root_top()+255,612,60};
+#endif
+}
+static EpdRect rc_auto_card(int column) {
+#if KIIKO_BOARD_METALIO47
+    return (EpdRect){36+column*314,994,298,126};
+#else
+    return (EpdRect){36+column*314,rc_root_top()+324,298,96};
+#endif
+}
 static EpdRect rc_interval_rect(unsigned plus) {
     EpdRect card = rc_auto_card(1);
     return (EpdRect){card.x+(plus?220:16),card.y+card.height-56,62,48};
@@ -66,16 +106,34 @@ static const char *rc_side_name(unsigned side){
 static void rc_text(uint8_t*fb,EpdRect r,int px,const char*text,bool center,bool inverse){ui_text_box(fb,r,px,text,center?EPD_DRAW_ALIGN_CENTER:EPD_DRAW_ALIGN_LEFT,inverse);}
 static void rc_step_button(uint8_t *fb, EpdRect r, bool plus, bool enabled) {
     ui_fill_round_rect(fb,r,12,enabled ? 0xe8 : 0xf6);
+#if KIIKO_BOARD_METALIO47
     ui_draw_control_frame(fb,r,12,enabled ? 0x60 : 0xc0);
+#endif
     rc_text(fb,r,30,plus ? "+" : "−",true,false);
 }
-static void rc_card(uint8_t*fb,EpdRect r){ui_fill_round_rect(fb,r,20,UI_GRAY_WHITE);ui_draw_control_frame(fb,r,20,0x68);}
-static void rc_done(uint8_t*fb,const char*label){EpdRect r=rc_done_rect();ui_fill_round_rect(fb,r,20,UI_GRAY_BLACK);rc_text(fb,(EpdRect){50,1146,584,48},26,label,true,true);}
+static void rc_card(uint8_t *fb, EpdRect r) {
+#if KIIKO_BOARD_METALIO47
+    ui_fill_round_rect(fb,r,20,UI_GRAY_WHITE);
+    ui_draw_control_frame(fb,r,20,0x68);
+#else
+    ui_fill_round_rect(fb,r,20,UI_MAIN_MODULE_GRAY);
+#endif
+}
+static void rc_done(uint8_t *fb, const char *label) {
+#if KIIKO_BOARD_METALIO47
+    EpdRect r=rc_done_rect();ui_fill_round_rect(fb,r,20,UI_GRAY_BLACK);rc_text(fb,(EpdRect){50,1146,584,48},26,label,true,true);
+#else
+    (void)label;
+    ui_nav_draw_reader_back_hint(fb);
+#endif
+}
 static void rc_link(uint8_t*fb,EpdRect r,const char*title,const char*value){
     rc_card(fb,r);
     if(r.height<100){
-        rc_text(fb,(EpdRect){r.x+21,r.y+17,r.width-240,50},26,title,false,false);
-        rc_text(fb,(EpdRect){r.x+r.width-200,r.y+17,145,50},24,value,true,false);
+        const int label_height = 50;
+        const int y = r.y + (KIIKO_BOARD_METALIO47 ? 17 : (r.height - label_height) / 2);
+        rc_text(fb,(EpdRect){r.x+21,y,r.width-240,label_height},26,title,false,false);
+        rc_text(fb,(EpdRect){r.x+r.width-200,y,145,label_height},24,value,true,false);
         ui_draw_icon(fb,r.x+r.width-25,r.y+r.height/2,25,UI_ICON_CHEVRON_RIGHT,0x38);return;
     }
     rc_text(fb,(EpdRect){r.x+21,r.y+12,r.width-42,44},r.height>120?30:26,title,false,false);
@@ -83,25 +141,42 @@ static void rc_link(uint8_t*fb,EpdRect r,const char*title,const char*value){
     ui_draw_icon(fb,r.x+r.width-25,r.y+r.height-36,25,UI_ICON_CHEVRON_RIGHT,0x38);
 }
 static void rc_toggle_card(uint8_t*fb,EpdRect r,const char*title,bool on){
-    rc_card(fb,r);rc_text(fb,(EpdRect){r.x+21,r.y+8,r.width-42,38},23,title,false,false);
-    int row = r.y + r.height - 54;
+    rc_card(fb,r);
+    const int row = r.y + r.height - 54;
+    const int title_height = r.height < 100 ? 32 : 38;
+    rc_text(fb,(EpdRect){r.x+21,r.y+8,r.width-42,title_height},23,title,false,false);
     rc_text(fb,(EpdRect){r.x+21,row,r.width-122,44},26,on?"开启":"关闭",false,false);
     draw_reading_switch(fb,(EpdRect){r.x+r.width-89,row+8,69,39},on);
 }
 static void rc_draw_settings(uint8_t*fb){
     ui_text_set_system_scale(true);int top=rc_root_top();draw_sheet(fb,top,"阅读设置");
     static const char*const tabs[]={"排版","翻页","手势"};
-    ui_fill_round_rect(fb,(EpdRect){36,top+96,612,54},18,0xe8);
+#if KIIKO_BOARD_METALIO47
+    const uint8_t module = 0xe8, effect = UI_GRAY_WHITE;
+#else
+    const uint8_t module = UI_MAIN_MODULE_GRAY, effect = UI_MAIN_MODULE_GRAY;
+#endif
+    ui_fill_round_rect(fb,(EpdRect){36,top+96,612,54},18,module);
     for(int i=0;i<3;++i){EpdRect r=rc_tab_rect(i);if(i==(int)s_rc_tab)ui_fill_round_rect(fb,r,15,UI_GRAY_BLACK);rc_text(fb,r,26,tabs[i],true,i==(int)s_rc_tab);}
     if(s_rc_tab==0){
         const char*const titles[]={"文字设置","排版设置","阅读显示","阅读线"};
+#if KIIKO_BOARD_METALIO47
         const char*const values[]={"字号 · 字体 · 字重","边距 · 行距 · 缩进","全屏 · 图片 · 竖排","样式 · 范围 · 位置"};
+#else
+        const char*const values[]={"字号 · 字体 · 字重","边距 · 行距 · 缩进","图片 · 竖排","样式 · 范围"};
+#endif
         for(int i=0;i<4;++i)rc_link(fb,rc_grid_rect(i),titles[i],values[i]);
+#if KIIKO_BOARD_METALIO47
         rc_link(fb,rc_heading_link_rect(),"章节题头",rc_heading_styles[app_settings_book_heading_style()]);
+#endif
     }else if(s_rc_tab==1){
-        rc_text(fb,(EpdRect){42,746,590,30},21,"翻页效果",false,false);
+        rc_text(fb,(EpdRect){42,rc_effect_rect(0).y-40,590,30},21,"翻页效果",false,false);
         for(int i=0;i<RC_EFFECT_COUNT;++i){EpdRect r=rc_effect_rect(i);bool on=app_settings_reader_turn_effect()==rc_effect_id(i);
-            ui_fill_round_rect(fb,r,17,on?UI_GRAY_BLACK:0xf0);ui_draw_control_frame(fb,r,17,on?UI_GRAY_BLACK:0x98);rc_text(fb,r,24,rc_effect_name(i),true,on);}
+            ui_fill_round_rect(fb,r,17,on?UI_GRAY_BLACK:effect);
+#if KIIKO_BOARD_METALIO47
+            ui_draw_control_frame(fb,r,17,on?UI_GRAY_BLACK:0x98);
+#endif
+            rc_text(fb,r,24,rc_effect_name(i),true,on);}
         char value[24];unsigned full=app_settings_reader_full_pages();if(full)snprintf(value,sizeof(value),"每 %u 页",full);else snprintf(value,sizeof(value),"不强制");
         rc_link(fb,rc_refresh_rect(),"全刷间隔",value);
         rc_toggle_card(fb,rc_auto_card(0),"自动翻页",s_rc_auto.running);
@@ -109,7 +184,8 @@ static void rc_draw_settings(uint8_t*fb){
         EpdRect card = rc_auto_card(1), step = rc_interval_rect(0);
         snprintf(value,sizeof(value),"%u 秒",seconds);
         rc_card(fb,card);
-        rc_text(fb,(EpdRect){card.x+21,card.y+8,card.width-42,38},23,"翻页间隔",false,false);
+        const int title_height = card.height < 100 ? 32 : 38;
+        rc_text(fb,(EpdRect){card.x+21,card.y+8,card.width-42,title_height},23,"翻页间隔",false,false);
         rc_text(fb,(EpdRect){card.x+82,step.y,134,step.height},26,value,true,false);
         for (unsigned i=0; i<2; ++i) {
             EpdRect r = rc_interval_rect(i);
@@ -117,24 +193,35 @@ static void rc_draw_settings(uint8_t*fb){
             rc_step_button(fb,r,i,enabled);
         }
     }else{
-        rc_link(fb,(EpdRect){36,746,612,110},"触摸操作","全屏示意 · 点按 · 长按 · 滑动");
-        rc_link(fb,(EpdRect){36,878,612,110},"点击翻页区域",app_settings_reader_vertical_turn()?"上下翻页":"左右翻页");
 #if KIIKO_BOARD_METALIO47
-        rc_link(fb,(EpdRect){36,1010,612,110},"按键控制","左键 · 圆圈键 · 右键");
+        rc_link(fb,rc_gesture_card(0),"触摸操作","全屏示意 · 点按 · 长按 · 滑动");
 #else
-        rc_link(fb,(EpdRect){36,1010,612,110},"按键控制","左键 · 中键 · 右键");
+        rc_link(fb,rc_gesture_card(0),"触摸操作","点按 · 长按 · 滑动");
+#endif
+        rc_link(fb,rc_gesture_card(1),"点击翻页区域",app_settings_reader_vertical_turn()?"上下翻页":"左右翻页");
+#if KIIKO_BOARD_METALIO47
+        rc_link(fb,rc_gesture_card(2),"按键控制","左键 · 圆圈键 · 右键");
+#else
+        rc_link(fb,rc_gesture_card(2),"按键控制","左键 · 中键 · 右键");
+        rc_toggle_card(fb,rc_gesture_card(3),"电源键翻页",app_settings_reader_power_turn());
 #endif
     }
     rc_done(fb,"完成");ui_text_set_system_scale(false);
 }
 static void rc_draw_display(uint8_t*fb){
     ui_text_set_system_scale(true);draw_sheet(fb,740,"阅读显示");draw_sheet_back(fb,740);
+#if KIIKO_BOARD_METALIO47
     rc_toggle_card(fb,rc_display_rect(0),"默认全屏",app_settings_reader_default_fullscreen());
     rc_toggle_card(fb,rc_display_rect(1),"关闭上下状态栏",app_settings_reader_immersive());
     rc_toggle_card(fb,rc_display_rect(2),"显示书内图片",!app_settings_reader_hide_images());
     rc_toggle_card(fb,rc_display_rect(3),"竖排（右至左）",app_settings_book_vertical());
+#else
+    rc_toggle_card(fb,rc_display_rect(0),"显示书内图片",!app_settings_reader_hide_images());
+    rc_toggle_card(fb,rc_display_rect(1),"竖排（右至左）",app_settings_book_vertical());
+#endif
     rc_done(fb,"返回排版");ui_text_set_system_scale(false);
 }
+#if KIIKO_BOARD_METALIO47
 static void rc_draw_heading_settings(uint8_t *fb) {
     ui_text_set_system_scale(true);
     draw_sheet(fb,RC_HEADING_TOP,"章节题头");draw_sheet_back(fb,RC_HEADING_TOP);
@@ -166,6 +253,7 @@ static void rc_draw_heading_settings(uint8_t *fb) {
     }
     rc_done(fb,"返回排版");ui_text_set_system_scale(false);
 }
+#endif
 static void rc_badge(uint8_t*fb,EpdRect r,const char*label,bool fixed,bool white){
     if(white)rc_card(fb,r);else ui_fill_round_rect(fb,r,12,UI_GRAY_BLACK);
     rc_text(fb,(EpdRect){r.x+10,r.y+4,r.width-44,r.height-8},25,label,true,!white);
@@ -177,11 +265,20 @@ static void rc_arrow(uint8_t*fb,int x1,int y1,int x2,int y2,uint8_t gray){
     if(abs(dx)>abs(dy)){int sign=dx>0?-1:1;epd_draw_line(x2,y2,x2+sign*12,y2-9,gray,fb);epd_draw_line(x2,y2,x2+sign*12,y2+9,gray,fb);}
     else{int sign=dy>0?-1:1;epd_draw_line(x2,y2,x2-9,y2+sign*12,gray,fb);epd_draw_line(x2,y2,x2+9,y2+sign*12,gray,fb);}
 }
-static unsigned rc_pool_count(unsigned group){return group==0?(KIIKO_BOARD_METALIO47?12:11):(KIIKO_BOARD_METALIO47?10:8);}
+static const uint8_t rc_quick_actions[]={
+    RC_BOOKMARK,RC_AUTOTURN,RC_EFFECT,RC_REFRESH,
+#if KIIKO_BOARD_METALIO47
+    RC_FULLSCREEN,
+#endif
+    RC_TOOLS,RC_TOOLS_TOGGLE,RC_GUIDE,RC_PREVIOUS,RC_NEXT,RC_NONE,
+#if KIIKO_BOARD_METALIO47
+    RC_LIGHT,
+#endif
+};
+static unsigned rc_pool_count(unsigned group){return group==0?sizeof(rc_quick_actions):(KIIKO_BOARD_METALIO47?10:8);}
 static unsigned rc_pool_action(unsigned group,unsigned index){
-    static const uint8_t quick[]={RC_BOOKMARK,RC_AUTOTURN,RC_EFFECT,RC_REFRESH,RC_FULLSCREEN,RC_TOOLS,RC_TOOLS_TOGGLE,RC_GUIDE,RC_PREVIOUS,RC_NEXT,RC_NONE,RC_LIGHT};
     static const uint8_t pages[]={RC_CONTENTS,RC_BOOKMARKS,RC_PROGRESS,RC_TEXT,RC_LAYOUT,RC_DISPLAY,RC_TURN_SETTINGS,RC_STATS,RC_BRIGHTNESS,RC_WARMTH};
-    return group==0?quick[index<12?index:10]:pages[index<10?index:0];
+    return group==0?(index<sizeof(rc_quick_actions)?rc_quick_actions[index]:RC_NONE):pages[index<10?index:0];
 }
 static unsigned rc_side_pool(unsigned index){
     static const uint8_t ids_s31[]={RC_SIDE_BRIGHTNESS,RC_SIDE_WARMTH,RC_SIDE_OFF,RC_SIDE_FONT,RC_SIDE_LINE};
@@ -211,7 +308,10 @@ static void rc_draw_menu(uint8_t*fb){
 }
 static void rc_draw_touch(uint8_t*fb){
     const reader_controls_config_t*c=app_settings_reader_controls();ui_text_set_system_scale(true);ui_clear_page(fb);rc_card(fb,(EpdRect){12,12,660,1192});
-    ui_draw_icon(fb,44,46,32,UI_ICON_SLIDERS_HORIZONTAL,0x38);ui_draw_icon(fb,640,46,32,UI_ICON_X,0x38);
+    ui_draw_icon(fb,44,46,32,UI_ICON_SLIDERS_HORIZONTAL,0x38);
+#if KIIKO_BOARD_METALIO47
+    ui_draw_icon(fb,640,46,32,UI_ICON_X,0x38);
+#endif
     ui_fill_round_rect(fb,(EpdRect){284,13,116,40},11,UI_GRAY_BLACK);ui_draw_icon(fb,342,32,27,UI_ICON_CHEVRON_DOWN,UI_GRAY_WHITE);
     rc_badge(fb,(EpdRect){210,83,264,56},"下拉 · 控制中心",true,false);
     rc_text(fb,(EpdRect){250,188,184,32},20,"上下滑动",true,false);rc_badge(fb,(EpdRect){224,230,236,56},"上下滑动翻页",true,false);
@@ -224,17 +324,26 @@ static void rc_draw_touch(uint8_t*fb){
         rc_badge(fb,rc_touch_rect(RC_SLOT_COUNT+side),rc_side_name(c->sides[side]),false,!c->sides[side]);
         rc_text(fb,(EpdRect){side?442:62,1026,180,28},19,side?"右侧纵滑":"左侧纵滑",true,false);
     }
-    snprintf(label,sizeof(label),"单击 · %s",c->actions[RC_TAP_CENTER]==RC_FULLSCREEN?"全屏":rc_action_name(c->actions[RC_TAP_CENTER]));rc_badge(fb,rc_touch_rect(RC_TAP_CENTER),label,false,false);
+    const unsigned center_action = c->actions[RC_TAP_CENTER];
+    const char *center_label = KIIKO_BOARD_METALIO47 && center_action==RC_FULLSCREEN
+        ? "全屏" : rc_action_name(center_action);
+    snprintf(label,sizeof(label),"单击 · %s",center_label);rc_badge(fb,rc_touch_rect(RC_TAP_CENTER),label,false,false);
     rc_text(fb,(EpdRect){132,1070,420,30},21,"底部三个区域：向上滑动",true,false);
     for(int i=0;i<3;++i){unsigned a=c->actions[RC_BOTTOM_LEFT+i];const char*name=a==RC_BOOKMARK?"书签":a==RC_TOOLS?"工具栏":a==RC_AUTOTURN?"自动翻页":rc_action_name(a);
         rc_badge(fb,rc_touch_rect(RC_BOTTOM_LEFT+i),name,false,false);int x=138+i*204;
         ui_fill_round_rect(fb,(EpdRect){x-37,1174,74,30},9,UI_GRAY_BLACK);ui_draw_icon(fb,x,1189,25,UI_ICON_CHEVRON_UP,UI_GRAY_WHITE);}
+#if !KIIKO_BOARD_METALIO47
+    ui_nav_draw_reader_back_hint(fb);
+#endif
     rc_draw_menu(fb);ui_text_set_system_scale(false);
 }
 static const int rc_more_slots[]={RC_BOTTOM_LEFT,RC_BOTTOM_CENTER,RC_BOTTOM_RIGHT,RC_HOLD,RC_TAP_CENTER,RC_DOUBLE_CENTER,-1,-1,-1,RC_TAP_PREVIOUS,RC_TAP_NEXT};
 static EpdRect rc_more_rect(unsigned i){return(EpdRect){36+(int)(i%2)*314,84+(int)(i/2)*174,298,154};}
 static void rc_draw_touch_more(uint8_t*fb){
-    const reader_controls_config_t*c=app_settings_reader_controls();ui_text_set_system_scale(true);ui_clear_page(fb);ui_draw_icon(fb,640,44,32,UI_ICON_X,0x38);
+    const reader_controls_config_t*c=app_settings_reader_controls();ui_text_set_system_scale(true);ui_clear_page(fb);
+#if KIIKO_BOARD_METALIO47
+    ui_draw_icon(fb,640,44,32,UI_ICON_X,0x38);
+#endif
     const char*const names[]={"底部左侧上滑","底部中间上滑","底部右侧上滑","正文长按","中间单击","中间双击","上下滑动","向左滑动","向右滑动","左侧单击","右侧单击"};
     for(unsigned i=0;i<11;++i){EpdRect r=rc_more_rect(i);rc_card(fb,r);int slot=rc_more_slots[i];
         rc_text(fb,(EpdRect){r.x+20,r.y+12,254,42},21,names[i],false,false);
@@ -257,7 +366,9 @@ static bool rc_draw_current(uint8_t*fb){
     switch(s_reader_panel){
     case READER_PANEL_REFRESH_SETTINGS:rc_draw_settings(fb);return true;
     case READER_PANEL_READING_DISPLAY:rc_draw_display(fb);return true;
+#if KIIKO_BOARD_METALIO47
     case READER_PANEL_HEADING_SETTINGS:rc_draw_heading_settings(fb);return true;
+#endif
     case READER_PANEL_TOUCH_SETTINGS:rc_draw_touch(fb);return true;
     case READER_PANEL_TOUCH_MORE:rc_draw_touch_more(fb);return true;
     case READER_PANEL_READING_LIGHT:rc_draw_light(fb);return true;

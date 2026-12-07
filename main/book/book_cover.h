@@ -15,6 +15,11 @@ bool book_image_grayscale(const uint8_t *data, size_t size, bool png,
 bool book_image_dimensions(const uint8_t *data, size_t size, bool png,
                            unsigned *width, unsigned *height);
 
+/// 从顺序输入逐行解码非交错 PNG。/ Decode non-interlaced PNG from a sequential input.
+typedef bool (*book_image_read_fn)(void *context, uint8_t *out, size_t bytes);
+bool book_png_read_grayscale(book_image_read_fn read, void *context, size_t bytes,
+                             unsigned width, unsigned height, uint8_t *out);
+
 /// 源图取样窗口，按「填满目标再居中裁剪」计算。
 /// 长宽比不同时按长边铺满、裁掉多余的一边，绝不拉伸。
 /// Source sampling window computed as cover-then-centre-crop: the longer side fills the target
@@ -25,6 +30,10 @@ typedef struct {
 
 book_crop_t book_cover_crop(unsigned src_width, unsigned src_height,
                             unsigned dst_width, unsigned dst_height);
+
+/// 居中裁剪并双线性缩放灰度封面。/ Center-crop and bilinearly resample a grayscale cover.
+bool book_cover_resample_gray(const uint8_t *src, unsigned width, unsigned height,
+                              unsigned out_width, unsigned out_height, uint8_t *out);
 
 /// 优先读取书内封面，缺少或无法解码时按书籍标识生成并缓存灰阶封面。
 /// Prefer a valid embedded cover; otherwise generate and cache a deterministic grayscale cover.
@@ -84,6 +93,11 @@ void book_cover_fast_cache_write(const char *path, const char *title, const char
 /// 仅文件/图像工作，不调用字库；1完成、0需要UI生成封面、-1失败。
 /// File/image work only, no font calls:1 ready,0 UI-generated cover needed,-1 failure.
 int book_cover_load_io(const char *path,const char *title,const char *author,uint8_t *out,bool list,unsigned *width,unsigned *height,bool *auto_cache);
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+/// PICO 先读灰阶成品；传 grid_hit 才允许回退旧网格。/ Prefer ready PICO thumbnails; pass grid_hit to allow old grid rasters.
+int book_cover_load_pico_thumb_io(const char *path, const char *title, const char *author,
+        uint8_t *out, bool decode, unsigned *width, unsigned *height, bool *auto_cache, bool *grid_hit);
+#endif
 /// 仅读取有效列表缓存的尺寸头，点阵命中时无需分配灰阶像素。/ Read validated list dimensions without a gray allocation on a packed-cache hit.
 bool book_cover_list_cache_dimensions(const char *path,const char *title,const char *author,unsigned *width,unsigned *height);
 /// 后台持久化UI生成的176x240封面。/ Persist an UI-generated176x240 cover in the worker.

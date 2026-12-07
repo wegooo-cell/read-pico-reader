@@ -16,7 +16,9 @@ static void rc_invalidate(void){
 }
 static app_redraw_t rc_open(app_ctx_t*ctx,reader_panel_t panel){
     rc_pause_auto();s_rc_menu_slot=-1;s_rc_double_pending=false;s_reader_tap.pending=false;s_reader_slider=-1;s_pressed_control=-1;
+#if KIIKO_BOARD_METALIO47
     if(s_reader_fullscreen)(void)toggle_reader_fullscreen(ctx);
+#endif
     s_reader_panel=panel;rc_invalidate();return APP_REDRAW_PAGE;
 }
 static app_redraw_t rc_to_root(app_ctx_t*ctx,unsigned tab){s_rc_menu_slot=-1;s_rc_tab=tab;return rc_open(ctx,READER_PANEL_REFRESH_SETTINGS);}
@@ -37,8 +39,9 @@ static app_redraw_t rc_execute(app_ctx_t*ctx,unsigned action){
             s_reader_panel=READER_PANEL_NONE;s_rc_auto_waiting=false;reader_auto_start(&s_rc_auto,ctx->now_ms,reader_controls_seconds(app_settings_reader_controls()));rc_notice(ctx,"自动翻页已开启");
         }
         return APP_REDRAW_PAGE;
-    case RC_EFFECT:{unsigned effect=rc_effect_next(app_settings_reader_turn_effect());app_settings_set_reader_turn_effect(effect);s_turns=0;invalidate_prep();for(unsigned i=0;i<RC_EFFECT_COUNT;++i)if(rc_effect_id(i)==effect){rc_notice(ctx,KIIKO_BOARD_READER_TURN_EFFECT_MAX==3?rc_effect_name(i):effect==0?"普通翻页":effect==1?"水波纹翻页":"速读黑白翻页");break;}return APP_REDRAW_PAGE;}
+    case RC_EFFECT:{unsigned effect=rc_effect_next(app_settings_reader_turn_effect());app_settings_set_reader_turn_effect(effect);s_turns=0;invalidate_prep();for(unsigned i=0;i<RC_EFFECT_COUNT;++i)if(rc_effect_id(i)==effect){rc_notice(ctx,rc_effect_name(i));break;}return APP_REDRAW_PAGE;}
     case RC_REFRESH:return reader_manual_refresh(ctx);
+#if KIIKO_BOARD_METALIO47
     case RC_FULLSCREEN:return toggle_reader_fullscreen(ctx);
     case RC_TOOLS:{
         app_redraw_t redraw=s_reader_fullscreen?toggle_reader_fullscreen(ctx):APP_REDRAW_PAGE;
@@ -46,6 +49,11 @@ static app_redraw_t rc_execute(app_ctx_t*ctx,unsigned action){
     case RC_TOOLS_TOGGLE:
         if(!s_reader_fullscreen)return toggle_reader_fullscreen(ctx);
         {app_redraw_t redraw=toggle_reader_fullscreen(ctx);s_reader_panel=READER_PANEL_TOOLS;rc_invalidate();return redraw;}
+#else
+    case RC_TOOLS:
+    case RC_TOOLS_TOGGLE:
+        return rc_open(ctx, s_reader_panel == READER_PANEL_TOOLS ? READER_PANEL_NONE : READER_PANEL_TOOLS);
+#endif
     case RC_GUIDE:
         if(!app_settings_toggle_book_reading_line()){rc_notice(ctx,"保存失败，请重试");return APP_REDRAW_PAGE;}
         rc_notice(ctx,app_settings_book_reading_line()?"阅读线已开启":"阅读线已关闭");
@@ -55,7 +63,9 @@ static app_redraw_t rc_execute(app_ctx_t*ctx,unsigned action){
     case RC_BOOKMARKS:
         s_bookmark_edit=s_bookmark_delete_confirm=s_bookmark_delete_error=false;s_bookmark_selected=0;s_bookmark_page=0;return rc_open(ctx,READER_PANEL_BOOKMARKS);
     case RC_PROGRESS:case RC_STATS:
+#if KIIKO_BOARD_METALIO47
         if(s_reader_fullscreen)(void)toggle_reader_fullscreen(ctx);
+#endif
         reader_chapter_jump_begin();rc_invalidate();return APP_REDRAW_PAGE;
     case RC_TEXT:s_rc_font_root=true;return rc_open(ctx,READER_PANEL_FONT_SETTINGS);
     case RC_LAYOUT:return rc_open(ctx,READER_PANEL_LAYOUT_SETTINGS);
@@ -79,6 +89,7 @@ static app_redraw_t rc_binding_tap(app_ctx_t*ctx,int x,int y){
         app_settings_set_reader_control(s_rc_menu_slot,rc_pool_action(s_rc_menu_group,index));
     if(ok)s_rc_menu_slot=-1;else rc_notice(ctx,"保存失败，请重试");return APP_REDRAW_PAGE;
 }
+#if KIIKO_BOARD_METALIO47
 static app_redraw_t rc_change_heading_size(app_ctx_t *ctx, unsigned size) {
     lock_draw();
     const size_t offset = book_layout_page_start_offset(s_page);
@@ -103,6 +114,7 @@ static app_redraw_t rc_change_heading_size(app_ctx_t *ctx, unsigned size) {
     return APP_REDRAW_PAGE;
 }
 
+#endif
 static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
     *handled=false;
     if(s_view!=READING||s_clear_confirm)return APP_REDRAW_NONE;
@@ -113,7 +125,11 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
     if(s_reader_panel==READER_PANEL_TOUCH_SETTINGS||s_reader_panel==READER_PANEL_TOUCH_MORE){
         *handled=true;rc_pause_auto();
         if(s_rc_menu_slot>=0)return rc_binding_tap(ctx,x,y);
+        if (ui_rect_hit(rc_done_rect(), x, y))
+            return s_reader_panel == READER_PANEL_TOUCH_MORE ? rc_open(ctx, READER_PANEL_TOUCH_SETTINGS) : rc_to_root(ctx, 2);
+#if KIIKO_BOARD_METALIO47
         if(ui_rect_hit((EpdRect){608,14,64,64},x,y))return s_reader_panel==READER_PANEL_TOUCH_MORE?rc_open(ctx,READER_PANEL_TOUCH_SETTINGS):rc_to_root(ctx,2);
+#endif
         if(s_reader_panel==READER_PANEL_TOUCH_SETTINGS){
             if(ui_rect_hit((EpdRect){12,14,64,64},x,y))return rc_open(ctx,READER_PANEL_TOUCH_MORE);
             const unsigned slots[]={RC_TAP_CENTER,RC_HOLD,RC_BOTTOM_LEFT,RC_BOTTOM_CENTER,RC_BOTTOM_RIGHT,RC_SLOT_COUNT,RC_SLOT_COUNT+1};
@@ -126,12 +142,17 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
     }
     if(s_reader_panel==READER_PANEL_READING_DISPLAY){
         *handled=true;if(y<740||ui_rect_hit((EpdRect){32,765,64,64},x,y)||ui_rect_hit(rc_done_rect(),x,y))return rc_to_root(ctx,0);
-        for(int i=0;i<4;++i)if(ui_rect_hit(rc_display_rect(i),x,y)){
+#if KIIKO_BOARD_METALIO47
+        for(int i=0;i<RC_DISPLAY_COUNT;++i)if(ui_rect_hit(rc_display_rect(i),x,y)){
             if(!i){if(!app_settings_set_reader_default_fullscreen(!app_settings_reader_default_fullscreen()))rc_notice(ctx,"保存失败，请重试");return APP_REDRAW_PAGE;}
             return apply_reader_option(ctx,i);
         }
+#else
+        for(int i=0;i<RC_DISPLAY_COUNT;++i)if(ui_rect_hit(rc_display_rect(i),x,y))return apply_reader_option(ctx,i+2);
+#endif
         return APP_REDRAW_NONE;
     }
+#if KIIKO_BOARD_METALIO47
     if (s_reader_panel == READER_PANEL_HEADING_SETTINGS) {
         *handled = true;
         if (rc_heading_back_hit(x,y))
@@ -160,6 +181,7 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
         }
         return APP_REDRAW_NONE;
     }
+#endif
     if(s_reader_panel==READER_PANEL_FONT_SETTINGS&&
        (ui_rect_hit(rc_done_rect(),x,y)||ui_rect_hit((EpdRect){32,reader_font_top()+25,64,64},x,y))){
         *handled=true;return s_rc_font_root?rc_to_root(ctx,0):rc_open(ctx,READER_PANEL_NONE);
@@ -171,9 +193,14 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
     if(s_reader_panel!=READER_PANEL_REFRESH_SETTINGS)return APP_REDRAW_NONE;
     *handled=true;rc_pause_auto();
     if(y<rc_root_top()||ui_rect_hit(rc_done_rect(),x,y))return rc_open(ctx,READER_PANEL_NONE);
-    for(int i=0;i<3;++i)if(ui_rect_hit(rc_tab_rect(i),x,y)){s_rc_tab=i;return APP_REDRAW_PAGE;}
+    for(int i=0;i<3;++i)if(ui_rect_hit(rc_tab_rect(i),x,y)){
+        if (s_rc_tab == (unsigned)i) return APP_REDRAW_NONE;
+        s_rc_tab=i;return APP_REDRAW_PAGE;
+    }
     if(s_rc_tab==0){
+#if KIIKO_BOARD_METALIO47
         if (ui_rect_hit(rc_heading_link_rect(),x,y)) return rc_open(ctx,READER_PANEL_HEADING_SETTINGS);
+#endif
         for(int i=0;i<4;++i)if(ui_rect_hit(rc_grid_rect(i),x,y)){
             const reader_panel_t panels[]={READER_PANEL_FONT_SETTINGS,READER_PANEL_LAYOUT_SETTINGS,READER_PANEL_READING_DISPLAY,READER_PANEL_RULE_SETTINGS};
             s_rc_font_root=true;return rc_open(ctx,panels[i]);}
@@ -197,9 +224,12 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
             return APP_REDRAW_PAGE;
         }
     }else{
-        if(ui_rect_hit((EpdRect){36,746,612,110},x,y)){s_rc_menu_slot=-1;return rc_open(ctx,READER_PANEL_TOUCH_SETTINGS);}
-        if(ui_rect_hit((EpdRect){36,878,612,110},x,y))return rc_open(ctx,READER_PANEL_TURN_SETTINGS);
-        if(ui_rect_hit((EpdRect){36,1010,612,110},x,y))return rc_open(ctx,READER_PANEL_KEY_SETTINGS);
+        if(ui_rect_hit(rc_gesture_card(0),x,y)){s_rc_menu_slot=-1;return rc_open(ctx,READER_PANEL_TOUCH_SETTINGS);}
+        if(ui_rect_hit(rc_gesture_card(1),x,y))return rc_open(ctx,READER_PANEL_TURN_SETTINGS);
+        if(ui_rect_hit(rc_gesture_card(2),x,y))return rc_open(ctx,READER_PANEL_KEY_SETTINGS);
+#if !KIIKO_BOARD_METALIO47
+        if(ui_rect_hit(rc_gesture_card(3),x,y))return apply_reader_option(ctx,0);
+#endif
     }
     return APP_REDRAW_NONE;
 }
@@ -227,6 +257,16 @@ static app_redraw_t rc_tick(app_ctx_t*ctx){
 }
 static app_redraw_t rc_bottom_swipe(app_ctx_t*ctx,const ui_gesture_event_t*ev,bool*handled){
     *handled=false;
+#if !KIIKO_BOARD_METALIO47
+    if (s_view == READING && s_text && !s_clear_confirm && !s_scan_pending && !ctx->consumed &&
+        reader_tools_visible() && ev->type == UI_GESTURE_SWIPE_D &&
+        ev->x0 < UI_LOCK_WIDTH && ev->y0 >= UI_READER_TOOLS_TOP && ev->y0 < UI_LOCK_HEIGHT) {
+        *handled = true;
+        s_pressed_control = s_reader_slider = -1;
+        s_reader_tap.pending = false;
+        return rc_open(ctx, READER_PANEL_NONE);
+    }
+#endif
     if(s_view!=READING||!s_text||s_clear_confirm||s_scan_pending||ctx->consumed||
        (s_reader_panel!=READER_PANEL_NONE&&s_reader_panel!=READER_PANEL_TOOLS)||
        ev->type!=UI_GESTURE_SWIPE_U||ev->y0<1096||ev->y0>=1216||ev->x0>=684)return APP_REDRAW_NONE;
@@ -235,7 +275,22 @@ static app_redraw_t rc_bottom_swipe(app_ctx_t*ctx,const ui_gesture_event_t*ev,bo
     app_redraw_t redraw=rc_execute(ctx,app_settings_reader_controls()->actions[slot]);
     return redraw==APP_REDRAW_NONE?APP_REDRAW_PAGE:redraw;
 }
-static bool rc_custom_modal(void){return s_view==READING&&(s_reader_panel==READER_PANEL_REFRESH_SETTINGS||s_reader_panel==READER_PANEL_READING_DISPLAY||s_reader_panel==READER_PANEL_HEADING_SETTINGS||s_reader_panel==READER_PANEL_TOUCH_SETTINGS||s_reader_panel==READER_PANEL_TOUCH_MORE||s_reader_panel==READER_PANEL_READING_LIGHT);}
+static bool rc_custom_modal(void) {
+    if (s_view != READING) return false;
+    switch (s_reader_panel) {
+    case READER_PANEL_REFRESH_SETTINGS:
+    case READER_PANEL_READING_DISPLAY:
+#if KIIKO_BOARD_METALIO47
+    case READER_PANEL_HEADING_SETTINGS:
+#endif
+    case READER_PANEL_TOUCH_SETTINGS:
+    case READER_PANEL_TOUCH_MORE:
+    case READER_PANEL_READING_LIGHT:
+        return true;
+    default:
+        return false;
+    }
+}
 static int rc_hit_target(int x,int y){
     if(s_rc_menu_slot>=0){EpdRect r=rc_menu_rect();if(!ui_rect_hit(r,x,y))return 999;
         bool side=s_rc_menu_slot>=RC_SLOT_COUNT;if(!side&&y<r.y+52)return 400+(x>=r.x+r.width/2);
@@ -253,9 +308,10 @@ static int rc_hit_target(int x,int y){
     }
     if(s_reader_panel==READER_PANEL_READING_DISPLAY){
         if(y<826||ui_rect_hit(rc_done_rect(),x,y))return 999;
-        for(int i=0;i<4;++i)if(ui_rect_hit(rc_display_rect(i),x,y))return 100+i;
+        for(int i=0;i<RC_DISPLAY_COUNT;++i)if(ui_rect_hit(rc_display_rect(i),x,y))return 100+i;
         return -1;
     }
+#if KIIKO_BOARD_METALIO47
     if (s_reader_panel == READER_PANEL_HEADING_SETTINGS) {
         if (rc_heading_back_hit(x,y)) return 999;
         for (unsigned plus = 0; plus < 2; ++plus)
@@ -266,19 +322,22 @@ static int rc_hit_target(int x,int y){
             if (ui_rect_hit(rc_heading_style_rect(i),x,y)) return 100+i;
         return -1;
     }
+#endif
     if(s_reader_panel==READER_PANEL_READING_LIGHT){if(y<876||ui_rect_hit(rc_done_rect(),x,y))return 999;return -1;}
     if(s_reader_panel==READER_PANEL_REFRESH_SETTINGS){
         if(y<rc_root_top()||ui_rect_hit(rc_done_rect(),x,y))return 999;
         for(int i=0;i<3;++i)if(ui_rect_hit(rc_tab_rect(i),x,y))return 10+i;
         if(s_rc_tab==0){
+#if KIIKO_BOARD_METALIO47
             if (ui_rect_hit(rc_heading_link_rect(),x,y)) return 104;
+#endif
             for(int i=0;i<4;++i)if(ui_rect_hit(rc_grid_rect(i),x,y))return 100+i;
         }
         if(s_rc_tab==1){for(int i=0;i<RC_EFFECT_COUNT;++i)if(ui_rect_hit(rc_effect_rect(i),x,y))return 100+i;
             if(ui_rect_hit(rc_refresh_rect(),x,y))return 110;
             if(ui_rect_hit(rc_auto_card(0),x,y))return 111;
             for(unsigned i=0;i<2;++i)if(ui_rect_hit(rc_interval_rect(i),x,y))return 112+i;}
-        if(s_rc_tab==2){for(int i=0;i<3;++i)if(ui_rect_hit((EpdRect){36,746+i*132,612,110},x,y))return 100+i;}
+        if(s_rc_tab==2){for(int i=0;i<(KIIKO_BOARD_METALIO47?3:4);++i)if(ui_rect_hit(rc_gesture_card(i),x,y))return 100+i;}
         return -1;
     }
     return -1;
@@ -343,8 +402,13 @@ static app_redraw_t rc_gesture(app_ctx_t*ctx,const ui_gesture_event_t*ev,bool*ha
 #if KIIKO_BOARD_METALIO47
             if(s_rc_side_action==RC_SIDE_BRIGHTNESS||s_rc_side_action==RC_SIDE_WARMTH)metalio_frontlight_commit();
 #endif
+#ifdef RC_APPLY_READER_LAYOUT
+            if(s_rc_side_action==RC_SIDE_FONT)return RC_APPLY_READER_LAYOUT(ctx,value,app_settings_book_line_spacing());
+            if(s_rc_side_action==RC_SIDE_LINE)return RC_APPLY_READER_LAYOUT(ctx,s_px,value);
+#else
             if(s_rc_side_action==RC_SIDE_FONT)return apply_reader_layout(ctx,value,s_margin,app_settings_book_line_spacing(),app_settings_book_paragraph_spacing(), s_margin_y);
             if(s_rc_side_action==RC_SIDE_LINE)return apply_reader_layout(ctx,s_px,s_margin,value,app_settings_book_paragraph_spacing(), s_margin_y);
+#endif
             return APP_REDRAW_PAGE;
         }
         if(changed){char text[64];snprintf(text,sizeof(text),"%s %d",rc_side_name(s_rc_side_action),value);rc_notice(ctx,text);render(ctx,ctx->fb);s_area=(EpdRect){208,150,268,68};s_mode=MODE_GL16;return APP_REDRAW_AREA;}

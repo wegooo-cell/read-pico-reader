@@ -66,6 +66,7 @@
 #include "book_excerpt.h"
 #include "ui_home_widget.h"
 #include "ui_home_clock.h"
+#include "ui_home_goal_layout.h"
 #include "ui_wallpaper.h"
 #include "ui_avatar.h"
 #include "read_pico_pmu.h"
@@ -277,7 +278,9 @@ static void scan_books(void) {
         if (!strcmp(app_settings_books_dir(), "/sdcard/books")) scan_root("/sdcard/book");
         scan_root(app_settings_books_dir());
     }
+#if !KIIKO_PICO_RESCUE_LAYOUT
     if (book_store_flash_ready()) scan_root("/flash/books");
+#endif
     for (int i=0;i<7;++i) {
         home_book_t *b=book_at(i);
         if (!b->path[0]) continue;
@@ -740,22 +743,36 @@ static void render_goal(uint8_t *fb) {
     snprintf(value,sizeof(value),"%u 分钟",today_seconds()/60);label(fb,648,678,30,value,EPD_DRAW_ALIGN_RIGHT,0);
     label(fb,36,744,30,"每日闭环目标",EPD_DRAW_ALIGN_LEFT,0);
     label(fb,36,784,22,"达到目标的日期会显示下划线",EPD_DRAW_ALIGN_LEFT,0x60);
-    ui_fill_round_rect(fb,(EpdRect){36,820,612,114},57,0xe0);
-    home_frame(fb,(EpdRect){36,820,612,114},57);
-    epd_fill_circle(99,877,43,0xff,fb);epd_fill_circle(585,877,43,0xff,fb);
-    circle_frame(fb,99,877,43);circle_frame(fb,585,877,43);
-    ui_fill_rect_fast((EpdRect){87,876,24,3},s_goal_draft==5?0xa0:0x30,fb);
-    ui_fill_rect_fast((EpdRect){573,876,24,3},s_goal_draft==180?0xa0:0x30,fb);
-    ui_fill_rect_fast((EpdRect){584,866,3,24},s_goal_draft==180?0xa0:0x30,fb);
-    snprintf(value,sizeof(value),"%u",s_goal_draft);label(fb,342,861,46,value,EPD_DRAW_ALIGN_CENTER,0);
-    label(fb,342,902,20,"分钟",EPD_DRAW_ALIGN_CENTER,0x50);
-    const unsigned presets[]={15,30,60};
-    for(unsigned i=0;i<3;++i) {
-        EpdRect box={36+i*214,920,184,56};ui_fill_round_rect(fb,box,28,s_goal_draft==presets[i]?0xe0:0xf0);home_frame(fb,box,28);
-        snprintf(value,sizeof(value),"%u 分钟",presets[i]);label(fb,box.x+92,948,25,value,EPD_DRAW_ALIGN_CENTER,0x20);
+    EpdRect stepper = ui_home_goal_stepper();
+    ui_fill_round_rect(fb, stepper, stepper.height / 2, 0xe0);
+    home_frame(fb, stepper, stepper.height / 2);
+    for (int increase = 0; increase <= 1; ++increase) {
+        EpdRect button = ui_home_goal_adjust(increase);
+        int radius = button.width / 2;
+        int cx = button.x + radius, cy = button.y + radius;
+        uint8_t ink = s_goal_draft == (increase ? 180 : 5) ? 0xa0 : 0x30;
+        epd_fill_circle(cx, cy, radius, 0xff, fb);
+        circle_frame(fb, cx, cy, radius);
+        ui_fill_rect_fast((EpdRect){cx-12, cy-1, 24, 3}, ink, fb);
+        if (increase) ui_fill_rect_fast((EpdRect){cx-1, cy-11, 3, 24}, ink, fb);
     }
-    if(s_save_error)label(fb,342,990,23,"保存未完成，请再试一次",EPD_DRAW_ALIGN_CENTER,0x30);
-    ui_fill_round_rect(fb,(EpdRect){36,1008,612,72},28,0x20);label(fb,342,1044,28,"保存",EPD_DRAW_ALIGN_CENTER,0xff);
+    int center_x = stepper.x + stepper.width / 2;
+    snprintf(value, sizeof(value), "%u", s_goal_draft);
+    label(fb, center_x, stepper.y + 34, 42, value, EPD_DRAW_ALIGN_CENTER, 0);
+    label(fb, center_x, stepper.y + 71, 20, "分钟", EPD_DRAW_ALIGN_CENTER, 0x50);
+
+    for (unsigned i = 0; i < sizeof(ui_home_goal_presets); ++i) {
+        EpdRect box = ui_home_goal_preset(i);
+        uint8_t minutes = ui_home_goal_presets[i];
+        ui_fill_round_rect(fb, box, box.height / 2, s_goal_draft == minutes ? 0xe0 : 0xf0);
+        home_frame(fb, box, box.height / 2);
+        snprintf(value, sizeof(value), "%u 分钟", minutes);
+        label(fb, box.x + box.width / 2, box.y + box.height / 2, 25, value, EPD_DRAW_ALIGN_CENTER, 0x20);
+    }
+    EpdRect save = ui_home_goal_save();
+    if (s_save_error) label(fb, center_x, save.y - 16, 23, "保存未完成，请再试一次", EPD_DRAW_ALIGN_CENTER, 0x30);
+    ui_fill_round_rect(fb, save, 28, 0x20);
+    label(fb, center_x, save.y + save.height / 2, 28, "保存", EPD_DRAW_ALIGN_CENTER, 0xff);
 }
 static void render_component_controls(uint8_t *fb) {
     circle_frame(fb,68,504,32);circle_frame(fb,616,504,32);
@@ -809,7 +826,7 @@ static void render(app_ctx_t *ctx,uint8_t *fb) {
     if(s_view==HOME_GOAL){s_widget_trail.valid=s_time_trail.valid=false;}
     s_widget_phase=s_time_phase=clock_phase_now(&s_date);
     if(s_view==HOME_ROOT){ui_root_background(fb);ui_fill_round_rect(fb,(EpdRect){24,632,320,374},24,UI_GRAY_WHITE);ui_fill_round_rect(fb,(EpdRect){354,632,300,374},24,UI_GRAY_WHITE);render_root(fb);}else if(s_view==HOME_GOAL)render_goal(fb);else if(s_view==HOME_TIME)render_time(fb);else render_components(fb);
-    if(s_press_pending && !continue_card_pressed())ui_draw_selected_round_rect(fb,s_pressed,s_pressed.width==60?30:s_pressed.width==64?32:s_pressed.width==86?43:s_pressed.height==76?38:20);
+    if(s_press_pending && !continue_card_pressed())ui_draw_selected_round_rect(fb,s_pressed,s_pressed.width==60?30:s_pressed.width==64?32:s_pressed.width==2*UI_HOME_GOAL_ADJUST_RADIUS?UI_HOME_GOAL_ADJUST_RADIUS:s_pressed.height==76?38:20);
     if(s_view!=HOME_ROOT)ui_nav_draw(fb,0);
 }
 static enum EpdDrawError present_clock_area(app_ctx_t *ctx,EpdRect area) {
@@ -1117,9 +1134,12 @@ static EpdRect control(int x,int y) {
     }
     if((s_view==HOME_COMPONENT||s_view==HOME_TIME)&&hit((EpdRect){36,996,612,76},x,y))return(EpdRect){36,996,612,76};
     if(s_view==HOME_GOAL) {
-        if(hit((EpdRect){56,834,86,86},x,y))return(EpdRect){56,834,86,86};
-        if(hit((EpdRect){542,834,86,86},x,y))return(EpdRect){542,834,86,86};
-        if(hit((EpdRect){36,1008,612,72},x,y))return(EpdRect){36,1008,612,72};
+        EpdRect decrease = ui_home_goal_adjust(false);
+        EpdRect increase = ui_home_goal_adjust(true);
+        EpdRect save = ui_home_goal_save();
+        if (hit(decrease, x, y)) return decrease;
+        if (hit(increase, x, y)) return increase;
+        if (hit(save, x, y)) return save;
     }
     return(EpdRect){0};
 }
@@ -1182,12 +1202,20 @@ static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
         if(hit((EpdRect){36,996,612,76},x,y)){s_view=HOME_COMPONENT;s_component_browse=app_settings_home_component();s_save_error=false;return APP_REDRAW_PAGE;}
     }else if(s_view==HOME_GOAL) {
         uint8_t old=s_goal_draft;
-        if(hit((EpdRect){56,834,86,86},x,y)&&s_goal_draft>5)s_goal_draft-=5;
-        else if(hit((EpdRect){542,834,86,86},x,y)&&s_goal_draft<180)s_goal_draft+=5;
-        else if(hit((EpdRect){36,1008,612,72},x,y)) {
-            s_save_error=app_settings_set_home_goal_minutes(s_goal_draft)!=ESP_OK;if(!s_save_error) s_view=HOME_ROOT;
+        if (hit(ui_home_goal_adjust(false), x, y) && s_goal_draft > 5) s_goal_draft -= 5;
+        else if (hit(ui_home_goal_adjust(true), x, y) && s_goal_draft < 180) s_goal_draft += 5;
+        else if (hit(ui_home_goal_save(), x, y)) {
+            s_save_error = app_settings_set_home_goal_minutes(s_goal_draft) != ESP_OK;
+            if (!s_save_error) s_view = HOME_ROOT;
             return APP_REDRAW_PAGE;
-        }else {const uint8_t presets[]={15,30,60};for(int i=0;i<3;++i)if(hit((EpdRect){36+i*214,920,184,56},x,y))s_goal_draft=presets[i];}
+        } else {
+            for (unsigned i = 0; i < sizeof(ui_home_goal_presets); ++i) {
+                if (hit(ui_home_goal_preset(i), x, y)) {
+                    s_goal_draft = ui_home_goal_presets[i];
+                    break;
+                }
+            }
+        }
         if(old!=s_goal_draft){s_area=(EpdRect){36,198,612,830};return APP_REDRAW_AREA;}
     }else {
         int tab=ui_nav_hit(x,y);if(tab>=0){ui_nav_request(ctx,tab);return APP_REDRAW_NONE;}

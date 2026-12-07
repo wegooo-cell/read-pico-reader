@@ -58,7 +58,7 @@
 /// Lock-face standby policy (light/deep/off): Metalio only; the Pico PMU decides standby.
 #define KIIKO_BOARD_HAS_LOCK_SLEEP_POLICY 0
 /// PICO效果ID为0普通、1水波纹、3快速；旧2迁移到3，不再显示旧入口。/ Pico exposes0 ordinary,1 ripple,3 fast; migrate retired2 into3.
-#define KIIKO_BOARD_READER_TURN_EFFECT_MAX 3
+#define KIIKO_BOARD_READER_TURN_EFFECT_MAX 1
 
 /* ---- 备份与设备名 / Backup and device name ---- */
 /// 设置备份文件名前缀与默认设备名；升级后要与本机旧固件的取值一致，否则备份认不出来。

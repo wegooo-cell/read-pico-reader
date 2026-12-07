@@ -6,6 +6,10 @@
 #include "ui_ime_phrases.h"
 #include "read_pico_search.h"
 #include "esp_heap_caps.h"
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#include "font/ttf_font.h"
+#include "font/ui_font.h"
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +73,10 @@ static void glyph(uint32_t cp, char text[5]) {
 typedef struct { ui_ime_result_t *out; size_t skip, seen; } pager_t;
 static bool add(pager_t *page, const char *text, const char *roman, size_t consume) {
     if (strlen(text) >= UI_IME_TEXT_MAX) return false;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+    // 只为有字形的候选分页，系统字体可补回少见字。/ Paginate renderable candidates; the system face can supply rare glyphs.
+    if (!ui_font_has_text(text) && !ttf_font_has_text(text)) return false;
+#endif
     if (page->seen++ < page->skip) return false;
     ui_ime_result_t *out = page->out;
     if (out->count == UI_IME_CANDIDATES) { out->has_more = true; return true; }

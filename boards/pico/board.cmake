@@ -7,3 +7,8 @@ set(KIIKO_BOARD_SOURCES "${CMAKE_CURRENT_LIST_DIR}/board_hw.c")
 if(NOT SDKCONFIG AND NOT CMAKE_SCRIPT_MODE_FILE)
     set(SDKCONFIG "${KIIKO_SOURCE_ROOT}/sdkconfig.${KIIKO_BOARD}")
 endif()
+
+# This PICO tree targets the single-main flash layout.
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    add_compile_definitions(KIIKO_PICO_RESCUE_LAYOUT=1)
+endif()

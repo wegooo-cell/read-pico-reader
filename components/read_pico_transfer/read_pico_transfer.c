@@ -1574,7 +1574,9 @@ static esp_err_t books_handler(httpd_req_t *req) {
 static const char *title_root(const char *choice) {
     if (!strcmp(choice, "legacy") && !s_cfg.is_flash) return "/sdcard/book";
     if (!strcmp(choice, "books") && !s_cfg.is_flash) return s_cfg.root_dir;
+#if !KIIKO_PICO_RESCUE_LAYOUT
     if (!strcmp(choice, "flash")) return "/flash/books";
+#endif
     return NULL;
 }
 static bool recv_small_body(httpd_req_t *req, char *body, size_t cap) {
@@ -2206,7 +2208,7 @@ void read_pico_transfer_stop(void) {
 }
 
 esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
-    if (!cfg || (cfg->cover_lookup && !cfg->network_only) ||
+    if (!cfg || ((cfg->cover_lookup || cfg->weather_only) && !cfg->network_only) ||
         (cfg->network_only && cfg->mode != READ_PICO_TRANSFER_MODE_STA) ||
         (!cfg->network_only && (!cfg->root_dir || !cfg->free_bytes_cb)) ||
         (cfg->root_dir && strlen(cfg->root_dir) >= sizeof(s_root)) ||
@@ -2241,6 +2243,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     s_status.wifi_enabled = true;
     s_status.mode = cfg->mode;
     s_status.cover_lookup = cfg->cover_lookup;
+    s_status.weather_only = cfg->weather_only;
     portEXIT_CRITICAL(&s_lock);
     transfer_credentials_t saved = {0};
     wifi_config_t wifi = {0};
@@ -3301,7 +3304,9 @@ static esp_err_t books_handler(httpd_req_t *req) {
 static const char *title_root(const char *choice) {
     if (!strcmp(choice, "legacy") && !s_cfg.is_flash) return "/sdcard/book";
     if (!strcmp(choice, "books") && !s_cfg.is_flash) return s_cfg.root_dir;
+#if !KIIKO_PICO_RESCUE_LAYOUT
     if (!strcmp(choice, "flash")) return "/flash/books";
+#endif
     return NULL;
 }
 static bool recv_small_body(httpd_req_t *req, char *body, size_t cap) {
@@ -3923,7 +3928,7 @@ void read_pico_transfer_stop(void) {
 }
 
 esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
-    if (!cfg || (cfg->cover_lookup && !cfg->network_only) ||
+    if (!cfg || ((cfg->cover_lookup || cfg->weather_only) && !cfg->network_only) ||
         (cfg->network_only && cfg->mode != READ_PICO_TRANSFER_MODE_STA) ||
         (!cfg->network_only && (!cfg->root_dir || !cfg->free_bytes_cb)) ||
         (cfg->root_dir && strlen(cfg->root_dir) >= sizeof(s_root)) ||
@@ -3947,6 +3952,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     s_status.wifi_enabled = true;
     s_status.mode = cfg->mode;
     s_status.cover_lookup = cfg->cover_lookup;
+    s_status.weather_only = cfg->weather_only;
     portEXIT_CRITICAL(&s_lock);
     transfer_credentials_t saved = {0};
     wifi_config_t wifi = {0};
@@ -4079,6 +4085,7 @@ fail:
 
 #ifndef READ_PICO_TRANSFER_HOST_TEST
 #define WIFI_IDLE_US INT64_C(120000000)
+#define WEATHER_WIFI_IDLE_US INT64_C(5000000)
 
 // HTTP 服务串行派发请求。自动关 WiFi 与新请求共用准入锁。
 // The HTTP task dispatches serially; idle shutdown and new requests share the admission lock.
@@ -4116,8 +4123,10 @@ void read_pico_transfer_idle_poll(bool in_use) {
     portENTER_CRITICAL(&s_lock);
     bool expired = false;
     if (s_status.wifi_enabled && !s_stopping) {
+        const int64_t idle_limit = s_status.weather_only && s_status.state != READ_PICO_TRANSFER_STARTING
+            ? WEATHER_WIFI_IDLE_US : WIFI_IDLE_US;
         if (in_use || s_upload_active || s_time_active) s_wifi_last_use_us = now;
-        else if (!s_config_busy && !s_http_active && now - s_wifi_last_use_us >= WIFI_IDLE_US) {
+        else if (!s_config_busy && !s_http_active && now - s_wifi_last_use_us >= idle_limit) {
             s_stopping = true;
             expired = true;
         }

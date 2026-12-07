@@ -63,9 +63,19 @@ bool app_settings_home_full_refresh(void);
 /// 时间显示是否使用12小时制 / Whether clocks use a12-hour format.
 bool app_settings_clock_12h(void);
 void app_settings_set_clock_12h(bool enabled);
-/// 低残影模式：阅读时全程保持EPD高压轨 / Low-ghost mode: keep the EPD rails high while reading.
+#if KIIKO_BOARD_METALIO47
+/// Keep the EPD rails high while reading.
 bool app_settings_low_ghost(void);
 void app_settings_set_low_ghost(bool enabled);
+#else
+/// 保留旧显示驱动的默认档。/ Retain the default profile for the public display driver.
+static inline bool app_settings_low_ghost(void) { return false; }
+typedef enum {
+    APP_NAV_ROUNDED, APP_NAV_SQUARE, APP_NAV_MINIMAL, APP_NAV_STYLE_COUNT
+} app_nav_style_t;
+app_nav_style_t app_settings_nav_style(void);
+bool app_settings_set_nav_style(app_nav_style_t style);
+#endif
 void app_settings_set_home_full_refresh(bool enabled);
 /// 首页组件无配置时默认Moon Clock；选择与每日目标掉电保存。/ Default to Moon Clock when unconfigured; persist the widget and daily goal.
 typedef enum {
@@ -73,6 +83,35 @@ typedef enum {
     // 3为旧组件的保留编号，不能重排已有配置。/ ID 3 is retired; preserve existing persisted IDs.
     APP_HOME_MOON = 4, APP_HOME_KEHAI = 5, APP_HOME_DALI = 6, APP_HOME_CAT = 7, APP_HOME_HOUSE = 8, APP_HOME_COMPONENT_COUNT = 9
 } app_home_component_t;
+#if !KIIKO_BOARD_METALIO47
+typedef enum {
+    APP_HOME_WIDGET_COVER, APP_HOME_WIDGET_CLOCK, APP_HOME_WIDGET_WEATHER, APP_HOME_WIDGET_PAIR,
+    APP_HOME_WIDGET_PAIR_WEATHER_FIRST,
+    APP_HOME_WIDGET_COVER_CLOCK, APP_HOME_WIDGET_CLOCK_COVER,
+    APP_HOME_WIDGET_COVER_WEATHER, APP_HOME_WIDGET_WEATHER_COVER,
+    APP_HOME_WIDGET_WEATHER_WIDE, APP_HOME_WIDGET_CLOCK_WIDE,
+    APP_HOME_WIDGET_MODE_COUNT,
+} app_home_widget_mode_t;
+typedef enum { HOME_CLOCK_FLOWER, HOME_CLOCK_ROUND, HOME_CLOCK_DOT, HOME_CLOCK_WIDE, HOME_CLOCK_STYLE_COUNT } home_clock_style_t;
+app_home_widget_mode_t app_settings_home_widget_mode(void);
+bool app_settings_home_widget_background(void);
+home_clock_style_t app_settings_home_compact_clock(void);
+bool app_settings_home_dot_weather(void);
+bool app_settings_sound_feedback(void);
+bool app_settings_set_sound_feedback(bool enabled);
+#if !KIIKO_BOARD_METALIO47
+bool app_settings_battery_percent(void);
+bool app_settings_set_battery_percent(bool enabled);
+#endif
+typedef struct {
+    char province[48], city[48], county[48];
+} app_weather_location_t;
+const app_weather_location_t *app_settings_home_weather_location(void);
+uint32_t app_settings_home_weather_revision(void);
+bool app_settings_set_home_widgets(app_home_widget_mode_t mode, bool background, home_clock_style_t compact_clock,
+                                   bool dot_weather);
+bool app_settings_set_home_weather_location(const app_weather_location_t *location);
+#endif
 app_home_component_t app_settings_home_component(void);
 esp_err_t app_settings_set_home_component(app_home_component_t component);
 uint8_t app_settings_home_goal_minutes(void);
@@ -110,6 +149,18 @@ uint8_t app_settings_system_contrast(void);
 void app_settings_set_system_contrast(uint8_t percent);
 /// 锁屏样式和壁纸路径。/ Lock style and wallpaper image path.
 /// 锁屏：0阅读票根、1壁纸、2书架拼贴、3透明书封。/ Lock: ticket (0), wallpaper (1), collage (2), PNG cover (3).
+#if !KIIKO_BOARD_METALIO47
+enum { APP_LOCK_TICKET, APP_LOCK_WALLPAPER, APP_LOCK_COLLAGE, APP_LOCK_PNG_COVER,
+       APP_LOCK_PRESS, APP_LOCK_RINGS };
+#if !KIIKO_BOARD_METALIO47
+typedef enum { APP_LOCK_ART_IMAGE, APP_LOCK_ART_BOOK } app_lock_art_source_t;
+app_lock_art_source_t app_settings_lock_art_source(uint8_t style);
+const char *app_settings_lock_art_wallpaper(uint8_t style);
+bool app_settings_set_lock_art_source(uint8_t style, app_lock_art_source_t source, const char *path);
+#endif
+uint8_t app_settings_reader_lock_style(void);
+bool app_settings_set_reader_lock_style(uint8_t style);
+#endif
 uint8_t app_settings_lock_style(void);
 void app_settings_set_lock_style(uint8_t style);
 const char* app_settings_bookmark_path(void);
@@ -220,6 +271,10 @@ void app_settings_set_shelf_recent_sort(bool on);
 /// by default. Turning it off tears the whole stack down and returns NimBLE's memory.
 bool app_settings_ble_turner(void);
 void app_settings_set_ble_turner(bool on);
+#if !KIIKO_BOARD_METALIO47
+bool app_settings_ble_reverse(void);
+void app_settings_set_ble_reverse(bool reverse);
+#endif
 /// S31快充：默认开启；关闭回到标准充电电流，切换立即生效并掉电保存。/ S31 fast charge: on by default; off returns to the standard current, and the choice persists.
 bool app_settings_fast_charge(void);
 void app_settings_set_fast_charge(bool on);
@@ -290,14 +345,13 @@ int app_settings_book_paragraph_spacing(void);
 void app_settings_set_book_paragraph_spacing(int percent);
 /// 同一次提交保存阅读排版，失败保留当前运行设置。/ Commit reader layout together, retaining live settings on failure.
 bool app_settings_try_book_layout(uint8_t px, uint8_t margin, int line, int paragraph, uint8_t margin_y);
+uint32_t app_settings_book_edges(void);
+bool app_settings_try_book_layout_edges(uint8_t px, int line, int paragraph, uint32_t edges);
 /// 书架样式：1 深色书轨、2 亚克力、5 列表、6 液态玻璃；旧3/4安全回退2。/ Shelf styles: rail (1), acrylic (2), list (5), liquid glass (6); retired IDs 3/4 fall back to 2.
 uint8_t app_settings_shelf_style(void);
 /// 三种封面书架的进度角标，不影响列表进度。/ Progress badges on cover shelves, independent of list metadata.
 bool app_settings_shelf_progress_badges(void);
 bool app_settings_set_shelf_progress_badges(bool on);
-/// 书架封面开关：关闭时书架只显示书名卡，不读取、解码或预热封面；管理页与主页不受影响。/ Shelf-cover switch: when off the shelf shows title cards only and never reads, decodes or warms covers; management and Home are unaffected.
-bool app_settings_shelf_covers(void);
-bool app_settings_set_shelf_covers(bool on);
 void app_settings_set_shelf_style(uint8_t style);
 /// 固定 TF 根目录：/sdcard/books 与 /sdcard/fonts；旧配置/备份不能修改。/ Fixed TF roots, unaffected by legacy settings/backups.
 const char* app_settings_books_dir(void);
@@ -318,3 +372,6 @@ esp_err_t app_settings_sync_import(const uint8_t *data, size_t length);
 /// 校验备份后恢复 NVS；缺失的外部字体或壁纸回退到内建资源。
 /// Validate before restoring NVS; missing external assets fall back safely.
 esp_err_t app_settings_backup_restore(void);
+// 未提交恢复日志保留到回退成功；无日志返回ESP_ERR_NOT_FOUND。
+// Keep unfinished restore journals until rollback succeeds.
+esp_err_t app_settings_restore_recover(void);

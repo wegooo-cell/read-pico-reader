@@ -53,6 +53,7 @@
 #include "book_lock_collage.h"
 #include "book_lock_bookmark.h"
 #include "book_ticket.h"
+#include "ui_lock_pattern.h"
 #include "display.h"
 #include "e0470_epaper_waveform.h"
 #include "ota_online.h"
@@ -81,7 +82,9 @@
 static const char* TAG = "read_pico";
 static bool s_lock_feedback_visible, s_lock_feedback_failed;
 
-#define APP_LOCK_LIGHT_SLEEP_MS (10U * 60U * 1000U)
+bool app_book_render_lock_background(uint8_t *fb);
+
+#define APP_LOCK_LIGHT_SLEEP_MS (30U * 60U * 1000U)
 #define APP_LOCK_KEY_POLL_US (2LL * 1000 * 1000)
 #define APP_LOCK_STUCK_IRQ_US (3LL * 1000 * 1000)
 #define APP_LOCK_SLEEP_ERROR_LIMIT 5
@@ -109,9 +112,10 @@ void app_lock_feedback(EpdiyHighlevelState *hl) {
 }
 
 static bool draw_wallpaper(uint8_t *framebuffer) {
-    const char *path = app_settings_wallpaper_path();
-    return app_settings_lock_style() == 1 &&
-        ui_wallpaper_prepare_lock(framebuffer,path);
+    const uint8_t style = app_settings_lock_style();
+    if (ui_lock_pattern_style(style)) return ui_lock_pattern_draw_selected(framebuffer, style);
+    return style == APP_LOCK_WALLPAPER &&
+        ui_wallpaper_prepare_lock(framebuffer, app_settings_wallpaper_path());
 }
 
 static cst836u_handle_t s_tp;
@@ -130,6 +134,7 @@ void app_sleep_bind(cst836u_handle_t tp, sc7a20h_handle_t acc) {
 // 触摸、加速度计都在常开 3V3 上，ESP 浅睡或 EN 拉低都不会断它们的电，必须主动送进最低功耗态。
 // Touch and accelerometer sit on the always-on 3V3; neither light sleep nor EN low cuts them, so park them explicitly.
 static void periph_suspend(bool host_off) {
+    read_pico_buzzer_feedback_stop();
     if (read_pico_buzzer_score_busy()) (void)read_pico_buzzer_score_stop();
     esp_err_t ioe = read_pico_ioe_sleep(host_off);
     if (ioe != ESP_OK) ESP_LOGW(TAG, "ioe sleep %s", esp_err_to_name(ioe));
@@ -675,21 +680,30 @@ void enter_lock_and_sleep(
     uint8_t* framebuffer = epd_hl_get_framebuffer(hl);
     // 主动拼贴只在当前页上局部显示圆锁；各样式在RAM中准备完整最终画面。
     // Manual collages show a local badge over the current page; compose each complete final frame in RAM.
-    uint8_t lock_style = app_settings_lock_style();
-    // 透明书封保留当前页面作为底图，不清白、不重排阅读页，也不读取旧阅读快照。
-    // Keep the current page beneath the PNG; no white reset, reader reflow or old reader snapshot.
-    if (lock_style != 3) epd_hl_set_all_white(hl);
-    else memcpy(framebuffer,hl->back_fb,(size_t)epd_width()*epd_height()/2);
-    bool ticket = lock_style == 0;
-    bool system_lock = ticket || lock_style == 2 || lock_pin_enabled();
+    uint8_t lock_style = ui_lock_pattern_effective_style(reader_background);
+    const bool reader_art = lock_style == APP_LOCK_TICKET || lock_style == APP_LOCK_PNG_COVER;
+    if (!reader_background) {
+        epd_hl_set_all_white(hl);
+    } else if (!reader_art || !app_book_render_lock_background(framebuffer)) {
+        memcpy(framebuffer, hl->back_fb, (size_t)epd_width() * epd_height() / 2);
+    }
+    const bool system_lock = lock_style != APP_LOCK_WALLPAPER || lock_pin_enabled();
     app_lock_font_t lock_font = {0};
     if (system_lock) app_font_begin_lock(&lock_font);
-    // 阅读票根独占锁屏画布：始终先画最近书籍封面，再叠票根；自定义壁纸只属于壁纸模式。
-    // Ticket mode owns the lock canvas: book cover first, ticket on top. Custom wallpaper is wallpaper-only.
-    bool lock_drawn = ticket
-        ? book_ticket_draw(framebuffer, reader_background)
-        : lock_style == 2 ? book_lock_collage_prepare(framebuffer) :
-          lock_style == 3 ? book_lock_bookmark_draw(framebuffer,app_settings_bookmark_path()) : draw_wallpaper(framebuffer);
+    bool lock_drawn;
+    if (lock_style == APP_LOCK_PNG_COVER) {
+        lock_drawn = book_lock_bookmark_draw(framebuffer, app_settings_bookmark_path());
+        if (!lock_drawn) {
+            lock_style = APP_LOCK_TICKET;
+            lock_drawn = book_ticket_draw(framebuffer, true);
+        }
+    } else if (lock_style == APP_LOCK_TICKET) {
+        lock_drawn = book_ticket_draw(framebuffer, reader_background);
+    } else if (lock_style == APP_LOCK_COLLAGE) {
+        lock_drawn = book_lock_collage_prepare(framebuffer);
+    } else {
+        lock_drawn = draw_wallpaper(framebuffer);
+    }
     if (!lock_drawn) {
         ui_lock_fallback_draw(framebuffer);
     }
@@ -708,13 +722,17 @@ void enter_lock_and_sleep(
 
     // PIN也只保存成功显示的原样式，密码输入层不能把兜底或键盘写成锁图。
     // PIN locks persist only successfully displayed artwork; the PIN layer must not store fallback/keypad pixels.
-    if(lock_drawn && result==EPD_DRAW_SUCCESS && lock_pin_enabled() && lock_screen_save(framebuffer))
+    if(lock_drawn && result==EPD_DRAW_SUCCESS && lock_pin_enabled() && lock_screen_save_context(framebuffer, reader_background, lock_style))
         (void)pico_boot_mark_frame_cached();
     app_lock_wait_key_idle(800);
-    // 锁屏先浅睡，十分钟后进入深睡；按键唤醒使用已保存的页面检查点。
-    // Locks light-sleep first, enter deep sleep after ten minutes and wake through the saved page checkpoint.
-    ESP_LOGI(TAG, "lock LIGHT");
     epd_poweroff();
+    if (!app_settings_staged_shutdown() && s_lock_deep_ready) {
+        if (lock_drawn && result == EPD_DRAW_SUCCESS &&
+            lock_screen_save_context(framebuffer, reader_background, lock_style))
+            (void)pico_boot_mark_frame_cached();
+        (void)app_enter_host_sleep(APP_SLEEP_OFF);
+    }
+    ESP_LOGI(TAG, "lock LIGHT");
     s_lock_hint_hl=hl;s_lock_hint.serial=read_pico_pmu_lock_key_serial();
     app_wake_source_t wake = APP_WAKE_KEY;
     // 密码宽限期：锁屏时记录时刻，宽限期内跳过密码直接浅睡；超时或时钟无效则照常验证。
@@ -731,11 +749,9 @@ void enter_lock_and_sleep(
     }
     else wake = app_light_sleep_wait_timed(NULL, APP_LOCK_LIGHT_SLEEP_MS);
     while (wake == APP_WAKE_TIMEOUT) {
-        // PMU SOFT_SLEEP drops the ESP rail while keeping its RTC alive. A short
-        // power-key press boots the host; the e-paper keeps this lock image.
-        if(lock_drawn && result==EPD_DRAW_SUCCESS && !lock_pin_enabled() && lock_screen_save(framebuffer)) (void)pico_boot_mark_frame_cached();
-        if (s_lock_deep_ready) app_enter_host_sleep(APP_SLEEP_DEEP);
-        else ESP_LOGW(TAG, "deep sleep deferred: current position or resume checkpoint not saved");
+        if(lock_drawn && result==EPD_DRAW_SUCCESS && !lock_pin_enabled() && lock_screen_save_context(framebuffer, reader_background, lock_style)) (void)pico_boot_mark_frame_cached();
+        if (s_lock_deep_ready) (void)app_enter_host_sleep(APP_SLEEP_OFF);
+        else ESP_LOGW(TAG, "lock power-off deferred: resume checkpoint not saved");
         wake=app_light_sleep_wait_timed(NULL,APP_LOCK_LIGHT_SLEEP_MS);
     }
     pico_boot_clear_resume();

@@ -98,13 +98,14 @@ static bool compact_entries(void){
  s_count=kept;return lookup_build();
 }
 void book_library_invalidate(void){free(s_entries);free(s_lookup);s_entries=NULL;s_lookup=NULL;s_count=s_capacity=0;s_loaded=s_transaction=s_fresh=false;s_mode=BOOK_LIBRARY_UNSET;s_error=ESP_OK;}
-static esp_err_t read_index(const char *path,bool admit){
+static esp_err_t read_index(const char *path,bool admit,book_library_cancel_fn cancelled,void *context){
  FILE *f=fopen(path,"rb");if(!f)return errno==ENOENT?ESP_ERR_NOT_FOUND:ESP_FAIL;
  uint8_t head[20];esp_err_t err=ESP_ERR_INVALID_RESPONSE;
  if(fread(head,1,sizeof(head),f)!=sizeof(head)||memcmp(head,"KLIB01\0",8)||head[8]>2||head[9]||head[10]||head[11]||get32(head+16)!=hash_bytes(head,16))goto done;
  uint32_t count=get32(head+12);if(count>LIBRARY_LIMIT||(head[8]==BOOK_LIBRARY_UNSET&&count))goto done;
  if(admit){s_count=0;s_mode=(book_library_mode_t)head[8];if(s_mode==BOOK_LIBRARY_SELECTED&&!reserve(count)){err=ESP_ERR_NO_MEM;goto done;}}
  for(uint32_t i=0;i<count;++i){
+  if(cancelled&&!(i%8)&&cancelled(context)){err=ESP_ERR_NOT_FINISHED;goto done;}
   uint8_t size[2],seal[4];char value[LIBRARY_PATH_MAX];
   if(fread(size,1,2,f)!=2)goto done;
   unsigned len=(unsigned)size[0]|(unsigned)size[1]<<8;
@@ -115,10 +116,15 @@ static esp_err_t read_index(const char *path,bool admit){
  err=admit&&s_mode==BOOK_LIBRARY_SELECTED&&!lookup_build()?ESP_ERR_NO_MEM:ESP_OK;
 done: if(fclose(f)&&err==ESP_OK)err=ESP_FAIL;return err;
 }
-static esp_err_t load(void){
+esp_err_t book_library_prepare(book_library_cancel_fn cancelled,void *context){
  read_pico_sd_info_t sd={0};esp_err_t status=read_pico_sd_get_info(&sd);
  if(status==ESP_ERR_NOT_FINISHED || (sd.present&&!sd.mounted))return s_error=status==ESP_OK?ESP_ERR_INVALID_STATE:status;
+#if KIIKO_PICO_RESCUE_LAYOUT
+ if(!sd.mounted)return s_error=ESP_ERR_INVALID_STATE;
+ const char *root=LIBRARY_SD_ROOT;
+#else
  const char *root=sd.mounted?LIBRARY_SD_ROOT:LIBRARY_FLASH_ROOT;
+#endif
  bool fresh=app_setup_library_pending();
  if(s_loaded&&s_fresh==fresh&&!strcmp(s_medium,root))return s_error=ESP_OK;
  book_library_invalidate();snprintf(s_medium,sizeof(s_medium),"%s",root);
@@ -126,10 +132,12 @@ static esp_err_t load(void){
  snprintf(s_file,sizeof(s_file),"%s/.kiikoread/bookshelf-v1",root);
  s_fresh=fresh;
  if(fresh){s_loaded=true;return s_error=ESP_OK;}
- esp_err_t first=read_index(s_file,true);
+ esp_err_t first=read_index(s_file,true,cancelled,context);
+ if(first==ESP_ERR_NOT_FINISHED){book_library_invalidate();return s_error=first;}
  if(first!=ESP_OK){
   char previous[sizeof(s_file)+16];snprintf(previous,sizeof(previous),"%s.previous",s_file);
-  esp_err_t second=read_index(previous,true);
+  esp_err_t second=read_index(previous,true,cancelled,context);
+  if(second==ESP_ERR_NOT_FINISHED){book_library_invalidate();return s_error=second;}
   if(second!=ESP_OK){
    s_count=0;s_mode=BOOK_LIBRARY_UNSET;
    if(first!=ESP_ERR_NOT_FOUND||second!=ESP_ERR_NOT_FOUND)return s_error=first==ESP_ERR_NO_MEM?first:ESP_ERR_INVALID_RESPONSE;
@@ -143,14 +151,21 @@ static esp_err_t load(void){
  }
  s_loaded=true;return s_error=ESP_OK;
 }
+static esp_err_t load(void){return book_library_prepare(NULL,NULL);}
+
 book_library_mode_t book_library_mode(void){(void)load();return s_mode;}
 esp_err_t book_library_error(void){return s_error;}
-bool book_library_contains(const char *path){
- if(!valid_path(path)||load()!=ESP_OK)return false;
+static bool contains_path(const char *path){
  if(s_mode==BOOK_LIBRARY_ALL)return true;
  if(!s_count||!s_lookup)return false;
  uint32_t h=hash_bytes(path,strlen(path));
  return s_lookup[lookup_slot(path,h)]!=0;
+}
+bool book_library_contains(const char *path){
+ return valid_path(path)&&load()==ESP_OK&&contains_path(path);
+}
+bool book_library_contains_prepared(const char *path){
+ return s_loaded&&s_error==ESP_OK&&valid_path(path)&&contains_path(path);
 }
 esp_err_t book_library_begin(bool all){
  esp_err_t err=load();if(err!=ESP_OK)return err;
@@ -172,7 +187,7 @@ esp_err_t book_library_add(const char *path){
  s_entries[s_count].hash=hash;snprintf(s_entries[s_count].path,LIBRARY_PATH_MAX,"%s",path);
  s_lookup[at]=(uint16_t)(++s_count);return ESP_OK;
 }
-esp_err_t book_library_commit(void){
+esp_err_t book_library_commit_interruptible(book_library_cancel_fn cancelled,void *context){
  if(!s_transaction)return ESP_ERR_INVALID_STATE;
  if(!compact_entries())return ESP_ERR_NO_MEM;
  char folder[LIBRARY_PATH_MAX+16];snprintf(folder,sizeof(folder),"%s/.kiikoread",s_medium);
@@ -181,15 +196,21 @@ esp_err_t book_library_commit(void){
  FILE *f=fopen(temp,"wb");if(!f)return ESP_FAIL;
  uint8_t head[20]={0};memcpy(head,"KLIB01\0",8);head[8]=(uint8_t)s_mode;put32(head+12,s_count);put32(head+16,hash_bytes(head,16));
  bool ok=fwrite(head,1,sizeof(head),f)==sizeof(head);
+ bool interrupted=false;
  for(unsigned i=0;ok&&i<s_count;++i){
+  if(cancelled&&!(i%8)&&cancelled(context)){interrupted=true;break;}
   unsigned len=strlen(s_entries[i].path)+1;uint8_t size[2]={(uint8_t)len,(uint8_t)(len>>8)},seal[4];put32(seal,hash_bytes(s_entries[i].path,len));
   ok=fwrite(size,1,2,f)==2&&fwrite(s_entries[i].path,1,len,f)==len&&fwrite(seal,1,4,f)==4;
  }
- if(ok)ok=fflush(f)==0&&fsync(fileno(f))==0;
+ if(ok&&!interrupted)ok=fflush(f)==0&&fsync(fileno(f))==0;
  if(fclose(f))ok=false;
- if(!ok||read_index(temp,false)!=ESP_OK){unlink(temp);return ESP_FAIL;}
+ if(interrupted){unlink(temp);return ESP_ERR_NOT_FINISHED;}
+ esp_err_t checked=ok?read_index(temp,false,cancelled,context):ESP_FAIL;
+ if(checked!=ESP_OK){unlink(temp);return checked==ESP_ERR_NOT_FINISHED?checked:ESP_FAIL;}
+ esp_err_t existing=read_index(s_file,false,cancelled,context);
+ if(existing==ESP_ERR_NOT_FINISHED||(cancelled&&cancelled(context))){unlink(temp);return ESP_ERR_NOT_FINISHED;}
  bool rotated=false;
- if(read_index(s_file,false)==ESP_OK){
+ if(existing==ESP_OK){
   if(unlink(previous)&&errno!=ENOENT)return ESP_FAIL;
   if(rename(s_file,previous))return ESP_FAIL;
   rotated=true;
@@ -201,6 +222,7 @@ esp_err_t book_library_commit(void){
  if(s_fresh&&s_mode!=BOOK_LIBRARY_UNSET){esp_err_t err=app_setup_library_complete();if(err!=ESP_OK){book_library_invalidate();return err;}s_fresh=false;}
  return ESP_OK;
 }
+esp_err_t book_library_commit(void){return book_library_commit_interruptible(NULL,NULL);}
 void book_library_abort(void){book_library_invalidate();}
 esp_err_t book_library_reset(void){
  esp_err_t err=book_library_begin(false);if(err!=ESP_OK)return err;

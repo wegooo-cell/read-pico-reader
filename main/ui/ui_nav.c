@@ -15,6 +15,7 @@
 #include "ui_locale_format.h"
 #endif
 #include "ui_nav.h"
+#include "ui_menu.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -41,6 +42,10 @@
 #define UI_STATUS_TIME_PX 28
 #define UI_STATUS_PERCENT_PX 28
 #define UI_STATUS_SIGNATURE_PX 26
+#if !KIIKO_BOARD_METALIO47
+enum { UI_STATUS_BATTERY_X = UI_LOCK_WIDTH - 78, UI_STATUS_BATTERY_WIDTH = 44,
+       UI_STATUS_BATTERY_HEIGHT = 22, UI_STATUS_BATTERY_INSET = 4 };
+#endif
 
 // Pico's 4 MiB application slots leave little room for repeated status paint code.
 #if !KIIKO_BOARD_METALIO47 && defined(__GNUC__) && !defined(__clang__)
@@ -127,34 +132,162 @@ static void status_text(uint8_t *fb, int x, int y, int px, const char *text,
 #pragma GCC pop_options
 #endif
 
+#if KIIKO_BOARD_METALIO47
 static const char *const labels[] = {"首页", "书架", "文件管理", "设置"};
+#else
+static bool s_back_hint_visible;
+static EpdRect s_old_back;
+void ui_nav_frame_begin(void) {
+    s_back_hint_visible = false;
+    s_old_back = (EpdRect){0};
+}
+bool ui_nav_back_hint_contains(int x, int y) {
+    return s_back_hint_visible &&
+           ui_rect_hit((EpdRect){UI_NAV_BACK_LEFT, UI_NAV_BACK_TOP, UI_NAV_BACK_WIDTH,
+                               UI_LOCK_HEIGHT - UI_NAV_BACK_TOP}, x, y);
+}
+bool ui_nav_old_back_contains(int x, int y) {
+    return s_back_hint_visible && ui_rect_hit(s_old_back, x, y);
+}
+bool ui_nav_back_target(uint16_t *x, uint16_t *y) {
+    if (!s_old_back.width) return false;
+    *x = s_old_back.x + s_old_back.width / 2;
+    *y = s_old_back.y + s_old_back.height / 2;
+    return true;
+}
+void ui_nav_draw_return_icon(uint8_t *fb, int center_x, int center_y) {
+    ui_draw_icon_aa(fb, center_x, center_y, 38, UI_ICON_CORNER_DOWN_LEFT, UI_GRAY_BLACK);
+}
+static EpdRect page_key_rect(int key) {
+    const int center = UI_LOCK_WIDTH * (2 * key + 1) / 6;
+    return (EpdRect){center - 56, 1170, 112, 68};
+}
+
+int ui_nav_page_key_hit(uint16_t x, uint16_t y) {
+    if (y >= UI_LOCK_HEIGHT) return -1;
+    for (int key = UI_KEY_1; key <= UI_KEY_3; ++key)
+        if (ui_rect_hit(page_key_rect(key), x, y)) return key;
+    return -1;
+}
+
+int ui_nav_page_key_step(int key, int page, int pages) {
+    if (key == UI_KEY_1 && page > 0) return page - 1;
+    if (key == UI_KEY_3 && page + 1 < pages) return page + 1;
+    return page;
+}
+
+static uint8_t bottom_hint_background(const uint8_t *fb) {
+    // Sample the gutter outside both the content cards and the bottom keys.
+    return ui_read_pixel(fb, 8, UI_NAV_BACK_TOP) * 17;
+}
+
+static uint8_t bottom_hint_key_gray(uint8_t background) {
+    return background == UI_GRAY_WHITE ? UI_MAIN_MODULE_GRAY : UI_GRAY_WHITE;
+}
+
+static uint8_t paint_bottom_hint_background(uint8_t *fb) {
+    const uint8_t background = bottom_hint_background(fb);
+    ui_fill_rect_fast((EpdRect){0, UI_NAV_BACK_TOP, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - UI_NAV_BACK_TOP},
+                      background, fb);
+    return bottom_hint_key_gray(background);
+}
+
+void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages) {
+    s_back_hint_visible = false;
+    const uint8_t key_gray = paint_bottom_hint_background(fb);
+    for (int key = UI_KEY_1; key <= UI_KEY_3; ++key) {
+        const EpdRect area = page_key_rect(key);
+        const int center = area.x + area.width / 2;
+        ui_fill_round_rect_aa(fb, area, 16, key_gray);
+        if (key == UI_KEY_2) {
+            ui_nav_draw_return_icon(fb, center, 1191);
+        } else {
+            const bool enabled = ui_nav_page_key_step(key, page, pages) != page;
+            ui_draw_icon_aa(fb, center, 1191, 38, key == UI_KEY_1 ? UI_ICON_ARROW_UP : UI_ICON_ARROW_DOWN,
+                            enabled ? UI_GRAY_BLACK : UI_GRAY_LIGHT);
+        }
+    }
+}
+
+static void draw_back_key(uint8_t *fb, uint8_t key) {
+    s_back_hint_visible = true;
+    ui_fill_round_rect_aa(fb, (EpdRect){514, 1170, 112, 68}, 16, key);
+    ui_nav_draw_return_icon(fb, 570, 1191);
+}
+void ui_nav_draw_back_hint(uint8_t *fb) {
+    draw_back_key(fb, paint_bottom_hint_background(fb));
+}
+EpdRect ui_nav_reader_back_rect(void) {
+    return (EpdRect){UI_NAV_BACK_LEFT, UI_NAV_BACK_TOP, UI_NAV_BACK_WIDTH, UI_LOCK_HEIGHT - UI_NAV_BACK_TOP};
+}
+void ui_nav_draw_reader_back_hint(uint8_t *fb) {
+    s_old_back = ui_nav_reader_back_rect();
+    ui_nav_draw_back_hint(fb);
+}
+void ui_nav_draw_reader_back_key(uint8_t *fb) {
+    s_old_back = ui_nav_reader_back_rect();
+    draw_back_key(fb, bottom_hint_key_gray(bottom_hint_background(fb)));
+}
+#endif
 static int s_power_signature=-1000;
 static unsigned status_radios(void) {
     read_pico_transfer_status_t network;
     read_pico_transfer_get_status(&network);
     return (network.wifi_enabled ? 1u : 0u) | (app_settings_ble_turner() ? 2u : 0u);
 }
+#if !KIIKO_BOARD_METALIO47
+static int status_battery_fill_width(int percent) {
+    const int max = UI_STATUS_BATTERY_WIDTH - 2 * UI_STATUS_BATTERY_INSET;
+    return percent < 0 ? -1 : (max * (percent <= 100 ? percent : 100) + 99) / 100;
+}
+#endif
+
 static int power_signature(unsigned radios) {
     const pmu_snapshot_t *pmu=read_pico_pmu_get();
-    return (pmu_battery_percent(pmu)+1)*8+(pmu_battery_charging(pmu)?4:0)+(int)radios;
+    const int percent = pmu_battery_percent(pmu);
+#if KIIKO_BOARD_METALIO47
+    return (percent + 1) * 8 + (pmu_battery_charging(pmu) ? 4 : 0) + (int)radios;
+#else
+    const bool show_percent = app_settings_battery_percent();
+    const int value = show_percent ? percent : status_battery_fill_width(percent);
+    return (value + 1) * 16 + (show_percent ? 8 : 0) + (pmu_battery_charging(pmu) ? 4 : 0) + (int)radios;
+#endif
 }
 
 EpdRect ui_nav_status_area(void) { return (EpdRect){0,12,UI_LOCK_WIDTH,56}; }
 
-bool ui_nav_refresh_power(uint8_t *fb) {
-    if (!ui_status_visible(fb) || s_power_signature==power_signature(status_radios())) return false;
+static void status_repaint(uint8_t *fb) {
     // 局刷沿用当前状态栏的浅灰或白底。/ Keep the current gray or white status-bar background.
     uint8_t background=ui_read_pixel(fb,0,0)==(UI_NAV_BACKGROUND_GRAY>>4)?UI_NAV_BACKGROUND_GRAY:UI_GRAY_WHITE;
     epd_fill_rect(ui_nav_status_area(),background,fb);
     ui_nav_status(fb);
+}
+
+bool ui_nav_refresh_power(uint8_t *fb) {
+    if (!ui_status_visible(fb) || s_power_signature==power_signature(status_radios())) return false;
+    status_repaint(fb);
     return true;
 }
 
+#if !KIIKO_BOARD_METALIO47
+bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed) {
+    if (!minute_changed) return ui_nav_refresh_power(fb);
+    if (!ui_status_visible(fb)) return false;
+    status_repaint(fb);
+    return true;
+}
+#endif
+
 void ui_nav_back(uint8_t *fb, int x, int y) {
+#if KIIKO_BOARD_METALIO47
     ui_click_feedback_register(fb,(EpdRect){x-10,y+3,64,64},UI_CLICK_BACK_SMALL,UI_ICON_ANIMATE_CIRCLE_CHEVRON_LEFT);
     // 24px原画以48px输出，圆外径约44px，中心与触控区域保持原位。
     // Render the original 24px artwork at 48px for an approximately 44px circle without changing center or hits.
     ui_draw_icon(fb,x+22,y+35,UI_NAV_BACK_ICON_PX,UI_ICON_ANIMATE_CIRCLE_CHEVRON_LEFT,0x30);
+#else
+    s_old_back = (EpdRect){x - 10, y + 3, 64, 64};
+    ui_nav_draw_back_hint(fb);
+#endif
 }
 
 void ui_nav_wifi_icon(uint8_t *fb, int cx, int cy, int size, uint8_t gray) {
@@ -162,6 +295,7 @@ void ui_nav_wifi_icon(uint8_t *fb, int cx, int cy, int size, uint8_t gray) {
     ui_draw_icon(fb, cx, cy, size, UI_ICON_WIFI, gray);
 }
 
+#if KIIKO_BOARD_METALIO47
 static void icon(uint8_t *fb, int tab, int cx, int y) {
     // 四个底栏图标固定用 Lucide 细线原图，线宽与状态栏一致；y 是图标盒顶边。
     // The four bar icons stay on upstream Lucide line art at the status-bar stroke weight; y is the box top.
@@ -190,6 +324,56 @@ void ui_nav_draw(uint8_t *fb, int active) {
         ui_text(fb, center, UI_NAV_TOP + 74, 17, labels[i], EPD_DRAW_ALIGN_CENTER, false);
     }
 }
+
+#else
+ui_icon_t ui_nav_tab_icon(int tab) {
+    static const ui_icon_t icons[] = {
+        UI_ICON_HOUSE, UI_ICON_NAV_SHELF_BOOK, UI_ICON_TABLER_FOLDER_UP, UI_ICON_HEROICONS_ADJUSTMENTS_HORIZONTAL,
+    };
+    return icons[tab];
+}
+static void draw_tab_icons(uint8_t *fb, bool clear_icons) {
+    const int y = (UI_NAV_SELECTION_TOP + UI_NAV_SELECTION_BOTTOM) / 2;
+    const uint8_t background = clear_icons ? ui_read_pixel(fb, UI_LOCK_WIDTH / 2, y) << 4 : 0;
+    for (int tab = 0; tab < 4; ++tab) {
+        const int x = (tab * 2 + 1) * UI_LOCK_WIDTH / 8;
+        if (clear_icons) {
+            const int size = UI_NAV_TAB_ICON_PX + 4;
+            ui_fill_rect_fast((EpdRect){x - size / 2, y - size / 2, size, size}, background, fb);
+        }
+        ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, ui_nav_tab_icon(tab), UI_GRAY_BLACK);
+    }
+}
+
+EpdRect ui_nav_draw_selection(uint8_t *fb, int active) {
+    (void)active;
+    draw_tab_icons(fb, true);
+    return (EpdRect){0, UI_NAV_SELECTION_TOP, UI_LOCK_WIDTH,
+                     UI_NAV_SELECTION_BOTTOM - UI_NAV_SELECTION_TOP};
+}
+
+void ui_nav_draw(uint8_t *fb, int active) {
+    (void)active;
+    s_back_hint_visible = false;
+    ui_fill_rect_fast((EpdRect){0, UI_NAV_REFRESH_END, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - UI_NAV_REFRESH_END},
+                      UI_GRAY_WHITE, fb);
+    switch (app_settings_nav_style()) {
+    case APP_NAV_MINIMAL:
+        break;
+    case APP_NAV_SQUARE: {
+        const int top = UI_NAV_TOP + 8;
+        ui_fill_rect_fast((EpdRect){0, top, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - top},
+                          ui_contrast_gray(ui_main_module_gray()), fb);
+        break;
+    }
+    default:
+        ui_fill_round_rect(fb, (EpdRect){24, UI_NAV_TOP + 8, UI_LOCK_WIDTH - 48, 88},
+                           44, ui_main_module_gray());
+        break;
+    }
+    draw_tab_icons(fb, false);
+}
+#endif
 
 static time_t status_time(void) {
     time_t now = time(NULL);
@@ -220,6 +404,25 @@ void ui_nav_clock_draw(uint8_t *fb) {
     char clock[12]; clock_text(clock,sizeof(clock));
     ui_text_fixed_vc(fb,36,40,UI_STATUS_TIME_PX,clock,EPD_DRAW_ALIGN_LEFT,false);
 }
+#if !KIIKO_BOARD_METALIO47
+static void draw_status_battery(uint8_t *fb, int cy, int percent, bool charging) {
+    const int width = status_battery_fill_width(percent);
+    const EpdRect outline = {UI_STATUS_BATTERY_X, cy - UI_STATUS_BATTERY_HEIGHT / 2,
+                             UI_STATUS_BATTERY_WIDTH, UI_STATUS_BATTERY_HEIGHT};
+    ui_draw_round_rect(fb, outline, outline.height / 2, width < 0 ? 0x80 : 0x30);
+    if (width > 0) {
+        const int height = outline.height - 2 * UI_STATUS_BATTERY_INSET;
+        const EpdRect fill = {outline.x + UI_STATUS_BATTERY_INSET, cy - height / 2, width, height};
+        ui_fill_round_rect(fb, fill, height / 2, UI_GRAY_BLACK);
+    }
+    if (charging) {
+        const int x = outline.x + outline.width / 2;
+        ui_draw_icon(fb, x, cy, 20, UI_ICON_ZAP, UI_GRAY_WHITE);
+        ui_draw_icon(fb, x, cy, 14, UI_ICON_ZAP, UI_GRAY_BLACK);
+    }
+}
+#endif
+
 void ui_nav_status(uint8_t *fb) {
     status_prepare_metrics();
     const pmu_snapshot_t *pmu = read_pico_pmu_get();
@@ -236,7 +439,12 @@ void ui_nav_status(uint8_t *fb) {
     if (gauge_percent >= 0) snprintf(percent, sizeof(percent), "%u%%", (unsigned)gauge_percent);
     // 按实际百分比宽度排列网络图标，留 10 像素间隔；墨色与电池相同。
     // Place the network marks 10 px before the measured percentage, using the battery ink.
+#if KIIKO_BOARD_METALIO47
     const int percent_left = 595 - status_number_width(percent);
+#else
+    const bool show_percent = app_settings_battery_percent();
+    const int percent_left = show_percent ? 595 - status_number_width(percent) : UI_STATUS_BATTERY_X;
+#endif
     const int network_right = percent_left - 10;
     const int wifi_center = network_right - UI_NAV_NETWORK_ICON_PX / 2;
     const int bluetooth_center = wifi_center - (wifi_visible ? UI_NAV_NETWORK_ICON_PX + 8 : 0);
@@ -259,6 +467,7 @@ void ui_nav_status(uint8_t *fb) {
     if (bluetooth_visible)
         ui_draw_icon(fb, bluetooth_center, status_center_y, UI_NAV_NETWORK_ICON_PX,
                      UI_ICON_BLUETOOTH, UI_GRAY_BLACK);
+#if KIIKO_BOARD_METALIO47
     EpdRect battery = {606, status_center_y - 11, 40, 22};
     ui_draw_round_rect(fb, battery, 6, UI_GRAY_BLACK);
     ui_fill_round_rect(fb, (EpdRect){648, status_center_y - 4, 5, 8}, 2, UI_GRAY_BLACK);
@@ -275,6 +484,10 @@ void ui_nav_status(uint8_t *fb) {
 
     }
     status_text(fb, 595, status_center_y, UI_STATUS_PERCENT_PX, percent, EPD_DRAW_ALIGN_RIGHT);
+#else
+    draw_status_battery(fb, status_center_y, gauge_percent, pmu_battery_charging(pmu));
+    if (show_percent) status_text(fb, 595, status_center_y, UI_STATUS_PERCENT_PX, percent, EPD_DRAW_ALIGN_RIGHT);
+#endif
     ui_status_mark_visible(fb);
     s_power_signature=power_signature(radios);
 }

@@ -44,6 +44,7 @@ esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info);
 esp_err_t read_pico_sd_refresh_space(void);
 /// 异步只读统计；保持已挂载快照，完成后get_info返回更新结果。/ Read-only background accounting; get_info remains mounted and later exposes the result.
 esp_err_t read_pico_sd_start_space_refresh(void);
+void read_pico_sd_invalidate_space(void);
 /// 主循环定期调用；后台只读检查总线，USB独占期间不可调用。
 /// Poll from the UI loop for background read-only bus checks; never poll during USB ownership.
 void read_pico_sd_poll_health(void);
@@ -53,6 +54,10 @@ bool read_pico_sd_needs_recovery(void);
 /// 无I/O的快照门禁；挂载/卸载期间后台消费者不得重新打开TF文件。
 /// Snapshot-only gate; background consumers must not reopen TF files during mount/unmount.
 bool read_pico_sd_io_ready(void);
+#if !KIIKO_BOARD_METALIO47
+/// Mounted card identity and mount generation from the driver snapshot, without card I/O.
+bool read_pico_sd_cover_identity(uint32_t *media, uint32_t *mount);
+#endif
 /// 消费者全部释放后调用；ESP_OK表示已排队，NOT_FINISHED表示其他生命周期操作忙。
 /// Call after all consumers release handles; ESP_OK means queued, NOT_FINISHED means another lifecycle owner is busy.
 esp_err_t read_pico_sd_start_recovery(void);

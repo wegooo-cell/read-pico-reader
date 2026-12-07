@@ -45,38 +45,86 @@ static void reader_current_chapter(char *out,size_t cap){snprintf(out,cap,"Chapt
 static void book_ticket_note_position(const char *path,const book_progress_t *p,const char *chapter,bool saved){(void)path;(void)chapter;assert(saved&&p->pct==stored.pct);}
 static bool pending_flush(pending_progress_t *p){stored=p->value;p->dirty=false;p->progress_saved=true;return true;}
 static void invalidate_prep(void){}
-typedef struct {char path[288];bool has_progress;book_progress_t progress;} home_book_t;
-static home_book_t s_current,s_recent[6];
-static home_book_t *book_at(int index){return index?&s_recent[index-1]:&s_current;}
+#define HOME_BOOK_LIMIT 5
+#define BOOK_STORE_PATH_MAX 288
+enum { ESP_ERR_NOT_FINISHED = 4 };
+typedef struct {char path[288];book_progress_t progress;} home_book_t;
+static home_book_t s_books[HOME_BOOK_LIMIT], s_incoming[HOME_BOOK_LIMIT];
+static unsigned s_book_count, s_home_art_revision, s_cover_generation, s_cover_failed, s_cover_changed, s_progress_revision, s_store_revision;
+static uint32_t s_history_media,s_history_mount,media=3,mount=4;
+static bool s_history_media_valid,s_history_library_pending;
+static bool pending_library, waiting_card, s_refresh_pending;
+static char s_opened_path[BOOK_STORE_PATH_MAX];
+static book_progress_t s_opened_progress;
+typedef struct {bool present;} read_pico_sd_info_t;
+static bool book_file_path_supported(const char *path){return !strcmp(path,s_path);}
+static bool app_setup_library_pending(void){return pending_library;}
+static esp_err_t read_pico_sd_get_info(read_pico_sd_info_t *info){
+ (void)info;return waiting_card?ESP_ERR_NOT_FINISHED:ESP_OK;
+}
+static bool book_progress_last_path(char *out,size_t cap){snprintf(out,cap,"%s",s_path);return true;}
+static bool read_pico_sd_io_ready(void){return !waiting_card;}
+static bool read_pico_sd_cover_identity(uint32_t *media_out,uint32_t *mount_out){
+ if(waiting_card)return false;
+ *media_out=media;*mount_out=mount;return true;
+}
+static bool book_progress_load(const char *path,uint32_t size,book_progress_t *out){
+ assert(!strcmp(path,s_path)&&size==s_file_size);
+ if(load_error)return false;
+ *out=stored;return true;
+}
 static int test_stat(const char *path,struct stat *out){assert(!strcmp(path,s_path));if(stat_error){errno=stat_error;return -1;}memset(out,0,sizeof(*out));out->st_mode=S_IFREG;out->st_size=1000;return 0;}
 #define stat(path,out) test_stat(path,out)
-static esp_err_t book_progress_load_checked(const char *path,uint32_t size,book_progress_t *out){assert(!strcmp(path,s_path)&&size==1000);++loads;if(load_error)return load_error;*out=stored;return ESP_OK;}
+static esp_err_t book_progress_list(bool (*visit)(const char *,const book_progress_t *,void *),void *context){
+ ++loads;if(load_error==ESP_ERR_NVS_NOT_FOUND)return ESP_OK;if(load_error)return load_error;
+ visit(s_path,&stored,context);return ESP_OK;
+}
+static void identify_book(home_book_t *book){assert(!strcmp(book->path,s_path));}
+static void restore_cover_cache(void){}
+static void book_cover_jobs_cancel(unsigned generation){(void)generation;}
+static unsigned book_cover_jobs_begin(void){return 1;}
+static uint32_t book_progress_revision(void){return 2;}
+static uint32_t book_store_revision(void){return 3;}
 '''
-for name in ['chapter_end','reader_page_offset','reader_saved_offset','percent','pending_find','save_progress','reader_footer_progress']:
+for name in ['chapter_end','reader_page_offset','reader_saved_offset','percent','pending_find','reader_progress','save_progress','reader_footer_progress']:
     unit += function(name,reader)+'\n'
-unit += function('refresh_progress',home)+'\n'
+source = home.read_text()
+scan = source.index("typedef struct {\n    char last_path[BOOK_STORE_PATH_MAX];")
+unit += source[scan:source.index("static bool collect_recent", scan)]
+for name in ('collect_recent', 'collect_featured', 'reload_books', 'home_history_current'):
+    unit += function(name, home) + '\n'
 unit += r'''
 int main(void){
- snprintf(pending.path,sizeof(pending.path),"%s",s_path);snprintf(s_current.path,sizeof(s_current.path),"%s",s_path);
+ snprintf(pending.path,sizeof(pending.path),"%s",s_path);
  const unsigned pages[]={42,82,17,99,0};
  for(unsigned i=0;i<sizeof(pages)/sizeof(pages[0]);++i){
   s_save_due=true;s_save_due_turns=3;
   s_page=pages[i];save_progress();assert(!s_save_failed&&!pending.dirty&&stored.pct==percent(s_page));
   assert(!s_save_due&&!s_save_due_turns);
-  s_current.has_progress=true;s_current.progress.pct=91;assert(refresh_progress()&&s_current.has_progress);
-  assert(s_current.progress.pct==percent(s_page));
+  assert(reload_books()&&s_book_count==1&&s_books[0].progress.pct==percent(s_page));
   char footer[80],expected[80];reader_footer_progress(footer,sizeof(footer),s_page);
-  snprintf(expected,sizeof(expected),"%u/100  %u%%",pages[i]+1,s_current.progress.pct);assert(!strcmp(footer,expected));
+  snprintf(expected,sizeof(expected),"%u/100  %u%%",pages[i]+1,s_books[0].progress.pct);assert(!strcmp(footer,expected));
  }
- stored.pct=82;assert(refresh_progress()&&s_current.progress.pct==82);
- load_error=ESP_FAIL;assert(!refresh_progress()&&s_current.has_progress&&s_current.progress.pct==82);
- stored.pct=83;load_error=0;assert(refresh_progress()&&s_current.progress.pct==83);
- load_error=ESP_ERR_NVS_NOT_FOUND;assert(refresh_progress()&&!s_current.has_progress&&!s_current.progress.pct);
- load_error=0;assert(refresh_progress());stat_error=EIO;
- assert(!refresh_progress()&&s_current.has_progress&&s_current.progress.pct==83);
- stat_error=ENOENT;assert(refresh_progress()&&!s_current.path[0]&&!s_current.has_progress);
- assert(loads>=10);
- puts("PASS: actual reader footer percentage -> saved checkpoint -> Home value, forward/backward/last/first page, unchanged revision reload, transient read/stat preservation, retry and true deletion");
+ stored.pct=82;assert(reload_books()&&s_books[0].progress.pct==82);
+ load_error=ESP_FAIL;assert(!reload_books()&&s_book_count==1&&s_books[0].progress.pct==82);
+ stored.pct=83;load_error=0;assert(reload_books()&&s_books[0].progress.pct==83);
+ load_error=ESP_ERR_NVS_NOT_FOUND;assert(reload_books()&&!s_book_count&&!s_books[0].path[0]);
+ load_error=0;assert(reload_books());stat_error=EIO;
+ assert(!reload_books()&&s_book_count==1&&s_books[0].progress.pct==83);
+ waiting_card=true;assert(!reload_books()&&s_book_count==1);waiting_card=false;
+ stat_error=ENOENT;assert(reload_books()&&!s_book_count&&!s_books[0].path[0]);stat_error=0;
+ assert(reload_books()&&s_book_count==1);
+ unsigned previous_loads=loads;pending_library=true;
+ assert(reload_books()&&!s_book_count&&loads==previous_loads);
+ pending_library=false;assert(reload_books()&&s_book_count==1&&s_books[0].progress.pct==83);
+ assert(home_history_current());++mount;assert(!home_history_current());--mount;
+ assert(home_history_current());--s_progress_revision;assert(!home_history_current());++s_progress_revision;
+ --s_store_revision;assert(!home_history_current());++s_store_revision;
+ ++media;assert(!home_history_current());--media;
+ pending_library=true;assert(!home_history_current());pending_library=false;
+ s_refresh_pending=true;assert(!home_history_current());s_refresh_pending=false;
+ snprintf(s_opened_path,sizeof(s_opened_path),"%s",s_path);assert(!home_history_current());
+ puts("PASS: Pico saved checkpoint and Home progress agree; read errors retain the prior value, and pending enrollment leaves history intact.");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='kiiko-home-progress-') as directory:

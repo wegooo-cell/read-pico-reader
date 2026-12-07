@@ -9,6 +9,8 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'main/book/book_layout.c').read_text()
+guide_start = source.index('#if !KIIKO_BOARD_METALIO47\n// Put guides')
+guide_end = source.index('// 画一列：', guide_start)
 start = source.index('void book_layout_draw_page(')
 end = source.index("\nint book_layout_draw_slice(", start)
 unit = r'''
@@ -20,7 +22,7 @@ unit = r'''
 #include "book_layout.h"
 static const char *s_text="IMG\ntail";
 static size_t s_count=1,s_len=8,s_pages[]={0};
-static int s_px=10,s_lead_height,s_reading_line,s_reading_line_offset,s_tracking_px;
+static int s_px=10,s_lead_height,s_reading_line,s_tracking_px;
 static EpdRect s_rect={0,0,100,100};
 static bool s_reading_line_full,s_vertical;
 static book_layout_draw_cursor_t *s_idle_draw;
@@ -63,8 +65,10 @@ static int line_fit_height(int px,int pitch){(void)px;return pitch;}
 static int line_page_height(int px,int pitch,size_t off,int64_t top,int height_limit){(void)off;(void)top;(void)height_limit;return line_fit_height(px,pitch);}
 int book_layout_page_top_padding(size_t page){(void)page;return 0;}
 int book_layout_page_content_height(size_t page){(void)page;return s_rect.height;}
+static int distributed_leading(size_t page,unsigned row){(void)page;(void)row;return 0;}
 static int gap_for(int height,bool heading,int px){(void)height;(void)heading;(void)px;return 0;}
 static int ttf_ascender_px(int px){return px;}
+static void ttf_measure_line_px(int px,const char *s,int *above,int *below){(void)s;*above=px;*below=0;}
 int test_guide_segments,test_guide_first_x,test_guide_first_y,test_guide_second_y,test_guide_last_y,test_guide_height;
 uint8_t test_guide_gray;
 static void ttf_draw_text_px(uint8_t *fb,int x,int y,int px,const char *text,int align,int fg,int bg){
@@ -72,7 +76,7 @@ static void ttf_draw_text_px(uint8_t *fb,int x,int y,int px,const char *text,int
 }
 static void ttf_draw_text_px_spaced(uint8_t *fb,int x,int y,int px,const char *text,int tracking,int fg,int bg){(void)tracking;ttf_draw_text_px(fb,x,y,px,text,0,fg,bg);}
 static void ttf_draw_text_px_fitted(uint8_t *fb,int x,int y,int px,const char *text,int tracking,int target,int fg,int bg){(void)target;ttf_draw_text_px_spaced(fb,x,y,px,text,tracking,fg,bg);}
-'''+source[start:end]+r'''
+'''+source[guide_start:guide_end]+source[start:end]+r'''
 int main(void){
  uint8_t fb=0;
  for(int full=0;full<2;++full)for(int style=0;style<3;++style){

@@ -1103,3 +1103,45 @@ void guard_draw_result(EpdiyHighlevelState* hl, enum EpdDrawError result) {
     pico_online_display_end(held);
     LATENCY_DISPLAY_END();
 }
+
+/* ---- PICO interface for the public reader and system UI ---- */
+static display_main_switch_t s_root_switch;
+
+display_main_switch_t display_main_root_switch_set(display_main_switch_t transition) {
+    const display_main_switch_t previous = s_root_switch;
+    s_root_switch = transition;
+    return previous;
+}
+
+bool display_main_root_switch_active(void) {
+    return s_root_switch != DISPLAY_MAIN_SWITCH_NONE;
+}
+
+void display_main_transition_clean_next(void) {
+    display_main_transition_cancel();
+}
+
+enum EpdDrawError update_display_clean_page(EpdiyHighlevelState *hl) {
+    return update_display_full(hl);
+}
+
+enum EpdDrawError update_display_clean_main_turn(EpdiyHighlevelState *hl, EpdRect area,
+                                                 e0470_turn_dir_t dir) {
+    return update_display_main_turn(hl, area, dir);
+}
+
+enum EpdDrawError update_display_ui_surface(EpdiyHighlevelState *hl, EpdRect area) {
+    return update_display_area_diff_with(hl, display_main_ui_waveform(), MODE_GL16, area);
+}
+
+enum EpdDrawError update_display_ui_control(EpdiyHighlevelState *hl, EpdRect area) {
+    return update_display_ui_surface(hl, area);
+}
+
+enum EpdDrawError update_display_nav_feedback(EpdiyHighlevelState *hl, EpdRect area) {
+    return update_display_area_diff_with(hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, area);
+}
+
+enum EpdDrawError update_display_pico_reader_gray(EpdiyHighlevelState *hl, EpdRect area, bool clean) {
+    return update_display_reader_area(hl, &E0470_FULL_WAVEFORM, clean ? MODE_GC16 : MODE_GL16, area, clean);
+}

@@ -88,8 +88,9 @@ int main(int argc,char **argv){
 
 
 def main():
-    for board, relative in [('pico', 'boards/pico/src/main/apps/app_dashboard.c'),
-                            ('metalio47', 'main/apps/app_dashboard.c')]:
+    # Pico's replaced dashboard is covered by pico_home_progress_sync_host_test.py,
+    # including initial enrollment and history preservation.
+    for board, relative in [('metalio47', 'main/apps/app_dashboard.c')]:
         source = ROOT / relative
         unit = UNIT
         for name in ['is_book', 'copy_title', 'consider_book', 'scan_root', 'recent_visit',

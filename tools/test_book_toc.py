@@ -1,11 +1,15 @@
 """Exercise the firmware's real directory layout and title normalization on the host."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+
+from home_cover_cache_host_test import function
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "main/apps/book_toc.c"
+PICO_UI_KIT = ROOT / "boards/pico/src/main/ui/ui_kit.c"
 
 STUBS = {
     "epdiy.h": """#pragma once
@@ -37,6 +41,11 @@ esp_err_t book_navigation_volume_title(size_t index,char *out,size_t cap);
 #define UI_LOCK_WIDTH 684
 #define UI_LOCK_HEIGHT 1216
 #define UI_GRAY_WHITE 255
+#define UI_GRAY_BLACK 0
+#define UI_GRAY_LIGHT 0x90
+#define UI_NUMBER_PAGER_SLOTS 3
+enum {UI_ICON_CHEVRON_DOWN, UI_ICON_CHEVRON_RIGHT, UI_ICON_CHEVRON_UP, UI_ICON_CHEVRON_LEFT};
+void ui_text_fixed_context_vc(uint8_t *fb,int x,int y,int px,const char *text,const char *sample,enum EpdFontFlags align,bool inverse);
 void ui_clear_page(uint8_t *fb);
 void ui_fill_round_rect(uint8_t *fb, EpdRect r, int radius, uint8_t gray);
 void ui_fill_rect_fast(EpdRect rect, uint8_t gray, uint8_t *fb);
@@ -50,11 +59,28 @@ int ui_text_title_fit(char *text,int px,int width,const char *sample);
 void ui_text_title_background_vc(uint8_t *fb,int x,int y,int px,const char *text,const char *sample,enum EpdFontFlags align,uint8_t background);
 bool ui_rect_hit(EpdRect r,int x,int y);
 void ui_hairline(uint8_t *fb,int y,int x,int width,uint8_t gray);
+void ui_draw_icon(uint8_t *fb,int x,int y,int size,int icon,uint8_t gray);
+uint8_t ui_main_module_gray(void);
+uint8_t ui_contrast_gray(uint8_t gray);
+EpdRect ui_number_pager_area(int center,int top);
+int ui_number_pager_hit(EpdRect area,int x,int y,int page,int pages);
+EpdRect ui_number_pager_rect(EpdRect area,int slot);
+void ui_number_pager_draw_with_fill(uint8_t *fb,EpdRect area,int page,int pages,uint8_t inactive);
 """,
     "ui_nav.h": """#pragma once
 #include <stdint.h>
+#define UI_NAV_BACK_TOP 1163
 void ui_nav_status(uint8_t *fb);
 void ui_nav_back(uint8_t *fb,int x,int y);
+void ui_nav_draw_return_icon(uint8_t *fb,int x,int y);
+int ui_nav_page_key_hit(uint16_t x,uint16_t y);
+int ui_nav_page_key_step(int key,int page,int pages);
+void ui_nav_draw_page_keys(uint8_t *fb,int page,int pages);
+""",
+    "ui_menu.h": """#pragma once
+#define UI_KEY_1 0
+#define UI_KEY_2 1
+#define UI_KEY_3 2
 """,
 }
 
@@ -69,19 +95,47 @@ static book_kind_t kind;
 book_kind_t book_kind(void){return kind;}
 static int labels;
 static int large_titles,skip_labels,jump_summary,borders,pager_labels,jump_labels;
+static int chapter_tiles,numeric_tiles,selected_numeric_tiles;
+static int page_fills,bottom_tiles,return_icons,current_labels;
 static size_t nav_shift,seen_sources[8];
 static int seen_count;
-static int title_fits,title_draws,selected_titles,white_titles;
+static int title_fits,title_draws,selected_titles,ordinary_titles;
 void epd_fill_rect(EpdRect rect,uint8_t color,uint8_t *fb){(void)rect;(void)color;(void)fb;}
-void ui_fill_rect_fast(EpdRect rect,uint8_t color,uint8_t *fb){epd_fill_rect(rect,color,fb);}
+void ui_fill_rect_fast(EpdRect rect,uint8_t color,uint8_t *fb){
+    if(rect.x==0 && rect.y==0 && rect.width==684 && rect.height==1216){
+        assert(color==0xe0);++page_fills;
+    }
+    epd_fill_rect(rect,color,fb);
+}
 void epd_fill_circle(int x,int y,int radius,uint8_t color,uint8_t *fb){(void)x;(void)y;(void)radius;(void)color;(void)fb;}
 void epd_draw_circle(int x,int y,int radius,uint8_t color,uint8_t *fb){(void)x;(void)y;(void)radius;(void)color;(void)fb;}
 void ui_clear_page(uint8_t *fb){(void)fb;}
-void ui_fill_round_rect(uint8_t *fb,EpdRect r,int radius,uint8_t gray){(void)fb;(void)r;(void)radius;(void)gray;cards++;}
+void ui_fill_round_rect(uint8_t *fb,EpdRect r,int radius,uint8_t gray){
+    (void)fb;cards++;
+#if !KIIKO_BOARD_METALIO47
+    if(r.y>=TOC_ROW_TOP&&r.y<1022&&r.height==TOC_ROW_HEIGHT){
+        assert(gray==UI_GRAY_WHITE);
+        ++chapter_tiles;
+    }
+    if(r.y==1022){
+        assert(radius==r.width/2 && r.width==r.height);
+        assert(gray==UI_GRAY_WHITE||gray==UI_GRAY_BLACK);
+        ++numeric_tiles;
+        selected_numeric_tiles+=gray==UI_GRAY_BLACK;
+    }
+    if(r.y==1170){
+        assert(gray==UI_GRAY_WHITE && radius==16 && r.width==112 && r.height==68);
+        ++bottom_tiles;
+    }
+#else
+    (void)r;(void)radius;(void)gray;
+#endif
+}
 void ui_draw_round_rect(uint8_t *fb,EpdRect r,int radius,uint8_t gray){(void)fb;(void)r;(void)radius;assert(gray<=0x60);borders++;}
 void ui_text_fixed(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFlags align,bool inverse){
     (void)fb;(void)x;(void)y;(void)px;(void)align;(void)inverse;
     assert(!strchr(text,'\n') && !strchr(text,'\r') && !strchr(text,'\t'));
+    if(!strcmp(text,"当前")) ++current_labels;
     if(px==30) large_titles++;
     if(px==21 && !strcmp(text,"01")) ++serial_labels;
     if(strstr(text,"10页")){assert(px>=24);skip_labels++;}
@@ -99,9 +153,23 @@ int ui_text_title_fit(char *text,int px,int width,const char *sample){
 }
 void ui_text_title_background_vc(uint8_t *fb,int x,int y,int px,const char *text,const char *sample,enum EpdFontFlags align,uint8_t background){
     assert(title_fits==title_draws+1&&strstr(sample,text)==sample);++title_draws;
-    if(px==30){assert(background==0xc0||background==255);selected_titles+=background==0xc0;white_titles+=background==255;}
-    else assert(background==0xe0);
+    if(px==30){
+#if KIIKO_BOARD_METALIO47
+        assert(background==0xc0||background==255);
+        selected_titles+=background==0xc0;
+        ordinary_titles+=background==255;
+#else
+        assert(background==UI_GRAY_WHITE);
+        ++ordinary_titles;
+#endif
+    } else if(px==23 && y==184) assert(background==0xe0);
     ui_text_fixed(fb,x,y,px,text,align,false);
+}
+void ui_text_fixed_context_vc(uint8_t *fb,int x,int y,int px,const char *text,const char *sample,enum EpdFontFlags align,bool inverse){
+    assert(title_fits==title_draws+1&&strstr(sample,text)==sample&&inverse);
+    ++title_draws;
+    if(px==30)++selected_titles;
+    ui_text_fixed(fb,x,y,px,text,align,inverse);
 }
 EpdRect ui_inset_rect(EpdRect r,int d){return (EpdRect){r.x+d,r.y+d,r.width-2*d,r.height-2*d};}
 void ui_text_box(uint8_t *fb,EpdRect box,int px,const char *text,enum EpdFontFlags align,bool inverse){assert(box.width>0&&box.height>0);ui_text_fixed(fb,box.x,box.y,px,text,align,inverse);}
@@ -109,6 +177,15 @@ bool ui_rect_hit(EpdRect r,int x,int y){return x>=r.x&&x<r.x+r.width&&y>=r.y&&y<
 void ui_hairline(uint8_t *fb,int y,int x,int width,uint8_t gray){(void)fb;(void)y;(void)x;(void)width;(void)gray;}
 void ui_nav_status(uint8_t *fb){(void)fb;}
 void ui_nav_back(uint8_t *fb,int x,int y){(void)fb;(void)x;(void)y;}
+void ui_nav_draw_return_icon(uint8_t *fb,int x,int y){(void)fb;assert(x==342&&y==1191);++return_icons;}
+void ui_draw_icon(uint8_t *fb,int x,int y,int size,int icon,uint8_t gray){
+    (void)fb;(void)x;(void)y;
+    assert(size==28);
+    assert(icon==UI_ICON_CHEVRON_UP||icon==UI_ICON_CHEVRON_DOWN||icon==UI_ICON_CHEVRON_RIGHT);
+    assert(gray==UI_GRAY_BLACK || (y==1191 && gray==UI_GRAY_LIGHT));
+}
+uint8_t ui_main_module_gray(void){return UI_MAIN_MODULE_GRAY;}
+uint8_t ui_contrast_gray(uint8_t gray){return gray;}
 size_t book_navigation_volume_count(void){return grouped?2:0;}
 bool book_navigation_volume(size_t i,book_volume_t *v){
     if(!grouped || i>=2)return false;
@@ -128,14 +205,42 @@ size_t book_navigation_chapter(size_t position){return position+nav_shift;}
 int main(void){
     assert(book_toc_pages(0)==1 && book_toc_pages(7)==1 && book_toc_pages(8)==2);
     int page=0;assert(!book_toc_picker_toggle(&page)&&!book_toc_picker_close(&page));
+#if KIIKO_BOARD_METALIO47
     assert(book_toc_hit(58,110,0,8)==BOOK_TOC_BACK);
+#else
+    assert(book_toc_hit(58,110,0,8)==-1);
+    assert(book_toc_hit(342,1191,0,8)==BOOK_TOC_BACK);
+    assert(book_toc_hit(114,1191,0,8)==-1);
+    assert(book_toc_hit(114,1191,1,8)==BOOK_TOC_PREV);
+    assert(book_toc_hit(570,1191,0,8)==BOOK_TOC_NEXT);
+    assert(book_toc_hit(570,1191,1,8)==-1);
+    assert(book_toc_hit(342,1220,0,8)==-1);
+    assert(ui_nav_page_key_hit(114,1191)==UI_KEY_1);
+    assert(ui_nav_page_key_hit(342,1191)==UI_KEY_2);
+    assert(ui_nav_page_key_hit(570,1191)==UI_KEY_3);
+    assert(ui_nav_page_key_step(UI_KEY_1,0,3)==0 && ui_nav_page_key_step(UI_KEY_1,1,3)==0);
+    assert(ui_nav_page_key_step(UI_KEY_2,1,3)==1);
+    assert(ui_nav_page_key_step(UI_KEY_3,1,3)==2 && ui_nav_page_key_step(UI_KEY_3,2,3)==2);
+#endif
     assert(book_toc_hit(100,270,0,8)==0);
     assert(book_toc_hit(100,270,1,8)==7);
     assert(book_toc_hit(100,TOC_ROW_TOP+TOC_ROW_STEP,1,8)==-1);
+#if KIIKO_BOARD_METALIO47
     assert(book_toc_hit(600,1060,0,8)==BOOK_TOC_SKIP_NEXT);
     assert(book_toc_hit(98,1060,0,80)==BOOK_TOC_SKIP_PREV);
     assert(book_toc_hit(190,1060,0,80)==BOOK_TOC_PREV);
     assert(book_toc_hit(480,1060,0,80)==BOOK_TOC_NEXT);
+#else
+    assert(book_toc_hit(600,1060,0,8)==-1);
+    EpdRect pager=ui_number_pager_area(342,1022);
+    EpdRect left=ui_number_pager_rect(pager,0), right=ui_number_pager_rect(pager,2);
+    const int previous_x=left.x+left.width/2, next_x=right.x+right.width/2;
+    assert(book_toc_hit(previous_x,1047,1,80)==BOOK_TOC_PREV);
+    assert(book_toc_hit(342,1047,1,80)==-1);
+    assert(book_toc_hit(next_x,1047,1,80)==BOOK_TOC_NEXT);
+    assert(book_toc_hit(next_x,1047,0,80)==BOOK_TOC_NEXT);
+    assert(book_toc_hit(next_x,1047,1,8)==-1);
+#endif
     assert(book_toc_hit(320,1130,0,80)==BOOK_TOC_JUMP);
     assert(book_toc_jump_hit(120,880)==BOOK_TOC_JUMP_CANCEL);
     assert(book_toc_jump_hit(480,880)==BOOK_TOC_JUMP_CONFIRM);
@@ -151,9 +256,19 @@ int main(void){
     fit_line(long_title,30,100);assert(strstr(long_title,"…")!=NULL);
     uint8_t fb=0;
     book_toc_render(&fb,"书名\n下一行",8,1,0,"");
-    assert(cards==13 && labels>=17 && large_titles==7 && skip_labels==2);
-    assert(borders==26 && pager_labels==2 && jump_labels==1);
-    assert(title_draws==8&&selected_titles==1&&white_titles==6);
+#if KIIKO_BOARD_METALIO47
+    assert(cards==13 && skip_labels==2 && borders==26 && pager_labels==2);
+    assert(!chapter_tiles&&!numeric_tiles&&!selected_numeric_tiles&&!bottom_tiles&&!return_icons);
+    assert(selected_titles==1&&ordinary_titles==6);
+#else
+    assert(cards==14 && !skip_labels && !borders && !pager_labels);
+    assert(chapter_tiles==7&&numeric_tiles==3&&selected_numeric_tiles==1);
+    assert(bottom_tiles==3 && return_icons==1);
+    assert(selected_titles==0&&ordinary_titles==7);
+#endif
+    assert(page_fills==1 && current_labels==1);
+    assert(labels>=17 && large_titles==7 && jump_labels==1);
+    assert(title_draws==8);
     book_toc_render_jump(&fb,168,60);
     assert(jump_summary==1);
     nav_shift=1;seen_count=0;book_toc_render(&fb,"目录",4,1,0,"");
@@ -169,7 +284,8 @@ int main(void){
     assert(book_toc_toggle(group_hit,&page));
     row=book_toc_row_rect(1);
     assert(book_toc_hit(row.x,row.y,page,4)==0);
-    puts("book_toc: pages, taps, overflow, single-line titles, stable title font path and selected-row backgrounds passed");
+    printf("book_toc (%s): pages, taps, overflow, title rendering and row backgrounds passed\n",
+           KIIKO_BOARD_METALIO47 ? "S31" : "PICO");
     return 0;
 }
 '''
@@ -177,11 +293,24 @@ int main(void){
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
     for name, content in STUBS.items():
+        if name == "ui_kit.h":
+            header = (ROOT / "main/ui/ui_kit.h").read_text()
+            content += "\n".join(re.findall(r"^#define UI_MAIN_(?:SURFACE|MODULE|CONTROL)_GRAY .*", header, re.M)) + "\n"
         (directory / name).write_text(content)
     harness = directory / "test.c"
-    harness.write_text(HARNESS)
+    pager = [re.search(r"^enum \{ NUMBER_PAGER_DIAMETER .*", PICO_UI_KIT.read_text(), re.M)[0]]
+    pager.extend(function(name, PICO_UI_KIT) for name in (
+        "ui_number_pager_area", "ui_number_pager_rect",
+        "ui_number_pager_hit", "ui_number_pager_draw_with_fill",
+    ))
+    nav = ROOT / "main/ui/ui_nav.c"
+    nav_footer = ["static bool s_back_hint_visible;"] + [function(name, nav) for name in (
+        "page_key_rect", "ui_nav_page_key_hit", "ui_nav_page_key_step", "ui_nav_draw_page_keys")]
+    harness.write_text(HARNESS + "\n" + "\n".join(pager + nav_footer))
     output = directory / "test"
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-I", str(directory),
-                    "-I", str(SOURCE.parent), "-I", str(ROOT / "main/book"), str(harness), "-o", str(output)], check=True)
-    subprocess.run([str(output)], check=True)
+    for metalio47 in (0, 1):
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", f"-DKIIKO_BOARD_METALIO47={metalio47}",
+                        "-I", str(directory), "-I", str(SOURCE.parent),
+                        "-I", str(ROOT / "main/book"), str(harness), "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)

@@ -34,15 +34,15 @@ UNIT = r'''
 static atomic_bool card_ready=true,slow_io=false;
 static bool fail_alloc,fail_task;
 static size_t heap_budget=8*1024*1024,held;
-static struct {void *ptr;size_t bytes;} allocations[4];
+static struct {void *ptr;size_t bytes;} allocations[8];
 static unsigned opens,reads,writes;
 static pthread_t threads[512];static unsigned thread_count;
 static esp_app_desc_t app;
 bool read_pico_sd_io_ready(void){if(atomic_load(&slow_io))usleep(500);return atomic_load(&card_ready);}
 const esp_app_desc_t *esp_app_get_description(void){return &app;}
 static size_t test_free_size(unsigned caps){assert(caps==3);return heap_budget>held?heap_budget-held:0;}
-static void *test_malloc(size_t n,unsigned caps){assert(caps==3);if(fail_alloc)return NULL;void*p=malloc(n);if(p){for(unsigned i=0;i<4;++i)if(!allocations[i].ptr){allocations[i].ptr=p;allocations[i].bytes=n;held+=n;return p;}assert(false);}return p;}
-static void test_free(void *p){if(!p)return;for(unsigned i=0;i<4;++i)if(allocations[i].ptr==p){held-=allocations[i].bytes;allocations[i].ptr=NULL;free(p);return;}assert(false);}
+static void *test_malloc(size_t n,unsigned caps){assert(caps==3);if(fail_alloc)return NULL;void*p=malloc(n);if(p){for(unsigned i=0;i<sizeof(allocations)/sizeof(allocations[0]);++i)if(!allocations[i].ptr){allocations[i].ptr=p;allocations[i].bytes=n;held+=n;return p;}assert(false);}return p;}
+static void test_free(void *p){if(!p)return;for(unsigned i=0;i<sizeof(allocations)/sizeof(allocations[0]);++i)if(allocations[i].ptr==p){held-=allocations[i].bytes;allocations[i].ptr=NULL;free(p);return;}assert(false);}
 static FILE *test_open(const char *p,const char *mode){++opens;if(mode[0]=='r')++reads;else ++writes;return fopen(p,mode);}
 struct launch {void(*fn)(void*);void *arg;};
 static void *launch(void *p){struct launch job=*(struct launch*)p;free(p);job.fn(job.arg);return NULL;}
@@ -95,7 +95,7 @@ int main(void){
     assert(book_shelf_page_request(key(1),layout)==BOOK_SHELF_PAGE_WAIT);assert(wait_page()==BOOK_SHELF_PAGE_HIT);
     memset(out,0xee,N);assert(book_shelf_page_restore(out));verify_area(out,final,layout.area,W,H,14);
     // 不同样式、模式及页内容均分开；双槽复用，实时信息不在像素层。
-    // Distinct styles/modes/content use distinct keys; the two slots reuse artwork only.
+    // Distinct styles/modes/content use distinct keys; the slots reuse artwork only.
     assert(book_shelf_page_request(key(2),layout)==BOOK_SHELF_PAGE_WAIT);assert(wait_page()==BOOK_SHELF_PAGE_MISS);
     assert(book_shelf_page_stage_covers(before)&&book_shelf_page_capture(final,1,1000));
     unsigned old_opens=opens;assert(book_shelf_page_request(key(1),layout)==BOOK_SHELF_PAGE_HIT);assert(opens==old_opens);
@@ -136,6 +136,67 @@ int main(void){
     assert(book_shelf_page_request_memory(key(1), layout) == BOOK_SHELF_PAGE_HIT);
     assert(book_shelf_page_restore(out) && opens == reads_before);
     book_shelf_page_release();
+    const unsigned page_slots = KIIKO_BOARD_METALIO47 ? 2 : 5;
+    for (unsigned i = 0; i < page_slots; ++i) {
+        assert(book_shelf_page_request_memory(key(1000+i), layout) == BOOK_SHELF_PAGE_MISS);
+        assert(book_shelf_page_stage_covers(before) && book_shelf_page_capture(final, 2, 0));
+    }
+    const size_t page_bytes = s_wanted.bytes;
+    assert(held == page_bytes * page_slots);
+    assert(book_shelf_page_request_memory(key(1000), layout) == BOOK_SHELF_PAGE_HIT);
+    assert(book_shelf_page_request_memory(key(1000+page_slots), layout) == BOOK_SHELF_PAGE_MISS);
+    assert(book_shelf_page_stage_covers(before) && book_shelf_page_capture(final, 2, 0));
+    assert(book_shelf_page_request_memory(key(1001), layout) == BOOK_SHELF_PAGE_MISS);
+    assert(book_shelf_page_request_memory(key(1000), layout) == BOOK_SHELF_PAGE_HIT);
+    heap_budget = PAGE_RESERVE + page_bytes;
+    assert(book_shelf_page_request_memory(key(1100), layout) == BOOK_SHELF_PAGE_MISS);
+    assert(book_shelf_page_stage_covers(before) && book_shelf_page_capture(final, 2, 0));
+    assert(held == page_bytes && test_free_size(3) == PAGE_RESERVE);
+    assert(opens == reads_before && writes == writes_before);
+    heap_budget = 8*1024*1024;
+    book_shelf_page_release();
+    // A speculative page stays private until all cover planes and furniture are available.
+    assert(book_shelf_page_request_memory(key(41), layout) == BOOK_SHELF_PAGE_MISS);
+    assert(book_shelf_page_stage_covers(before) && book_shelf_page_capture(before, 1, 0));
+    assert(book_shelf_page_memory_ready(key(41), layout));
+    assert(!book_shelf_page_memory_ready(key(42), layout));
+    assert(book_shelf_page_prime_begin(key(42), layout));
+    book_shelf_page_prime_cover(before, 0);
+    assert(!book_shelf_page_prime_finish(final, 2));
+    assert(!book_shelf_page_memory_ready(key(42), layout));
+    memset(out, 0xee, N);
+    assert(book_shelf_page_restore(out));
+    verify_area(out, before, layout.area, W, H, 14);
+    heap_budget = PAGE_RESERVE + page_bytes;
+    book_shelf_page_prime_cancel();
+    assert(!book_shelf_page_prime_begin(key(42), layout));
+    assert(book_shelf_page_restore(out) && held == page_bytes);
+    heap_budget = 8*1024*1024;
+    assert(book_shelf_page_prime_begin(key(42), layout));
+    book_shelf_page_prime_cover(before, 0);
+    book_shelf_page_prime_cover(before, 1);
+    assert(book_shelf_page_prime_finish(final, 2));
+    assert(book_shelf_page_memory_ready(key(42), layout));
+    assert(book_shelf_page_favorite_edges() == 1);
+    assert(book_shelf_page_request_memory(key(42), layout) == BOOK_SHELF_PAGE_HIT);
+    assert(book_shelf_page_favorite_edges() == 2);
+    memset(out, 0xee, N);
+    assert(book_shelf_page_restore(out));
+    verify_area(out, final, layout.area, W, H, 14);
+    memset(out, 0xee, N);
+    assert(book_shelf_page_copy_cover(out, 0, layout.covers[0]));
+    verify_area(out, before, layout.covers[0], W, H, 14);
+    const size_t scratch_bytes = 4000;
+    const size_t prime_free = book_shelf_page_prime_required_free(layout, scratch_bytes);
+    assert(prime_free == PAGE_RESERVE + scratch_bytes + page_bytes);
+    heap_budget = prime_free + page_bytes;
+    assert(book_shelf_page_trim_inactive(prime_free));
+    assert(book_shelf_page_memory_ready(key(42), layout));
+    assert(!book_shelf_page_memory_ready(key(41), layout));
+    assert(held == page_bytes && test_free_size(3) == prime_free);
+    heap_budget = 8*1024*1024;
+    book_shelf_page_release();
+    assert(!held && opens == reads_before && writes == writes_before);
     // 编解码覆盖白底、随机灰阶与128/130字节边界。
     // Round-trip white backgrounds, random tones and literal/run boundaries.
     for(unsigned pattern=0;pattern<6;++pattern)for(unsigned n=1;n<2048;n+=7){
@@ -154,7 +215,7 @@ int main(void){
     book_shelf_page_release();layout.count=10;old_opens=opens;assert(book_shelf_page_request(key(1),layout)==BOOK_SHELF_PAGE_MISS&&opens==old_opens&&!held);
     layout.count=2;layout.area.x=-1;assert(book_shelf_page_request(key(1),layout)==BOOK_SHELF_PAGE_MISS&&!held);
     book_shelf_page_release();join_threads();assert(!held);free(saved);
-    puts("PASS: composed page RAM/SD hits, exact pixels/cover lifting, RLE, invalidation, corruption, cancel/OOM and bounds");
+    printf("PASS: %u composed pages, LRU/reserve, RAM/SD hits, exact pixels, RLE, corruption and cancel/OOM\n", page_slots);
 }
 '''
 
@@ -164,8 +225,10 @@ def main():
         for name,text in STUBS.items():
             p=t/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
         (t/'test.c').write_text(UNIT)
-        flags=['cc','-std=gnu11','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer','-Wall','-Wextra','-Werror','-Wno-format-truncation','-I'+str(t),'-I'+str(ROOT/'main/book'),'-DBOOK_SHELF_PAGE_ROOT="'+str(t/'cache')+'"']
-        subprocess.run(flags+[str(t/'test.c'),'-lpthread','-o',str(t/'test')],check=True)
-        subprocess.run([str(t/'test')],check=True,env=dict(os.environ,ASAN_OPTIONS='detect_leaks='+('0' if sys.platform=='darwin' else '1')))
+        flags=['cc','-std=gnu11','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer','-Wall','-Wextra','-Werror','-Wno-format-truncation','-I'+str(t),'-I'+str(ROOT/'main/book')]
+        for board in (0, 1):
+            cache = str(t / f'cache-{board}')
+            subprocess.run(flags+[f'-DKIIKO_BOARD_METALIO47={board}',f'-DBOOK_SHELF_PAGE_ROOT="{cache}"',str(t/'test.c'),'-lpthread','-o',str(t/'test')],check=True)
+            subprocess.run([str(t/'test')],check=True,env=dict(os.environ,ASAN_OPTIONS='detect_leaks='+('0' if sys.platform=='darwin' else '1')))
 
 if __name__=='__main__':main()

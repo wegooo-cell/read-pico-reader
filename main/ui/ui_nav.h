@@ -30,6 +30,24 @@ void ui_nav_clock_draw(uint8_t *fb);
 /// 绘制设置页与状态栏共用的 WiFi 标志。/ Draw the WiFi mark shared by Settings and the status bar.
 void ui_nav_wifi_icon(uint8_t *fb, int cx, int cy, int size, uint8_t gray);
 /// 二级页面共用的圆形返回按钮。/ Shared circular back control for secondary pages.
+#if !KIIKO_BOARD_METALIO47
+#include "../assets/ui_icons.h"
+bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed);
+ui_icon_t ui_nav_tab_icon(int tab);
+EpdRect ui_nav_draw_selection(uint8_t *fb, int active);
+void ui_nav_frame_begin(void);
+void ui_nav_draw_back_hint(uint8_t *fb);
+void ui_nav_draw_reader_back_hint(uint8_t *fb);
+void ui_nav_draw_return_icon(uint8_t *fb, int center_x, int center_y);
+void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages);
+int ui_nav_page_key_hit(uint16_t x, uint16_t y);
+int ui_nav_page_key_step(int key, int page, int pages);
+void ui_nav_draw_reader_back_key(uint8_t *fb);
+EpdRect ui_nav_reader_back_rect(void);
+bool ui_nav_back_hint_contains(int x, int y);
+bool ui_nav_old_back_contains(int x, int y);
+bool ui_nav_back_target(uint16_t *x, uint16_t *y);
+#endif
 void ui_nav_back(uint8_t *fb, int x, int y);
 /// 四栏整列热区向上扩16px，互不重叠；不改变画面和刷新区域。/ Four nonoverlapping full-column hits extend 16px upward, without changing paint or refresh bounds.
 int ui_nav_hit(uint16_t x, uint16_t y);

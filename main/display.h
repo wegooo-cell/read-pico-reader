@@ -62,6 +62,19 @@ enum EpdDrawError update_display_fast_page(EpdiyHighlevelState* hl);
 /// 为下一次主页面输出启用固定底栏；标记书架切出与真正切页，避免同页重绘播放动画。
 /// Arm fixed navigation for the next main-screen output; tag shelf exit and actual navigation so same-page repaints do not animate.
 void display_main_transition_arm(const void* owner, bool leaving_shelf, bool changing_page);
+#if !KIIKO_BOARD_METALIO47
+/// 在一次根页推屏内启用底栏保护和背景整理。/ Enable navigation protection and background maintenance for one root presentation.
+typedef enum {
+    DISPLAY_MAIN_SWITCH_NONE,
+    DISPLAY_MAIN_SWITCH_ROOT,
+    DISPLAY_MAIN_SWITCH_FILES_TO_SETTINGS,
+} display_main_switch_t;
+display_main_switch_t display_main_root_switch_set(display_main_switch_t transition);
+bool display_main_root_switch_active(void);
+void display_main_transition_clean_next(void);
+enum EpdDrawError update_display_clean_page(EpdiyHighlevelState *hl);
+enum EpdDrawError update_display_clean_main_turn(EpdiyHighlevelState *hl, EpdRect area, e0470_turn_dir_t dir);
+#endif
 #if KIIKO_BOARD_METALIO47
 #include "display_reader_waveform.h"
 /// 阅读专用灰阶输出，full仅用于收起归一或区域定稿；保留供电检查和Flash互斥。
@@ -119,7 +132,7 @@ enum EpdDrawError update_display_full(EpdiyHighlevelState* hl);
 /// / DC recovery: blind full-screen rounds with a negative bias to offset charge accumulated by
 /// one-sided white pushes, then a full GC16 redraw of the current page.
 enum EpdDrawError display_dc_recover(EpdiyHighlevelState* hl);
-/// 低残影阅读的轻量恢复：净 −30 相，每 15 页一次。/ Light reader recovery: net -30 frames, every 15 turns.
+enum EpdDrawError display_dc_recover_light(EpdiyHighlevelState* hl);
 enum EpdDrawError display_dc_recover_light(EpdiyHighlevelState* hl);
 /// DC 平衡反向：净正偏置，抵消反向累积的电荷；一次反向为正向的 1/3。
 /// Reverse DC balance: a net positive bias to cancel charge accumulated the other way; one run is a third of a forward run.
@@ -201,9 +214,13 @@ int display_pclk_mhz(void);
 void guard_draw_result(EpdiyHighlevelState* hl, enum EpdDrawError result);
 
 #if !KIIKO_BOARD_METALIO47
-/// 低残影模式：阅读期间保持EPD高压轨常开。/ Low-ghost mode: hold the EPD HV rails while reading.
 void display_set_rail_hold(bool held);
+enum EpdDrawError update_display_ui_surface(EpdiyHighlevelState *hl, EpdRect area);
+enum EpdDrawError update_display_ui_control(EpdiyHighlevelState *hl, EpdRect area);
+enum EpdDrawError update_display_nav_feedback(EpdiyHighlevelState *hl, EpdRect area);
 /// PICO 阅读分区独立提交，防止对齐跨过正文和信息栏的边界。/ Present Pico reader regions without aligning into neighboring chrome.
+enum EpdDrawError update_display_pico_reader_gray(EpdiyHighlevelState *hl, EpdRect area, bool clean);
+
 enum EpdDrawError update_display_reader_area(EpdiyHighlevelState *hl,
     const EpdWaveform *wave, enum EpdDrawMode mode, EpdRect area, bool full);
 #endif

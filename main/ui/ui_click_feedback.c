@@ -16,6 +16,9 @@
 #include "esp_heap_caps.h"
 #include "settings.h"
 #include "ui_nav_layout.h"
+#if !KIIKO_BOARD_METALIO47
+#include "ui_nav.h"
+#endif
 typedef struct { EpdRect area; ui_click_kind_t kind; ui_icon_t icon; } click_control_t;
 static click_control_t s_controls[12], s_active;
 static unsigned s_count;
@@ -169,8 +172,19 @@ bool ui_click_feedback_nav_finish(uint8_t *fb,EpdRect *area) {
 static void nav_pose(uint8_t *fb) {
     EpdRect r=s_active.area;
     int cx=r.x+r.width/2,cy=r.y+r.height/2;
+#if KIIKO_BOARD_METALIO47
     epd_fill_rect((EpdRect){cx-25,cy-23,50,50},s_pixels[0],fb);
     ui_draw_icon(fb,cx,cy+(s_nav.accent?1:2),s_nav.accent?48:50,s_active.icon,UI_GRAY_BLACK);
+#else
+    ui_draw_icon(fb, cx, cy - 1, 50, s_active.icon, UI_GRAY_BLACK);
+    // 按下只加深新增笔画，快刷时不提前擦亮底栏灰底。
+    // Darken only new ink on contact, leaving the footer gray undisturbed by the fast press.
+    for (int y = 0; y < r.height; ++y) for (int x = 0; x < r.width; ++x) {
+        const uint8_t before = s_pixels[y * r.width + x];
+        if (read_pixel(fb, r.x + x, r.y + y) > before)
+            epd_draw_pixel(r.x + x, r.y + y, before, fb);
+    }
+#endif
 }
 bool ui_click_feedback_nav_tick(uint8_t *fb,int64_t now_ms,EpdRect *area) {
     if(!ui_click_feedback_nav_pending()||fb!=s_frame)return false;
@@ -182,9 +196,14 @@ bool ui_click_feedback_nav_tick(uint8_t *fb,int64_t now_ms,EpdRect *area) {
         }
         // 书架正等待封面时新帧尚未注册底栏；按稳定公共布局反馈，不能等待目标页出现。
         // While shelf covers load, the new frame may lack registrations; use the stable common footer immediately.
-        static const ui_icon_t tabs[]={UI_ICON_HOUSE,UI_ICON_LIBRARY_BIG,UI_ICON_FOLDER_OPEN,UI_ICON_SLIDERS_HORIZONTAL};
         int center=(s_nav.tab*2+1)*UI_LOCK_WIDTH/8;
+#if KIIKO_BOARD_METALIO47
+        static const ui_icon_t tabs[]={UI_ICON_HOUSE,UI_ICON_LIBRARY_BIG,UI_ICON_FOLDER_OPEN,UI_ICON_SLIDERS_HORIZONTAL};
         s_active=control?*control:(click_control_t){(EpdRect){center-30,UI_NAV_TOP+15,60,60},UI_CLICK_NAV,tabs[s_nav.tab]};
+#else
+        s_active = control ? *control : (click_control_t){
+            (EpdRect){center - 30, UI_NAV_SELECTION_TOP + 2, 60, 60}, UI_CLICK_NAV, ui_nav_tab_icon(s_nav.tab)};
+#endif
         EpdRect r=s_active.area;
         s_pixels=heap_caps_malloc((size_t)r.width*r.height,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         if(!s_pixels) {

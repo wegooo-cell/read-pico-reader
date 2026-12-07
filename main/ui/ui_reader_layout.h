@@ -5,6 +5,7 @@
 #pragma once
 #include <stdbool.h>
 #include "epdiy.h"
+#include "../reader_controls.h"
 enum { UI_READER_STANDARD_TOP=176, UI_READER_STANDARD_HEADER_HEIGHT=152, UI_READER_STANDARD_BOTTOM=1048,
        UI_READER_METADATA_TOP=80, UI_READER_METADATA_BOTTOM=1168,
        UI_READER_FULLSCREEN_TOP=0, UI_READER_FULLSCREEN_BOTTOM=1204,
@@ -25,6 +26,15 @@ static inline EpdRect ui_reader_body(bool fullscreen,bool immersive,int margin,i
     const int top_inset=immersive?16:4;
     r.y+=top_inset;r.height-=top_inset+16;
     return (EpdRect){margin, r.y + margin_y, 684 - 2 * margin, r.height - 2 * margin_y};
+}
+static inline EpdRect ui_pico_reader_body(bool immersive, uint32_t edges) {
+    // Measure both vertical insets from the panel edge, including room for visible chrome.
+    const int inset = immersive ? 22 : UI_READER_METADATA_TOP + 4;
+    const int left = reader_edge(edges, READER_EDGE_LEFT);
+    const int top = inset + reader_edge(edges, READER_EDGE_TOP);
+    const int right = reader_edge(edges, READER_EDGE_RIGHT);
+    const int bottom = inset + reader_edge(edges, READER_EDGE_BOTTOM);
+    return (EpdRect){left, top, 684 - left - right, 1216 - top - bottom};
 }
 static inline EpdRect ui_reader_header(void){return (EpdRect){0,0,684,UI_READER_METADATA_TOP};}
 static inline EpdRect ui_reader_back_control(void){return (EpdRect){32,80,64,64};}

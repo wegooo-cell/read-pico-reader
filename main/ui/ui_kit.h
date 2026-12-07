@@ -95,10 +95,25 @@ extern "C" {
 #define UI_GRAY_WHITE 0xFF
 #define UI_GRAY_LIGHT 0x90
 #define UI_GRAY_BLACK 0x00
+#if !KIIKO_BOARD_METALIO47
+// Simple OS panel shades at neutral contrast.
+#define UI_MAIN_MODULE_GRAY 0xe0
+#define UI_MAIN_SURFACE_GRAY 0xc0
+#define UI_MAIN_CONTROL_GRAY 0xb0
+uint8_t ui_main_module_gray(void);
+#endif
 #define UI_INK_WHITE 15
 #define UI_INK_BLACK 0
 
 /// 在现有画面上绘制半透明、轻度模糊的灰阶挡板。/ Draw a translucent, softly blurred grayscale guard over the existing image.
+#if !KIIKO_BOARD_METALIO47
+typedef struct {
+    uint8_t left[2][8 * 8], right[2][18 * 18];
+} ui_book_cover_corners_t;
+void ui_book_cover_begin(uint8_t *fb, EpdRect face, ui_book_cover_corners_t *corners);
+void ui_book_cover_end(uint8_t *fb, EpdRect face, const ui_book_cover_corners_t *corners);
+void ui_book_cover_placeholder(uint8_t *fb, EpdRect face, const char *path, const char *title);
+#endif
 void ui_draw_acrylic_guard(uint8_t *framebuffer, EpdRect rect);
 void ui_draw_frosted_pocket(uint8_t *framebuffer, EpdRect rect);
 /// 薄玻璃挡条及层板，仅在给定矩形内取样和绘制；不修改封面主体、不推屏。
@@ -207,6 +222,14 @@ EpdRect ui_pager_rect(int action);
 int ui_pager_hit(int x,int y);
 int ui_pager_target(int action,int page,int pages);
 void ui_pager_draw(uint8_t *fb,const char *label,int page,int pages,bool key_mode,int pressed);
+#if !KIIKO_BOARD_METALIO47
+enum { UI_NUMBER_PAGER_SLOTS = 3 };
+EpdRect ui_number_pager_area(int center, int top);
+EpdRect ui_number_pager_rect(EpdRect area, int slot);
+int ui_number_pager_hit(EpdRect area, int x, int y, int page, int pages);
+void ui_number_pager_draw(uint8_t *fb, EpdRect area, int page, int pages, int pressed_page);
+void ui_number_pager_draw_with_fill(uint8_t *fb, EpdRect area, int page, int pages, uint8_t inactive);
+#endif
 
 void ui_draw_round_rect(
     uint8_t* framebuffer, EpdRect rect, int radius, uint8_t color
@@ -229,6 +252,14 @@ void ui_draw_choice_round_rect(
 void ui_fill_round_rect(
     uint8_t* framebuffer, EpdRect rect, int radius, uint8_t color
 );
+#if !KIIKO_BOARD_METALIO47
+/// Blend final panel shades directly, without applying UI contrast a second time.
+void ui_blend_pixel(int x, int y, uint8_t ink, uint8_t coverage, uint8_t *fb);
+void ui_fill_round_rect_aa(uint8_t *fb, EpdRect rect, int radius, uint8_t ink);
+void ui_draw_icon_aa(uint8_t *fb, int cx, int cy, int size, ui_icon_t icon, uint8_t ink);
+void ui_text_composite_vc(uint8_t *fb, int x, int center_y, int px, const char *text,
+                          enum EpdFontFlags align, uint8_t ink);
+#endif
 EpdRect ui_inset_rect(EpdRect r, int d);
 /// 合并刷新区域；空矩形视为无区域，结果裁到逻辑屏幕内。
 /// Union refresh regions; empty rectangles contribute nothing, and the result is clipped to the logical screen.

@@ -23,6 +23,9 @@
 #include "esp_heap_caps.h"
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#if !KIIKO_BOARD_METALIO47
+#include "esp_timer.h"
+#endif
 #endif
 #include "read_pico_webp.h"
 #if KIIKO_BOARD_METALIO47
@@ -202,11 +205,9 @@ extern int jpegdec_gray_progressive(const uint8_t *data, int size, JPEG_DRAW_CAL
 extern int jpegdec_gray_ram(const uint8_t *data, int size, int divisor, JPEG_DRAW_CALLBACK *draw,
                             void *user, int *drawn_width, int *drawn_height);
 
-// JPEGDEC 回传的小平面（按 divisor 缩放）→ 目标灰度：长边铺满、居中裁剪、双线性。
-// Map the JPEGDEC plane (scaled by divisor) to the target: fill the longer side, centre-crop, bilinear.
-static bool jpegdec_plane_gray(const uint8_t *plane, unsigned stride, unsigned height,
+bool book_cover_resample_gray(const uint8_t *plane, unsigned stride, unsigned height,
                                unsigned out_width, unsigned out_height, uint8_t *out) {
-    if (!plane || !stride || !height) return false;
+    if (!plane || !out || !stride || !height || !out_width || !out_height) return false;
     const book_crop_t crop = book_cover_crop(stride, height, out_width, out_height);
     scale_step_t *xmap = scale_map(out_width, crop.width);
     scale_step_t *ymap = scale_map(out_height, crop.height);
@@ -253,7 +254,7 @@ static bool jpegdec_gray_fallback(const uint8_t *data, size_t size, unsigned fra
     memset(plane.plane, 0xFF, (size_t)plane.stride * plane.height);
     const bool decoded = jpegdec_gray_ram(data, (int)size, (int)divisor, jpegdec_collect, &plane,
                                           NULL, NULL) != 0;
-    const bool ok = decoded && jpegdec_plane_gray(plane.plane, plane.stride, plane.height,
+    const bool ok = decoded && book_cover_resample_gray(plane.plane, plane.stride, plane.height,
                                                   out_width, out_height, out);
     free(plane.plane);
     return ok;
@@ -772,7 +773,7 @@ static bool gif_gray(const uint8_t *data, size_t size, unsigned out_width, unsig
                 }
             }
         }
-        const bool ok = jpegdec_plane_gray(screen, gw, gh, out_width, out_height, out);
+        const bool ok = book_cover_resample_gray(screen, gw, gh, out_width, out_height, out);
         free(screen);
         free(idx);
         return ok;
@@ -780,17 +781,27 @@ static bool gif_gray(const uint8_t *data, size_t size, unsigned out_width, unsig
     return false;
 }
 
-typedef struct { const uint8_t *data; size_t size, pos; FILE *file; } png_input_t;
+typedef struct {
+    const uint8_t *data;
+    size_t size, pos;
+    FILE *file;
+    book_image_read_fn read;
+    void *read_context;
+} png_input_t;
 static void png_read_mem(png_structp png, png_bytep dst, png_size_t count) {
     png_input_t *input = png_get_io_ptr(png);
     if (count > input->size - input->pos) png_error(png, "truncated PNG");
-    if (input->file) { if (fread(dst, 1, count, input->file) != count) png_error(png, "truncated PNG file"); }
+    if (input->read) {
+        if (!input->read(input->read_context, dst, count)) png_error(png, "PNG stream read failed");
+    } else if (input->file) { if (fread(dst, 1, count, input->file) != count) png_error(png, "truncated PNG file"); }
     else memcpy(dst, input->data + input->pos, count);
     input->pos += count;
 }
+#include "book_png_interlace.inc"
 static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned out_width,
                      unsigned out_height, uint8_t *out, uint8_t *alpha,
-                     bool (*sink)(void *, unsigned, unsigned, const uint8_t *, const uint8_t *), void *context) {
+                     bool (*sink)(void *, unsigned, unsigned, const uint8_t *, const uint8_t *), void *context,
+                     book_image_read_fn read,void *read_context) {
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     if (!png) return false;
     png_infop info = png_create_info_struct(png);
@@ -804,10 +815,10 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
     // These must be volatile and declared before setjmp: goto done skips the initialisers that follow it, and
     // freeing an uninitialised pointer there would crash.
     scale_step_t *volatile xmap = NULL, *volatile ymap = NULL;
-    uint8_t *volatile rows[2] = {NULL, NULL};
-    uint8_t *volatile masks[2] = {NULL, NULL};
+    uint8_t *volatile rows[4] = {NULL, NULL, NULL, NULL};
+    uint8_t *volatile masks[4] = {NULL, NULL, NULL, NULL};
     uint8_t *volatile output_row = NULL;
-    png_input_t input = {data, size, 0, file};
+    png_input_t input = {data, size, 0, file,read,read_context};
     bool ok = false;
     const bool keep_alpha = alpha != NULL || sink != NULL;
     if (setjmp(png_jmpbuf(png))) goto done;
@@ -819,8 +830,7 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
     png_set_read_fn(png, &input, png_read_mem);
     png_read_info(png, info);
     png_uint_32 width = png_get_image_width(png, info), height = png_get_image_height(png, info);
-    if (!width || !height || width > 8192 || height > 8192 ||
-        png_get_interlace_type(png, info) != PNG_INTERLACE_NONE) goto done;
+    if (!width || !height || width > 8192 || height > 8192) goto done;
     int color = png_get_color_type(png, info), depth = png_get_bit_depth(png, info);
     if (depth == 16) png_set_strip_16(png);
     if (color == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
@@ -829,6 +839,7 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
     if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
     if (!(color & PNG_COLOR_MASK_ALPHA) && !png_get_valid(png, info, PNG_INFO_tRNS))
         png_set_filler(png, 0xff, PNG_FILLER_AFTER);
+    const int passes=png_set_interlace_handling(png);
     png_read_update_info(png, info);
     png_size_t stride = png_get_rowbytes(png, info);
     if (stride < width * 4 || stride > 65536) goto done;
@@ -839,6 +850,26 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
     // The streaming reader applies the crop window to rows and columns alike: rows outside the
     // window are dropped and columns are sampled inside it.
     const book_crop_t crop = book_cover_crop(width, height, out_width, out_height);
+    if (passes>1) {
+        if (!crop.width || !crop.height) goto done;
+        xmap=scale_map(out_width,crop.width); ymap=scale_map(out_height,crop.height);
+        size_t bytes=(size_t)out_width*out_height;
+        // 四角分开申请，避免交错图再次需要数MiB连续块。
+        // Allocate corners separately so interlaced input does not reintroduce a multi-MiB contiguous block.
+        for(int i=0;i<4;++i){
+            rows[i]=cover_alloc(bytes);
+            if(keep_alpha)masks[i]=cover_alloc(bytes);
+            if(!rows[i]||(keep_alpha&&!masks[i]))goto done;
+            memset(rows[i],0,bytes);
+            if(keep_alpha)memset(masks[i],0,bytes);
+        }
+        if (sink) output_row=cover_alloc(2u*out_width);
+        if (!xmap || !ymap || !rows[0] || (keep_alpha && !masks[0]) || (sink && !output_row)) goto done;
+        if (!png_gray_adam7(png,row,height,crop,xmap,ymap,out_width,out_height,rows,masks,
+                           out,alpha,output_row,sink,context)) goto done;
+        png_read_end(png,NULL); ok=true;
+        goto done;
+    }
     if (crop.width && crop.height) {
         xmap = scale_map(out_width, crop.width);
         ymap = scale_map(out_height, crop.height);
@@ -888,9 +919,7 @@ done:
     free((void *)output_row);
     free(xmap);
     free(ymap);
-    free(rows[0]);
-    free(rows[1]);
-    free((void *)masks[0]); free((void *)masks[1]);
+    for(int i=0;i<4;++i){free((void*)rows[i]);free((void*)masks[i]);}
     free((void *)row);
     png_destroy_read_struct(&png, &info, NULL);
     return ok;
@@ -898,7 +927,14 @@ done:
 
 static bool png_gray_input(const uint8_t *data, size_t size, FILE *file, unsigned width,
                           unsigned height, uint8_t *out, uint8_t *alpha) {
-    return png_gray_rows(data, size, file, width, height, out, alpha, NULL, NULL);
+    return png_gray_rows(data, size, file, width, height, out, alpha, NULL, NULL, NULL, NULL);
+}
+
+bool book_png_read_grayscale(book_image_read_fn read, void *context, size_t bytes,
+                             unsigned width, unsigned height, uint8_t *out) {
+    if (!read || !out || !bytes || !width || !height ||
+        width > 1216 || height > 1216 || (size_t)width * height > 684u * 1216u) return false;
+    return png_gray_rows(NULL, bytes, NULL, width, height, out, NULL, NULL, NULL, read, context);
 }
 
 bool book_cover_thumbnail(const uint8_t *data, size_t size, bool png,
@@ -1239,7 +1275,11 @@ static bool book_cover_load_gray_impl(const char *path, const char *title, const
         if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) cache_result = false;
     }
     if (!good && !allow_auto) { if(pending)*pending=true;if(auto_cache)*auto_cache=cache_result;return false; }
+#if KIIKO_BOARD_METALIO47
     if (!good) { good = book_auto_cover_render(title, author, BOOK_COVER_W, BOOK_COVER_H, out); auto_used = good; }
+#else
+    if (!good) { good = book_auto_cover_render_for_path(path, title, BOOK_COVER_W, BOOK_COVER_H, out); auto_used = good; }
+#endif
 #ifdef ESP_PLATFORM
     if (auto_used) ESP_LOGW("cover", "auto cover %s", path);
 #endif
@@ -1273,9 +1313,36 @@ static void list_cache_commit(const char *temp,const char *path,bool ok) {
     if(ok){int result=rename(temp,path);if(result&&errno==EEXIST&&!remove(path))result=rename(temp,path);ok=result==0;}
     if(!ok)(void)remove(temp);
 }
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+// 半字节灰阶在原缓冲内打包和展开。/ Pack and expand 4-bit gray in the same buffer.
+static void pico_thumb_unpack(uint8_t *pixels, size_t count) {
+    for (size_t i = count; i-- > 0;) {
+        const unsigned pair = pixels[i / 2];
+        pixels[i] = (uint8_t)((i & 1 ? pair & 15 : pair >> 4) * 17);
+    }
+}
+static void pico_thumb_write(const char *path, const cover_cache_header_t *key, uint8_t *pixels) {
+    char tmp[136];
+    if (!cover_dir_ready(path) ||
+        snprintf(tmp, sizeof(tmp), "%s.%08x.tmp", path, (unsigned)esp_timer_get_time()) >= (int)sizeof(tmp)) return;
+    FILE *file = fopen(tmp, "wb");
+    if (!file) return;
+    const size_t count = (size_t)key->width * key->height;
+    const size_t bytes = (count + 1) / 2;
+    for (size_t i = 0; i < count; i += 2)
+        pixels[i / 2] = (pixels[i] & 0xf0) | (i + 1 < count ? pixels[i + 1] >> 4 : 0);
+    const uint64_t sum = fast_cover_checksum(pixels, bytes);
+    bool saved = fwrite(key, 1, sizeof(*key), file) == sizeof(*key) &&
+        fwrite(pixels, 1, bytes, file) == bytes && fwrite(&sum, sizeof(sum), 1, file) == 1;
+    if (fclose(file)) saved = false;
+    list_cache_commit(tmp, path, saved);
+    pico_thumb_unpack(pixels, count);
+}
+#endif
+
 static bool book_cover_load_list_gray_sized_impl(const char *path, const char *title, const char *author,
                                uint8_t out[BOOK_COVER_W * BOOK_COVER_H], bool allow_decode,
-                               bool *pending, unsigned *width, unsigned *height, bool allow_auto, bool *auto_cache,unsigned limit_w,unsigned limit_h) {
+                               bool *pending, unsigned *width, unsigned *height, bool allow_auto, bool *auto_cache,unsigned limit_w,unsigned limit_h, bool *grid_hit) {
     if (pending) *pending = false;
     if (!path || !out || !width || !height || !limit_w || !limit_h || limit_w>BOOK_COVER_W || limit_h>BOOK_COVER_H) return false;
     const bool compact=limit_w!=BOOK_COVER_W||limit_h!=BOOK_COVER_H;
@@ -1291,8 +1358,24 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
     if(metalio_cover_cache_get(&ram,out,(size_t)limit_w*limit_h,&meta)) {
         *width=meta.width; *height=meta.height; return true;
     }
+    char grid_path[120];
+    if (grid_hit) strcpy(grid_path, cache_path);
     if(!list_cache_path(cache_path,sizeof(cache_path),limit_w,limit_h))return false;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+    char packed_path[120];
+    const bool packable = !compact;
+    if (packable) {
+        strcpy(packed_path, cache_path);
+        strcpy(strrchr(packed_path, '.'), ".p4");
+    }
+    bool packed = packable;
+retry_pico_thumb:
+    ;
+    FILE *file = fopen(packed ? packed_path : cache_path, "rb");
+    if (packed && !file) { packed = false; goto retry_pico_thumb; }
+#else
     FILE *file = fopen(cache_path, "rb");
+#endif
     // 旧目录只回退完整列表封面；小图可从灰度封面快速重建。/ Only full list covers fall back to old folders; thumbnails rebuild quickly.
     if (!file && !compact) file = cover_legacy_open(cache_path);
     if (file) {
@@ -1304,22 +1387,43 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
             found.width && found.height && found.width <= limit_w && found.height <= limit_h &&
             (!compact||(found.width==limit_w&&found.height==limit_h));
         size_t bytes = good ? (size_t)found.width * found.height : 0;
-        if(good)good=fread(out,1,bytes,file)==bytes;
-        if(good&&compact){uint64_t checksum;good=fread(&checksum,sizeof(checksum),1,file)==1&&checksum==fast_cover_checksum(out,bytes);}
+        size_t payload = bytes;
+        bool checksummed = compact;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        if (packed) { payload = (bytes + 1) / 2; checksummed = true; }
+#endif
+        if(good)good=fread(out,1,payload,file)==payload;
+        if(good&&checksummed){uint64_t checksum;good=fread(&checksum,sizeof(checksum),1,file)==1&&checksum==fast_cover_checksum(out,payload);}
         if(good)good=fgetc(file)==EOF&&!ferror(file);
         fclose(file);
         if (good) {
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+            if (packed) pico_thumb_unpack(out, bytes);
+            else if (packable && allow_decode) pico_thumb_write(packed_path, &found, out);
+#endif
             *width = found.width; *height = found.height;
             metalio_cover_cache_put(&ram,out,bytes,(metalio_cover_meta_t){*width,*height,false});
             return true;
         }
     }
-    if (!allow_decode) { if (pending) *pending = true; return false; }
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+    if (packed) { packed = false; goto retry_pico_thumb; }
+#endif
+    // 旧网格已经裁剪，只供书架封面复用，不能写成首页用的完整比例封面。
+    // A pre-cropped grid raster can serve the shelf, but must not replace uncropped Home artwork.
+    if (grid_hit && cover_cache_read(grid_path, &key, out)) {
+        *grid_hit = true;
+        *width = BOOK_COVER_W;
+        *height = BOOK_COVER_H;
+        return true;
+    }
+
+    if (!allow_decode && allow_auto) { if (pending) *pending = true; return false; }
     bool good = false, cacheable = true, auto_used = false;
     if(compact&&heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)>=BOOK_COVER_W*BOOK_COVER_H+1536u*1024u){
         uint8_t *legacy=heap_caps_malloc(BOOK_COVER_W*BOOK_COVER_H,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         unsigned lw=0,lh=0;bool pending=false;
-        bool have=legacy&&book_cover_load_list_gray_sized_impl(path,title,author,legacy,false,&pending,&lw,&lh,false,NULL,BOOK_COVER_W,BOOK_COVER_H);
+        bool have=legacy&&book_cover_load_list_gray_sized_impl(path,title,author,legacy,false,&pending,&lw,&lh,false,NULL,BOOK_COVER_W,BOOK_COVER_H,NULL);
         // 用户2026-11-24：200本书实测，列表小图缺缓存时每本从EPUB重解约0.7秒。网格灰阶缓存同为居中铺满裁剪，
         // 宽高比（0.733）与列表格（0.729）几乎相同，直接缩出小图；只读不收录，不让42KB网格图挤掉列表小图。
         // User 2026-11-24: on a 200-book shelf each missing list thumbnail re-decoded its EPUB in about 0.7 s.
@@ -1354,6 +1458,7 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
         free(legacy);
     }
     const char *ext = strrchr(path, '.');
+    if (!good && !allow_decode) { if (pending) *pending = true; return false; }
     if (!good && ext && !strcasecmp(ext, ".epub")) {
         uint8_t *data = NULL; size_t size = 0; bool png = false;
         size_t budget = cover_decode_budget(1536u*1024u);
@@ -1382,7 +1487,11 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
     if (!good && !allow_auto) { if(pending)*pending=true;if(auto_cache)*auto_cache=cacheable;return false; }
     if (!good) {
         *width=limit_w;*height=limit_h;
+#if KIIKO_BOARD_METALIO47
         good = book_auto_cover_render(title, author, *width, *height, out);
+#else
+        good = book_auto_cover_render_for_path(path, title, *width, *height, out);
+#endif
         auto_used = good;
 #ifdef ESP_PLATFORM
         if (auto_used) ESP_LOGW("cover", "auto cover(list) %s", path);
@@ -1391,12 +1500,21 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
     // 默认封面不写盘，避免把“解码失败”固化成真封面缓存。
     // Never persist a default cover, so a transient decode failure cannot become the real cache.
     if (good && cacheable && !auto_used) {
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        if (packable && allow_decode) {
+            key.width = *width;
+            key.height = *height;
+            pico_thumb_write(packed_path, &key, out);
+            metalio_cover_cache_put(&ram,out,(size_t)*width * *height,(metalio_cover_meta_t){*width,*height,false});
+            return true;
+        }
+#endif
         metalio_cover_cache_put(&ram,out,(size_t)*width * *height,(metalio_cover_meta_t){*width,*height,false});
         // 有效尺寸和像素一起原子落盘；最多一张小图，无整页解码工作区。
         // Persist dimensions and pixels atomically; one small image, never a whole-page decode workspace.
         key.width = *width; key.height = *height;
         char temp[128];
-        if (cover_dir_ready(cache_path) &&
+        if (allow_decode && cover_dir_ready(cache_path) &&
             snprintf(temp,sizeof(temp),"%s.tmp",cache_path)<(int)sizeof(temp)) {
             file = fopen(temp,"wb");
             if (file) {
@@ -1412,7 +1530,7 @@ static bool book_cover_load_list_gray_sized_impl(const char *path, const char *t
 }
 static bool book_cover_load_list_gray_impl(const char *path,const char *title,const char *author,
         uint8_t *out,bool decode,bool *pending,unsigned *width,unsigned *height,bool allow_auto,bool *auto_cache) {
-    return book_cover_load_list_gray_sized_impl(path,title,author,out,decode,pending,width,height,allow_auto,auto_cache,BOOK_COVER_W,BOOK_COVER_H);
+    return book_cover_load_list_gray_sized_impl(path,title,author,out,decode,pending,width,height,allow_auto,auto_cache,BOOK_COVER_W,BOOK_COVER_H,NULL);
 }
 #if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
@@ -1923,12 +2041,27 @@ int book_cover_load_io(const char *p,const char *t,const char *a,uint8_t *out,bo
                     book_cover_load_gray_impl(p,t,a,out,true,&automatic,false,auto_cache);
     return ready?1:automatic?0:-1;
 }
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+int book_cover_load_pico_thumb_io(const char *path, const char *title, const char *author,
+        uint8_t *out, bool decode, unsigned *width, unsigned *height, bool *auto_cache, bool *grid_hit) {
+    bool automatic = false;
+    const bool ready = book_cover_load_list_gray_sized_impl(path, title, author, out, decode,
+        &automatic, width, height, false, auto_cache, *width, *height, grid_hit);
+    return ready ? 1 : decode && automatic ? 0 : -1;
+}
+#endif
 bool book_cover_list_cache_dimensions(const char *p,const char *t,const char *a,unsigned *w,unsigned *h) {
     char canonical[256],path[120];cover_cache_header_t key,found;
     if(book_title_from_path(p,canonical,sizeof(canonical)))t=canonical;
     if(!cover_cache_key(p,t,a,path,sizeof(path),&key))return false;
-    char *suffix=strrchr(path,'.');if(!suffix)return false;strcpy(suffix,"-list.bin");
-    FILE *f=fopen(path,"rb");if(!f)return false;
+    char *suffix=strrchr(path,'.');if(!suffix)return false;
+    FILE *f = NULL;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+    strcpy(suffix, "-list.p4");
+    f = fopen(path, "rb");
+#endif
+    if (!f) { strcpy(suffix, "-list.bin"); f = fopen(path, "rb"); }
+    if(!f)return false;
     bool ok=fread(&found,1,sizeof(found),f)==sizeof(found)&&found.magic==key.magic&&found.schema==key.schema&&
         found.template_version==key.template_version&&found.file_size==key.file_size&&found.modified==key.modified&&
         found.path_hash==key.path_hash&&found.text_hash==key.text_hash&&found.width&&found.height&&
@@ -1969,7 +2102,7 @@ bool book_png_file_layer_rows(const char *path, unsigned width, unsigned height,
         stat(path, &st) || st.st_size <= 0 || (uint64_t)st.st_size > BOOK_IMAGE_FILE_MAX) return false;
     FILE *file = fopen(path, "rb");
     if (!file) return false;
-    bool ok = png_gray_rows(NULL, (size_t)st.st_size, file, width, height, NULL, NULL, sink, context);
+    bool ok = png_gray_rows(NULL, (size_t)st.st_size, file, width, height, NULL, NULL, sink, context, NULL, NULL);
     fclose(file);
     return ok;
 }
@@ -1977,7 +2110,7 @@ bool book_png_file_layer_rows(const char *path, unsigned width, unsigned height,
 int book_cover_load_sized_io(const char *path,const char *title,const char *author,uint8_t *out,
         unsigned width,unsigned height,bool *auto_cache) {
     bool automatic=false;unsigned w=width,h=height;
-    bool ok=book_cover_load_list_gray_sized_impl(path,title,author,out,true,&automatic,&w,&h,false,auto_cache,width,height);
+    bool ok=book_cover_load_list_gray_sized_impl(path,title,author,out,true,&automatic,&w,&h,false,auto_cache,width,height,NULL);
     return ok?1:automatic?0:-1;
 }
 void book_cover_store_sized(const char *path,const char *title,const char *author,const uint8_t *pixels,

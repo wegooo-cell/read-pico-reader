@@ -23,3 +23,6 @@ bool book_ticket_recent_days(uint32_t seconds[30]);
 /// 当前月每日真实阅读秒数，兼容旧30日记录；无有效日期返回 false。/ Current-month measured seconds with legacy 30-day migration; false without a valid date.
 bool book_ticket_month_days(int year, int month, uint32_t seconds[31]);
 bool book_ticket_draw(uint8_t *fb, bool reader_background);
+#if !KIIKO_BOARD_METALIO47
+bool book_ticket_draw_preview(uint8_t *fb, bool reader_style);
+#endif

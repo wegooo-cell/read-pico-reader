@@ -31,7 +31,11 @@ static int nvs_commit(nvs_handle_t h){(void)h;if(fail_commit)return 1;disk=pendi
 #include "settings_reader_controls.inc"
 int main(void){
  const reader_controls_config_t*c=app_settings_reader_controls();assert(reader_controls_valid(c));
- assert(reader_controls_seconds(c)==10&&c->actions[RC_BOTTOM_CENTER]==RC_TOOLS&&c->actions[RC_BOTTOM_RIGHT]==RC_AUTOTURN);
+ assert(!exists && reader_controls_seconds(c) == 10);
+ assert(c->actions[RC_TAP_CENTER] == (KIIKO_BOARD_METALIO47 ? RC_FULLSCREEN : RC_TOOLS));
+ assert(c->actions[RC_BOTTOM_LEFT] == (KIIKO_BOARD_METALIO47 ? RC_BOOKMARK : RC_TOOLS));
+ assert(c->actions[RC_BOTTOM_CENTER] == RC_TOOLS);
+ assert(c->actions[RC_BOTTOM_RIGHT] == (KIIKO_BOARD_METALIO47 ? RC_AUTOTURN : RC_TOOLS));
  assert(c->sides[0]==(KIIKO_BOARD_METALIO47?RC_SIDE_BRIGHTNESS:RC_SIDE_OFF));
  for(size_t i=0;i<sizeof(*c);++i){reader_controls_config_t bad=*c;((uint8_t*)&bad)[i]^=0x80;assert(!reader_controls_valid(&bad));}
  assert(!app_settings_set_reader_control(RC_SLOT_COUNT,RC_NONE));
@@ -49,7 +53,16 @@ int main(void){
  for(unsigned sec=1;sec<=10;++sec){assert(app_settings_set_reader_auto_seconds(sec));s_reader_controls_loaded=false;assert(reader_controls_seconds(app_settings_reader_controls())==sec);}
  disk=reader_controls_defaults(true);disk.seconds_le[0]=88;disk.seconds_le[1]=1;disk.actions[RC_BOTTOM_CENTER]=RC_GUIDE;reader_controls_seal(&disk);s_reader_controls_loaded=false;assert(reader_controls_seconds(app_settings_reader_controls())==10&&app_settings_reader_controls()->actions[RC_BOTTOM_CENTER]==RC_GUIDE);
  disk=reader_controls_defaults(true);disk.actions[RC_BOTTOM_LEFT]=RC_LIGHT;reader_controls_seal(&disk);s_reader_controls_loaded=false;
- assert(app_settings_reader_controls()->actions[RC_BOTTOM_LEFT]==(KIIKO_BOARD_METALIO47?RC_LIGHT:RC_BOOKMARK));
+ assert(app_settings_reader_controls()->actions[RC_BOTTOM_LEFT] == (KIIKO_BOARD_METALIO47 ? RC_LIGHT : RC_TOOLS));
+#if !KIIKO_BOARD_METALIO47
+ disk = reader_controls_defaults(false);
+ disk.actions[RC_TAP_CENTER] = RC_NONE;
+ disk.actions[RC_BOTTOM_LEFT] = RC_BOOKMARK;
+ disk.actions[RC_BOTTOM_RIGHT] = RC_AUTOTURN;
+ reader_controls_seal(&disk);
+ s_reader_controls_loaded = false;
+ assert(!memcmp(app_settings_reader_controls(), &disk, sizeof(disk)));
+#endif
  reader_auto_clock_t clock={0};assert(!reader_auto_due(&clock,999999,5,true,false));
  reader_auto_start(&clock,1000,5);assert(!reader_auto_due(&clock,5999,5,true,false));
  assert(reader_auto_due(&clock,6000,5,true,false));assert(!reader_auto_due(&clock,6000,5,true,false));

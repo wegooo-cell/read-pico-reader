@@ -1,4 +1,6 @@
 #include "book_progress.h"
+#include "book_card_records.h"
+#include "book_store.h"
 /*
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
@@ -123,6 +125,55 @@ static esp_err_t write_progress_record(const char *key, const uint8_t *value, si
 }
 #endif
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+static esp_err_t write_card_record(book_card_group_t group, const char *key,
+                                  const uint8_t *data, size_t len, void *context) {
+    if (!len) return ESP_OK;
+    const unsigned ns = group == BOOK_CARD_MARKS ? 2 : group == BOOK_CARD_TICKET ? 1 : 0;
+    return write_record(context, ns, ns ? NVS_TYPE_BLOB : NVS_TYPE_STR, key, data, len);
+}
+
+static bool card_record_group(unsigned ns, const char *key, book_card_group_t *group) {
+    if (ns == 2) *group = BOOK_CARD_MARKS;
+    else if (ns == 1) *group = BOOK_CARD_TICKET;
+    else if (!ns && !strcmp(key, "last")) *group = BOOK_CARD_READER;
+    else return false;
+    return true;
+}
+
+static esp_err_t restore_card_record(book_card_group_t group, const char *key,
+                                     uint8_t *data, size_t len) {
+    char mapped[BOOK_STORE_PATH_MAX];
+    char derived[16];
+    size_t path_offset = 0;
+    if (group == BOOK_CARD_MARKS) {
+        uint32_t version;
+        memcpy(&version, data, 4);
+        if (version == UINT32_C(0x52504d31)) path_offset = 14;
+        else if (version == UINT32_C(0x52504d32)) path_offset = 12;
+        else return ESP_ERR_INVALID_RESPONSE;
+    } else if (group == BOOK_CARD_TICKET && !strcmp(key, "position")) path_offset = 15;
+    if (group == BOOK_CARD_READER || path_offset) {
+        const size_t cap = group == BOOK_CARD_READER ? len : BOOK_STORE_PATH_MAX;
+        if (len < path_offset + cap || !memchr(data + path_offset, '\0', cap) ||
+            !book_card_migrate_path((const char *)data + path_offset, mapped, sizeof(mapped)))
+            return ESP_ERR_INVALID_RESPONSE;
+        if (group == BOOK_CARD_READER)
+            return book_card_write(group, key, mapped, strlen(mapped) + 1);
+        if (strcmp((const char *)data + path_offset, mapped)) {
+            memset(data + path_offset, 0, cap);
+            memcpy(data + path_offset, mapped, strlen(mapped) + 1);
+            if (group == BOOK_CARD_MARKS) {
+                const uint32_t hash = hash_bytes(UINT32_C(2166136261), mapped, strlen(mapped));
+                snprintf(derived, sizeof(derived), "m_%08lx", (unsigned long)hash);
+                key = derived;
+            }
+        }
+    }
+    return book_card_write(group, key, data, len);
+}
+#endif
+
 esp_err_t book_history_backup_write(FILE *file) {
     if (!file) return ESP_ERR_INVALID_ARG;
     static const char magic[8] = {'R','P','H','I','S','T','1',0};
@@ -132,6 +183,10 @@ esp_err_t book_history_backup_write(FILE *file) {
     book_progress_prepare();
     esp_err_t progress_err = book_progress_records(write_progress_record, &writer);
     if (progress_err != ESP_OK) return progress_err;
+#endif
+#if KIIKO_PICO_RESCUE_LAYOUT
+    esp_err_t card_err = book_card_records(write_card_record, &writer);
+    if (card_err != ESP_OK) return card_err;
 #endif
     for (unsigned ns = 0; ns < sizeof(namespaces) / sizeof(namespaces[0]); ++ns) {
         nvs_handle_t h;
@@ -148,6 +203,18 @@ esp_err_t book_history_backup_write(FILE *file) {
             if (!ns && info.type == NVS_TYPE_BLOB) {
                 err = nvs_entry_next(&it);
                 continue;
+            }
+#endif
+#if KIIKO_PICO_RESCUE_LAYOUT
+            book_card_group_t group;
+            if (card_record_group(ns, info.key, &group)) {
+                size_t check_size = 0;
+                const esp_err_t check = book_card_read(group, info.key, NULL, &check_size);
+                if (check == ESP_OK) {
+                    err = nvs_entry_next(&it);
+                    continue;
+                }
+                if (check != ESP_ERR_NOT_FOUND) { err = check; break; }
             }
 #endif
             uint8_t *value = NULL;
@@ -204,6 +271,15 @@ static esp_err_t read_stream(FILE *file, bool restore) {
         hash = hash_bytes(hash, value, len);
         ++count;
         if (restore) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+            book_card_group_t group;
+            if (card_record_group(ns, key, &group)) {
+                result = restore_card_record(group, key, value, len);
+                free(value);
+                if (result != ESP_OK) break;
+                continue;
+            }
+#endif
             if (open_ns != (int)ns) {
                 if (open_ns >= 0) { result = nvs_commit(h); nvs_close(h); }
                 open_ns = -1;
@@ -212,7 +288,9 @@ static esp_err_t read_stream(FILE *file, bool restore) {
             }
             if (result == ESP_OK) {
                 if (type == NVS_TYPE_U8) result = nvs_set_u8(h, key, value[0]);
-                else if (type == NVS_TYPE_U32) { uint32_t v; memcpy(&v, value, 4); result = nvs_set_u32(h, key, v); }
+                else if (type == NVS_TYPE_U32) { uint32_t v; memcpy(&v, value, 4); uint32_t current=0;
+                    if(!ns && !strcmp(key,"seq") && nvs_get_u32(h,key,&current)==ESP_OK && current>v)v=current;
+                    result = nvs_set_u32(h, key, v); }
                 else if (type == NVS_TYPE_STR) result = nvs_set_str(h, key, (const char *)value);
 #ifdef ESP_PLATFORM
                 else if (!ns) result = book_progress_restore_record(key, value, len);
@@ -245,22 +323,11 @@ esp_err_t book_history_backup_restore(FILE *file) {
     long start = ftell(file);
     if (start < 0 || !book_history_backup_validate(file) || fseek(file, start, SEEK_SET))
         return ESP_ERR_INVALID_RESPONSE;
-#ifdef ESP_PLATFORM
-    esp_err_t progress_err = book_progress_clear_records();
-    if (progress_err != ESP_OK) return progress_err;
-#endif
-    // Recovery replaces the old reading library. Merging leaves stale "last"
-    // and per-book records behind, so the restored shelf can appear unchanged.
-    // 恢复应替换旧阅读资料；合并会留下备份外的旧书进度与最近阅读排序。
-    for (unsigned ns = 0; ns < sizeof(namespaces) / sizeof(namespaces[0]); ++ns) {
-        nvs_handle_t h;
-        esp_err_t err = nvs_open(namespaces[ns], NVS_READWRITE, &h);
-        if (err != ESP_OK) return err;
-        err = nvs_erase_all(h);
-        if (err == ESP_OK) err = nvs_commit(h);
-        nvs_close(h);
-        book_progress_notify_changed();
-        if (err != ESP_OK) return err;
-    }
+    // 用户要求保留原数据；只替换备份含有的键，不清空书架或整块存储。
+    // Merge backed-up keys without clearing unrelated user records or whole namespaces.
     return read_stream(file, true);
 }
+
+#ifdef ESP_PLATFORM
+#include "book_history_checkpoint.inc"
+#endif

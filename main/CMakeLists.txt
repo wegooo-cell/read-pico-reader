@@ -279,8 +279,10 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "apps/app_onboarding.c"
         "factory_reset.c"
         "app/app_loop.c"
+        "app/storage_repair.c"
         "app/crash_note.c"
         "app/app_registry.c"
+        "ui/ui_boot_progress.c"
         "ui/ui_kit.c"
         "ui/ui_icons.c"
         "ui/ui_text_edit.c"
@@ -303,6 +305,9 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "ui/ui_home_clock.c"
         "ui/ui_image_dither.c"
         "ui/ui_wallpaper.c"
+        "ui/ui_lock_pattern.c"
+        "ui/ui_lock_press.c"
+        "ui/ui_lock_rings.c"
         "ui/ui_avatar.c"
         "ui/ui_reader_background.c"
         "apps/app_book.c"
@@ -352,12 +357,14 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "font/ui_hanzi.c"
         "factory/pmu_selftest.c"
         "factory/vcom_setup.c")
-# 设置页几乎全是文字与命中测试，Pico 的应用分区又贴着上限，因此只给这一页按体积编译。
-# The settings page is nearly all text and hit-tests, and the Pico app partition sits at its ceiling,
-# so only this page is compiled for size.
+list(APPEND kiiko_selected_sources "${KIIKO_BOARD_ROOT}/src/main/book/pico_cover_cache.c")
+list(APPEND kiiko_selected_sources "${KIIKO_BOARD_ROOT}/src/main/ui/ui_root_raw.c")
+list(APPEND kiiko_selected_sources "${KIIKO_BOARD_ROOT}/src/main/book/pico_reader_image_cache.c")
+list(APPEND kiiko_selected_sources "font/pico_mfpk.c" "font/pico_gfc.c")
+# Keep the 4 MiB app slot by compiling I/O and settings code for size.
 if(NOT CMAKE_SCRIPT_MODE_FILE)
 foreach(kiiko_source IN LISTS kiiko_selected_sources)
-    if(kiiko_source MATCHES "(app_device_settings|book_epub|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files)\\.c$")
+    if(kiiko_source MATCHES "(app_device_settings|book_epub|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files|pico_cover_cache|ota_online|ota_release|online_font_store|app_onboarding|app_transfer|app_cloud_sync|storage_repair|book_cover|book_weread_cover|book_progress|book_ticket)\\.c$")
         set_source_files_properties("${kiiko_source}" PROPERTIES COMPILE_OPTIONS "-Os")
     endif()
 endforeach()
@@ -370,6 +377,9 @@ idf_component_register(
         "assets/loading_4bpp.bin"
         "assets/builtin.ttf"
         "assets/ui-hanzi.bin"
+        "assets/home_clock_digits.bin"
+        "assets/home_weather_icons_packed.bin"
+        "assets/weather_city_codes_packed.bin"
         "assets/display-test.png"
 )
 
@@ -380,6 +390,17 @@ idf_component_register(
 # the final link; a global property set after project() is too late for the linker to see it.
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 
+# Explicit local package to install the independently built maintenance image from the reader.
+if(NOT "$ENV{PICO_MAINTENANCE_IMAGE}" STREQUAL "")
+    get_filename_component(pico_maintenance_name "$ENV{PICO_MAINTENANCE_IMAGE}" NAME)
+    if(NOT pico_maintenance_name STREQUAL "Pico-maintenance.bin")
+        message(FATAL_ERROR "The embedded maintenance image must be named Pico-maintenance.bin")
+    endif()
+    target_sources(${COMPONENT_LIB} PRIVATE "pico_maintenance_install.c")
+    target_add_binary_data(${COMPONENT_LIB} "$ENV{PICO_MAINTENANCE_IMAGE}" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PICO_MAINTENANCE_BOOTSTRAP=1)
+endif()
+
 # 本地 USB 测时入口，普通构建不包含。/ Local USB timing probe, omitted from ordinary product builds.
 if("$ENV{KIIKO_LOCAL_LATENCY}" STREQUAL "1")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE KIIKO_LOCAL_LATENCY=1)
@@ -388,6 +409,7 @@ endif()
 endif()
 
 if(NOT KIIKO_BOARD_METALIO47)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE KIIKO_PICO_KEYBOARD=1)
     # Keep recovery and storage compatible with the existing 4 MiB application slots.
     # Size-optimize management, setup, home and lock artwork; retain reader/font/decoder loops.
     foreach(source IN LISTS kiiko_selected_sources)

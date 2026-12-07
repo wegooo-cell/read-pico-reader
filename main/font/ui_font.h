@@ -26,3 +26,7 @@ void ui_font_measure_line_px(int px, const char *text, int *above, int *below);
 void ui_font_draw_text_px(uint8_t *fb, int x, int baseline, int px,
                           const char *text, enum EpdFontFlags align,
                           uint8_t fg, uint8_t bg, bool black_white);
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+void ui_font_draw_ui_text_px(uint8_t *fb, int x, int baseline, int px,
+                             const char *text, enum EpdFontFlags align, uint8_t fg);
+#endif

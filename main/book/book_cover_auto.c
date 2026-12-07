@@ -52,11 +52,17 @@ static const char *cover_font_path(void) {
 
 uint64_t book_auto_cover_font_key(void) {
     const char *path = cover_font_path();
-    if (ttf_font_path_is_builtin(path) || !pico_boot_asset_allowed(path)) return 0;
+    // Include the PICO built-in face in the key, including external faces with missing glyphs.
+#if KIIKO_BOARD_METALIO47
+    const uint64_t builtin_revision = 0;
+#else
+    const uint64_t builtin_revision = 1;
+#endif
+    if (ttf_font_path_is_builtin(path) || !pico_boot_asset_allowed(path)) return builtin_revision;
     uint64_t key = UINT64_C(14695981039346656037);
     for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
         key = (key ^ *p) * UINT64_C(1099511628211);
-    return key;
+    return key ^ builtin_revision;
 }
 
 typedef struct {

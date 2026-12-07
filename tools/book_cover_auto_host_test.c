@@ -92,7 +92,12 @@ int main(void) {
     uint8_t *a = malloc(N), *b = malloc(N);
     assert(a && b);
     const char *title = "重生之女将星", *author = "千山茶客";
-    assert(!book_auto_cover_font_key());
+    const uint64_t builtin_key = book_auto_cover_font_key();
+#if KIIKO_BOARD_METALIO47
+    assert(builtin_key == 0);
+#else
+    assert(builtin_key != 0);
+#endif
     render_checked(title, author, a);
     render_checked(title, author, b);
     assert(!memcmp(a, b, N) && !ttf_draws && builtin_draws && !antialias);
@@ -114,7 +119,7 @@ int main(void) {
     assert(title_ink > author_ink && author_ink > 100);
     expected_font = reading_font = "/sdcard/reading.ttf";
     const uint64_t reading_key = book_auto_cover_font_key();
-    assert(reading_key);
+    assert(reading_key && reading_key != builtin_key);
     render_checked(title, author, b);
     assert(borrowed == 1 && ttf_draws && memcmp(a, b, N) && !external_face);
     expected_font = system_font = "/sdcard/system.ttf";
@@ -127,7 +132,7 @@ int main(void) {
     assert(borrowed == 2 && !memcmp(a, b, N));
     storage_ready = true;
     system_font = "/sdcard/blocked.ttf";
-    assert(!book_auto_cover_font_key());
+    assert(book_auto_cover_font_key() == builtin_key);
     render_checked(title, author, b);
     assert(borrowed == 2 && !memcmp(a, b, N));
     render_checked("夏天、烟火和我的尸体：一个很长很长的中文书名", "三天两觉", a);

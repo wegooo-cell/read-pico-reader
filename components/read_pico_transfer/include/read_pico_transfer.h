@@ -35,6 +35,7 @@ typedef enum {
 typedef struct {
     read_pico_transfer_mode_t mode; ///< 网络模式，默认热点 / Network mode, default AP
     bool network_only; ///< 仅连接已有 WiFi，不启动上传服务或访问存储 / Connect saved WiFi without upload server or storage
+    bool weather_only; ///< Short idle timeout for a station opened by the weather widget
     bool cover_lookup; ///< Use the cover-download station profile (S31).
     const char *root_dir; ///< 已挂载根目录，start 内复制 / Mounted root, copied by start
     bool is_flash; ///< 内置存储标志 / Internal storage flag
@@ -61,6 +62,7 @@ typedef struct {
     bool wifi_configured; ///< 存在有效凭据 / Valid credentials saved
     bool wifi_enabled; ///< 已启用连接或热点会话 / Station or hotspot session enabled
     bool network_ready; ///< 已取得可用网络地址 / Usable network address acquired
+    bool weather_only; ///< Active station was opened by the weather widget
     bool cover_lookup; ///< Active station was configured for cover lookup.
     unsigned sta_count; ///< 连接数 / Station count
     char ssid[33]; ///< 热点名称 / AP name

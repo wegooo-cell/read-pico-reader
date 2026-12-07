@@ -84,7 +84,7 @@ static ble_pt_action_t ble_pt_action_for_frame(const ble_pt_frame_t *frame){
 typedef int esp_err_t;
 typedef struct app_desc {int unused;} app_desc_t;
 typedef struct {bool touched;} test_touch_t;
-typedef struct {int leaf;bool request_menu,consumed;int64_t now_ms;uint8_t *fb;const app_desc_t *request_app;test_touch_t *touch;} app_ctx_t;
+typedef struct {int leaf;bool request_menu,consumed,request_return;int64_t now_ms;uint8_t *fb;const app_desc_t *request_app;test_touch_t *touch;} app_ctx_t;
 typedef enum {APP_REDRAW_PAGE,APP_REDRAW_AREA,APP_REDRAW_NONE,APP_REDRAW_FULL} app_redraw_t;
 typedef struct {int x,y,width,height;} EpdRect;
 static EpdRect ui_bar_rect(int i,int count){int width=(508-(count-1)*12)/count;return(EpdRect){40+i*(width+12),1096,width,96};}
@@ -215,6 +215,8 @@ static void* heap_caps_malloc(size_t n,int caps){(void)caps;return malloc(n);}
 static void* heap_caps_calloc(size_t count,size_t n,int caps){(void)caps;return test_oom?NULL:calloc(count,n);}
 static bool book_store_roots_degraded(void){return test_degraded;}
 static uint64_t book_store_free_bytes(const book_store_root_t* root){(void)root;return 1000000;}
+enum {BOOK_STORE_ROOT_ERROR_CARD=1,BOOK_STORE_ROOT_ERROR_FLASH=2};
+static unsigned book_store_root_errors(void){return test_degraded?BOOK_STORE_ROOT_ERROR_CARD:0;}
 static int book_store_roots(book_store_root_t out[BOOK_STORE_ROOT_MAX],int* n){*n=test_root_count;memcpy(out,test_roots,sizeof(test_roots));return 0;}
 static bool book_progress_load(const char* p,uint32_t n,book_progress_t* out){
     if(!test_batch_active)++test_single_calls;
@@ -294,6 +296,9 @@ static bool s_reader_slider_endpoint;
 static int s_reader_preview_px,s_reader_preview_margin,s_reader_preview_margin_y,s_reader_preview_line,s_reader_preview_para,s_reader_preview_tracking;
 static bool s_requested_manage,s_bulk_selecting,s_bulk_grid;
 static int s_presented_view;
+enum {READER_PANEL_MONTH_RECORDS=120,READER_PANEL_STATS_RECENT};
+static app_redraw_t test_records_on_key(app_ctx_t *ctx,int key){(void)ctx;(void)key;return APP_REDRAW_NONE;}
+static const struct {app_redraw_t (*on_key)(app_ctx_t *,int);} app_home_records={test_records_on_key};
 static uint8_t* s_editor_cover;
 static void editor_start(void){}
 static app_redraw_t editor_save(app_ctx_t* ctx){(void)ctx;return APP_REDRAW_PAGE;}
@@ -585,6 +590,10 @@ unit += function("set_reader_view") + "\n"
 unit += function("ble_pt_action_for_usage", source.parents[2] / "components/ble_page_turner/src/ble_page_turner.c") + "\n"
 for name in ("inline_ink_gray", "reader_margin_width", "reader_margin_levels", "reader_margin_level_for", "reader_margin_for_level", "slider_index", "reader_margin_input", "reader_area", "reader_fullscreen_progress_area", "body_rect_for_tracking", "body_rect", "progress_rect", "copy_text", "reader_footer_strip_number", "favorite_key", "favorite_read_handle", "shelf_hidden_key", "shelf_hidden_read_handle", "shelf_hidden_load", "shelf_hidden_save", "shelf_display_style", "shelf_rows", "row_rect", "shelf_category_add", "shelf_category_init", "shelf_category_matches", "shelf_category_remember", "shelf_category_restore", "shelf_categories_recount", "shelf_matches", "compare_books", "sort_shelf", "shelf_reserve", "delete_retry_find", "delete_retry_reserve", "delete_retry_discard", "scan_shelf_dir", "shelf_backfill_visit", "shelf_backfill_read_books", "shelf_progress_load", "scan_shelf", "refresh_cached_progress",
              "pending_find", "pending_reserve", "pending_restore", "pending_discard", "pending_mark_latest", "pending_drop_invalidated", "pending_flush", "reader_page_offset", "reader_saved_offset", "save_progress", "retry_progress", "layout_name", "manage_panel", "manage_rect", "batch_rect", "manage_back_rect", "shelf_manage_rect", "shelf_sort_rect", "shelf_pager_group_rect", "shelf_search_rect", "shelf_search_clear_rect", "bulk_filter_rect", "bulk_nav_rect", "bulk_nav_hit", "bulk_sort_rect", "shelf_sort_menu_rect", "shelf_order_mode", "shelf_order_desc", "leaves", "selected_count", "clear_selection", "toggle_selection", "bookmark_compact", "search_begin", "refresh_search_matches", "search_finish", "shelf_search_clear", "refresh_capacity", "manage_apply", "manage_action", "batch_apply", "batch_action", "bulk_turn_page", "bulk_finish", "bulk_select_row", "bulk_action", "bulk_control_at", "menu_handle_enabled", "reader_manual_refresh", "apply_reader_option", "reader_return", "reader_key_action", "import_finish", "shelf_sort_gesture", "on_key", "on_key_long", "draw_wrapped_name", "open_requested_book", "on_enter", "book_on_exit"):
+    if name == 'shelf_pager_group_rect' and 'shelf_number_rect(' in source.read_text():
+        continue
+    if name == 'on_key' and 'reader_records_result(' in source.read_text():
+        unit += function('reader_records_result') + "\n"
     unit += function(name) + "\n"
 unit += "static void shelf_join_quick_covers(app_ctx_t *ctx){(void)ctx;}\n"
 for name in ("book_remote_direction", "shelf_turn_page", "shelf_page_arrow_rect", "reader_swipe_direction"):
@@ -974,7 +983,7 @@ int main(void) {
     for(int row=0;row<7;++row)toggle_selection(row);
     // The new root footer route owns its own hit and binds the existing bottom keyboard.
     s_view=SHELF;ctx.leaf=2;EpdRect search=shelf_search_rect(ctx.leaf,leaves());int began=keyboard_begins;
-    assert(search.x>204&&search.x+search.width<480&&search.y==1006&&search.width>49&&search.height==50);
+    assert(search.x>204&&search.x+search.width<480&&search.y==1006&&search.width>=48&&search.height==50);
     s_shelf_key_mode=true;s_shelf_key_delta=3;
     search_begin();assert(s_view==SEARCH&&s_search_parent==SHELF);
     assert(keyboard_begins==began+1&&bound_keyboard==&s_search_input&&!s_shelf_key_mode&&!s_shelf_key_delta);

@@ -67,9 +67,14 @@ int main(void){
  app_ctx_t ctx={.now_ms=1000};
  for(unsigned style=1;style<=2;++style)for(unsigned full=0;full<2;++full)for(unsigned off=0;off<9;++off){
   s_book_reading_line=style;s_book_rule_full=full;s_book_rule_offset=off;
-  assert(app_settings_save_book_reading_line());uint8_t saved=s_book_rule_saved;
+#if KIIKO_BOARD_METALIO47
+  assert(app_settings_save_book_reading_line());
   // Unsaved edits must not overwrite the preset, even when the guide is disabled.
   s_book_rule_full=!full;s_book_rule_offset=8-off;
+#else
+  assert(book_rule_set_format(style,full));
+#endif
+  uint8_t saved=s_book_rule_saved;
   for(int toggle=0;toggle<2;++toggle){
    size_t anchor=book_layout_page_start_offset(s_page);uint32_t gen=book_layout_generation();
    assert(gesture(&ctx)==APP_REDRAW_NONE&&s_reader_rule_pending&&book_layout_generation()==gen);
@@ -89,6 +94,12 @@ int main(void){
   }
  }
  assert(pauses==(KIIKO_BOARD_METALIO47?72:0)&&invalidations==(KIIKO_BOARD_METALIO47?72:144)&&saves==72&&image_preps==72);
+#if !KIIKO_BOARD_METALIO47
+ assert(book_rule_set_format(2,false));
+ assert(app_settings_toggle_book_reading_line()&&!s_book_reading_line);
+ assert(book_rule_set_format(0,true)&&!s_book_reading_line);
+ assert(app_settings_toggle_book_reading_line()&&s_book_reading_line==2&&s_book_rule_full);
+#endif
  s_book_reading_line=0;assert(!app_settings_save_book_reading_line());
  durable[3]=255;s_book_rule_saved=0;book_rule_saved_load(1);assert(book_rule_saved_valid(s_book_rule_saved)&&s_book_rule_saved);
  // Failed allocations return safely to the shelf; no stale layout remains drawable.

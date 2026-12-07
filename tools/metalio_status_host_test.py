@@ -10,6 +10,7 @@ unit=r'''
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#define KIIKO_BOARD_METALIO47 1
 #define UI_LOCK_WIDTH 684
 #define UI_GRAY_WHITE 0xf0
 #define UI_NAV_BACKGROUND_GRAY 0xe0
@@ -39,6 +40,7 @@ static int pmu_battery_percent(const pmu_snapshot_t *p){assert(p==&state);return
 static bool pmu_battery_charging(const pmu_snapshot_t *p){assert(p==&state);return charging;}
 static void read_pico_transfer_get_status(read_pico_transfer_status_t *s){s->wifi_enabled=wifi;s->network_ready=network;s->mode=1;}
 static bool app_settings_ble_turner(void){return bluetooth;}
+static bool app_settings_clock_12h(void){return false;}
 static const char *app_settings_status_signature(void){return "S31";}
 static void ui_text_fixed_vc(uint8_t *p,int x,int y,int px,const char *s,int align,bool b){(void)p;(void)x;(void)px;(void)s;(void)align;(void)b;assert(y==40);}
 static int ui_text_fixed_width_px(int px,const char *s){return px*(int)strlen(s)/2;}
@@ -66,8 +68,8 @@ static int ui_text_fixed_context_width_px(int px,const char *text,const char *sa
 static bool ui_font_has_text(const char *text){(void)text;return true;}
 static int ui_font_text_width_px(int px,const char *text){return ui_text_fixed_width_px(px,text);}
 '''
-unit+=nav[nav.index('static bool s_status_reading;'):nav.index('static const char *const labels[]')]
-for name,path in [('ui_status_mark_visible' ,'main/ui/ui_kit.c'),('ui_status_visible','main/ui/ui_kit.c'),('ui_clear_page','main/ui/ui_kit.c'),('status_radios','main/ui/ui_nav.c'),('power_signature','main/ui/ui_nav.c'),('ui_nav_status_area','main/ui/ui_nav.c'),('ui_nav_refresh_power','main/ui/ui_nav.c'),('status_time','main/ui/ui_nav.c'),('clock_text','main/ui/ui_nav.c'),('ui_nav_status','main/ui/ui_nav.c')]:
+unit+=nav[nav.index('static bool s_status_reading;'):nav.index('#if KIIKO_BOARD_METALIO47\nstatic const char *const labels[]')]
+for name,path in [('ui_status_mark_visible' ,'main/ui/ui_kit.c'),('ui_status_visible','main/ui/ui_kit.c'),('ui_clear_page','main/ui/ui_kit.c'),('status_radios','main/ui/ui_nav.c'),('power_signature','main/ui/ui_nav.c'),('ui_nav_status_area','main/ui/ui_nav.c'),('status_repaint','main/ui/ui_nav.c'),('ui_nav_refresh_power','main/ui/ui_nav.c'),('status_time','main/ui/ui_nav.c'),('clock_text','main/ui/ui_nav.c'),('ui_nav_status','main/ui/ui_nav.c')]:
  unit+=function(name,root/path)+'\n'
 unit+=r'''
 int main(void){

@@ -64,9 +64,7 @@
 static bool s_setup_chrome;
 static bool s_cover_wifi_only;
 void app_transfer_set_setup_chrome(bool active){s_setup_chrome=active;}
-static void transfer_navigation(uint8_t *fb,int active) {
-    if(!s_setup_chrome && !s_cover_wifi_only)ui_nav_draw(fb,active);
-}
+
 
 static const char* TAG = "transfer_page";
 static book_store_root_t s_root;
@@ -78,6 +76,7 @@ static read_pico_transfer_mode_t s_mode = READ_PICO_TRANSFER_MODE_AP;
 static bool s_session_started;
 static int64_t s_poll_ms;
 static uint64_t s_free;
+static bool s_free_known, s_free_error;
 static size_t s_heap_before, s_internal_before;
 static EpdRect s_area;
 static bool s_qr_url, s_qr_ready;
@@ -195,6 +194,7 @@ typedef enum { TRANSFER_METHODS, TRANSFER_HOME, TRANSFER_NETWORKS, TRANSFER_PASS
 #define NETWORK_ROWS 4
 #define PASSWORD_MAX 64
 static transfer_view_t s_view;
+static int s_presented_transfer_view = -1;
 static read_pico_transfer_network_t s_networks[READ_PICO_TRANSFER_SCAN_MAX], s_selected;
 static size_t s_network_count, s_network_page;
 static bool s_scan_pending, s_network_connect_pending, s_saved_configured, s_password_visible, s_forget_confirm;
@@ -209,15 +209,10 @@ static bool stop_upload_if_idle(void);
 
 static void transfer_header(uint8_t *fb, const char *title, const char *subtitle) {
     ui_nav_status(fb);
-    ui_nav_back(fb, 36, 79);
     ui_text_vc(fb, 342, 107, 34, title, EPD_DRAW_ALIGN_CENTER, false);
     if (subtitle && subtitle[0]) ui_text(fb, 36, 153, 20, subtitle, EPD_DRAW_ALIGN_LEFT, false);
-    if (subtitle && subtitle[0]) ui_hairline(fb, 190, 36, 612, UI_GRAY_LIGHT);
 }
 
-static int transfer_content_end(void) {
-    return UI_NAV_REFRESH_END;
-}
 static int transfer_footer_top(void) {
     return UI_NAV_REFRESH_END-102;
 }
@@ -229,36 +224,22 @@ static EpdRect method_control_rect(int id) {
 // S05 keeps method selection separate from the service details shown on the next page.
 static void draw_methods(uint8_t *fb) {
     ui_clear_page(fb);
-    ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, transfer_content_end()}, 0xe0, fb);
     transfer_header(fb, "Wifi/热点传书", NULL);
     ui_text(fb, 42, 180, 21, "选择方式", EPD_DRAW_ALIGN_LEFT, false);
-    EpdRect card = {36, 224, 612, 224};
-    ui_fill_round_rect(fb, card, 24, UI_GRAY_WHITE);
-    ui_draw_round_rect(fb, card, 24, 0x60);
-    ui_draw_round_rect(fb, (EpdRect){37, 225, 610, 222}, 23, 0x60);
     static const char *titles[] = {"WiFi传书", "热点传书"};
-    static const char *details[] = {
-        "与手机或电脑连接同一个无线网络",
-        "由墨水屏创建临时网络，离线也能传书"
-    };
     for (int i = 0; i < 2; ++i) {
         EpdRect row = method_control_rect(i);
-        if (s_pressed == i) ui_draw_pressed_round_rect(fb, row, 0);
-        if (i) ui_fill_rect_fast((EpdRect){68, row.y, 548, 2}, 0x80, fb);
+        ui_fill_round_rect(fb, ui_inset_rect(row, 4), 22, s_pressed == i ? UI_MAIN_SURFACE_GRAY : ui_main_module_gray());
         int cy = row.y + row.height / 2;
         if (i == 0) ui_nav_wifi_icon(fb, 72, cy, 30, 0x6a);
         else if (i == 1) ui_draw_icon(fb, 72, cy, 48, UI_ICON_RADIO_TOWER, 0x6a);
-        ui_text(fb, 112, row.y + 21, 27, titles[i], EPD_DRAW_ALIGN_LEFT, false);
-        ui_text(fb, 112, row.y + 64, 19, details[i], EPD_DRAW_ALIGN_LEFT, false);
-        ui_text_vc(fb, 617, cy, 29, "›", EPD_DRAW_ALIGN_CENTER, false);
+        ui_text_vc(fb, 112, cy, 27, titles[i], EPD_DRAW_ALIGN_LEFT, false);
+        ui_draw_icon(fb, 617, cy, 24, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
     }
     if (s_method_message[0]) {
         ui_fill_round_rect(fb, (EpdRect){36, 478, 612, 76}, 20, 0xd8);
         ui_text_vc(fb, 342, 516, 20, s_method_message, EPD_DRAW_ALIGN_CENTER, false);
     }
-    ui_text(fb, 42, 594, 19, "浏览器传书支持 EPUB、TXT、字体和图片文件。", EPD_DRAW_ALIGN_LEFT, false);
-    ui_text(fb, 42, 634, 18, "传输完成后，新内容会自动出现在书架或字体列表。", EPD_DRAW_ALIGN_LEFT, false);
-    transfer_navigation(fb,2);
 }
 
 /* ---- 设备端配网 / Device provisioning ---- */
@@ -283,12 +264,12 @@ static EpdRect network_control_rect(int id) {
     if (id == 6) return (EpdRect){501, 244, 123, 56};
     if (id == 11) return s_forget_confirm ? ui_row_rect(0, 2, 600, UI_BTN_H) : (EpdRect){501, 315, 123, 52};
     if (id == 12) return ui_row_rect(1, 2, 600, UI_BTN_H);
-    bool paged = s_network_count > NETWORK_ROWS;
-    if (id == 7) return paged ? (EpdRect){36, transfer_footer_top()-103, 64, 66} : (EpdRect){0};
-    if (id == 8) return paged ? (EpdRect){112, transfer_footer_top()-103, 460, 66} : (EpdRect){36, transfer_footer_top()-103, 612, 66};
-    if (id == 9) return paged ? (EpdRect){584, transfer_footer_top()-103, 64, 66} : (EpdRect){0};
+    if (id == 8) return (EpdRect){36, 942, 612, 66};
     return (EpdRect){0};
 }
+
+static EpdRect network_pager_area(void) { return ui_number_pager_area(342, 866); }
+static int network_pages(void) { return s_network_count ? 1 + (s_network_count - 1) / NETWORK_ROWS : 1; }
 
 static EpdRect password_control_rect(int id) {
     if (id == 44) return (EpdRect){36, 434, 278, 68};
@@ -299,26 +280,19 @@ static EpdRect password_control_rect(int id) {
 }
 
 static void provisioning_button(uint8_t* fb, EpdRect rect, const char* text, int id) {
-    if (s_pressed == id) ui_draw_pressed_round_rect(fb, rect, UI_BTN_RADIUS);
-    ui_draw_button(fb, rect, text, false);
-}
-
-static void network_border(uint8_t *fb, EpdRect rect, int radius) {
-    ui_draw_round_rect(fb, rect, radius, 0x50);
-    ui_draw_round_rect(fb, (EpdRect){rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2}, radius - 1, 0x50);
+    ui_fill_round_rect(fb, rect, 18, s_pressed == id ? UI_MAIN_CONTROL_GRAY : ui_main_module_gray());
+    ui_text_box(fb, rect, 24, text, EPD_DRAW_ALIGN_CENTER, false);
 }
 
 static void network_button(uint8_t *fb, int id, const char *label, bool dark) {
     EpdRect rect = network_control_rect(id);
-    ui_fill_round_rect(fb, rect, 16, s_pressed == id ? 0xb0 : dark ? UI_GRAY_BLACK : UI_GRAY_WHITE);
-    if (!dark) network_border(fb, rect, 16);
+    ui_fill_round_rect(fb, rect, 16, dark || s_pressed == id ? UI_GRAY_BLACK : UI_MAIN_SURFACE_GRAY);
     ui_text_vc(fb, rect.x + rect.width / 2, rect.y + rect.height / 2, 24, label,
-               EPD_DRAW_ALIGN_CENTER, dark && s_pressed != id);
+               EPD_DRAW_ALIGN_CENTER, dark || s_pressed == id);
 }
 
 static void draw_networks(uint8_t* fb) {
     ui_clear_page(fb);
-    ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, transfer_content_end()}, 0xe0, fb);
     if (s_forget_confirm) {
         transfer_header(fb, "遗忘网络", "仅清除 WiFi 连接信息，不影响图书");
         char name[33];
@@ -328,14 +302,12 @@ static void draw_networks(uint8_t* fb) {
         ui_text(fb, UI_MARGIN, 450, UI_PX_CAPTION, s_network_message, EPD_DRAW_ALIGN_LEFT, false);
         provisioning_button(fb, network_control_rect(11), "确认遗忘", 11);
         provisioning_button(fb, network_control_rect(12), "取消", 12);
-        transfer_navigation(fb,3);
-        return;
+            return;
     }
     transfer_header(fb, s_cover_wifi_only ? "连接 WiFi" : "无线网络", NULL);
     ui_text(fb, 42, 182, 24, "当前网络", EPD_DRAW_ALIGN_LEFT, false);
     EpdRect current = {36, 224, 612, 154};
-    ui_fill_round_rect(fb, current, 22, UI_GRAY_WHITE);
-    network_border(fb, current, 22);
+    ui_fill_round_rect(fb, current, 22, ui_main_module_gray());
     if (s_saved_configured) {
         char saved[40]; snprintf(saved, sizeof(saved), "%s", s_saved_ssid); fit_label(saved, 29, 375);
         ui_nav_wifi_icon(fb, 74, 265, 28, UI_GRAY_BLACK);
@@ -363,7 +335,7 @@ static void draw_networks(uint8_t* fb) {
     ui_text(fb, 42, 418, 24, "附近网络", EPD_DRAW_ALIGN_LEFT, false);
     ui_text(fb, 642, 420, 21, count, EPD_DRAW_ALIGN_RIGHT, false);
     EpdRect list = {36, 465, 612, 380};
-    ui_fill_round_rect(fb, list, 22, UI_GRAY_WHITE);
+    ui_fill_round_rect(fb, list, 22, ui_main_module_gray());
     if (s_scan_pending) {
         ui_text_vc(fb, 342, 655, 25, "正在扫描 2.4 GHz WiFi", EPD_DRAW_ALIGN_CENTER, false);
     } else if (!s_network_count) {
@@ -377,32 +349,27 @@ static void draw_networks(uint8_t* fb) {
         if (index >= s_network_count) break;
         const read_pico_transfer_network_t* network = &s_networks[index];
         EpdRect rect = network_control_rect(row);
-        if (s_pressed == row) ui_draw_pressed_round_rect(fb, rect, 0);
-        if (row) ui_fill_rect_fast((EpdRect){64, rect.y, 556, 2}, 0x70, fb);
+        const bool pressed = s_pressed == row;
+        if (pressed) ui_fill_round_rect(fb, ui_inset_rect(rect, 4), 14, UI_GRAY_BLACK);
+        else if (row > 0 && s_pressed != row - 1)
+            ui_fill_rect_fast((EpdRect){rect.x + 24, rect.y - 1, rect.width - 48, 2}, 0xc0, fb);
         char name[33], detail[64];
         snprintf(name, sizeof(name), "%s", network->ssid);
         fit_label(name, 28, 520);
-        ui_text(fb, 64, rect.y + 16, 28, name, EPD_DRAW_ALIGN_LEFT, false);
+        ui_text(fb, 64, rect.y + 16, 28, name, EPD_DRAW_ALIGN_LEFT, pressed);
         snprintf(detail, sizeof(detail), "%s · %s", network->rssi > -60 ? "信号强" : network->rssi > -75 ? "信号良好" : "信号一般",
                  !network->supported ? "暂不支持" : network->saved ? (network->requires_password ? "已保存密码 · 可直连" : "已保存 · 可直连") : network->requires_password ? "需要密码" : "开放网络");
-        ui_text(fb, 64, rect.y + 59, 21, detail, EPD_DRAW_ALIGN_LEFT, false);
-        ui_text_vc(fb, 615, rect.y + 47, 27, "›", EPD_DRAW_ALIGN_CENTER, false);
+        ui_text(fb, 64, rect.y + 59, 21, detail, EPD_DRAW_ALIGN_LEFT, pressed);
+        ui_draw_icon(fb, 615, rect.y + 47, 24, UI_ICON_CHEVRON_RIGHT,
+                     pressed ? UI_GRAY_WHITE : UI_GRAY_BLACK);
     }
-    network_border(fb, list, 22);
-    if (s_network_count > NETWORK_ROWS) {
-        network_button(fb, 7, "‹", false);
-        network_button(fb, 9, "›", false);
-    }
+    if (s_network_count > NETWORK_ROWS)
+        ui_number_pager_draw(fb, network_pager_area(), s_network_page, network_pages(), -1);
     network_button(fb, 8, s_scan_error == ESP_OK ? "重新扫描" : "重试扫描", false);
-    if (s_network_count <= NETWORK_ROWS) ui_draw_icon(fb, 597, 906, 32, UI_ICON_ROTATE_CW, UI_GRAY_BLACK);
-    ui_text(fb, 42, 976, 21, "支持 2.4 GHz WiFi（信道 1–13）", EPD_DRAW_ALIGN_LEFT, false);
     char message[96];
-    snprintf(message, sizeof(message), "%s", s_network_message[0] ? s_network_message :
-             s_cover_wifi_only ? "连接 WiFi 后进入获取封面" :
-             s_status.network_ready ? "退出此页后，WiFi 仍保持连接。" : "连接后，可退出此页继续使用。");
+    snprintf(message, sizeof(message), "%s", s_network_message);
     fit_label(message, 21, 600);
     ui_text(fb, 42, transfer_footer_top()+38, 21, message, EPD_DRAW_ALIGN_LEFT, false);
-    transfer_navigation(fb,3);
 }
 
 static void draw_password(uint8_t* fb) {
@@ -416,7 +383,7 @@ static void draw_password(uint8_t* fb) {
     size_t len = strlen(s_password);
     snprintf(caption, sizeof(caption), "%s · %u/%u", s_selected.requires_password ? "密码" : "开放网络，无需密码", (unsigned)len, PASSWORD_MAX);
     ui_text_fixed_vc(fb, UI_MARGIN, 240, 22, caption, EPD_DRAW_ALIGN_LEFT, false);
-    ui_text_input_draw(fb, &s_password_input, password_control_rect(47), UI_PX_BODY,
+    ui_keyboard_draw_field(fb, &s_password_input, password_control_rect(47), UI_PX_BODY,
                        !s_password_visible, NULL);
     ui_text_fixed_vc(fb, 36, 399, 22, s_network_message[0] ? s_network_message : "支持英文、数字、符号和空格", EPD_DRAW_ALIGN_LEFT, false);
     provisioning_button(fb, password_control_rect(44), "取消", 44);
@@ -614,12 +581,10 @@ static app_redraw_t provisioning_action(int id) {
                 queue_network_start(READ_PICO_TRANSFER_MODE_STA);
             }
         }
-        else if (id == 7 && s_network_page) --s_network_page;
         else if (id == 8) {
             if (s_session_started) stop_session();
             s_scan_pending = true; s_scan_error = ESP_OK; s_network_message[0] = 0;
         }
-        else if (id == 9 && (s_network_page + 1) * NETWORK_ROWS < s_network_count) ++s_network_page;
         else if (id == 10) queue_network_start(s_mode);
         else if (id == 11) { s_forget_confirm = true; s_network_message[0] = 0; }
         return APP_REDRAW_PAGE;
@@ -641,16 +606,19 @@ static app_redraw_t provisioning_action(int id) {
     return APP_REDRAW_AREA;
 }
 
-static bool s_input_layout, s_input_settle;
+static ui_keyboard_update_t s_input_update;
+static bool s_password_keyboard_presented;
 static app_redraw_t password_paint(app_ctx_t *ctx, bool field, bool controls) {
     ui_keyboard_update_t update = ui_keyboard_update(ctx->fb, UI_SYSTEM_KEYBOARD_TOP, password_control_rect(47),
         UI_PX_BODY, !s_password_visible, NULL, field);
     EpdRect extra = {UI_MARGIN, 215, ui_content_width(), controls ? 287 : 159};
+    const EpdRect caption_area = {UI_MARGIN, 215, ui_content_width() - 156, 58};
     if (update.field || controls) {
-        ui_clear_rect_fast(ctx->fb, (EpdRect){UI_MARGIN, 215, ui_content_width() - 156, 58});
+        ui_clear_rect_fast(ctx->fb, caption_area);
         char caption[80];
         snprintf(caption, sizeof(caption), "%s · %u/%u", s_selected.requires_password ? "密码" : "开放网络，无需密码", (unsigned)strlen(s_password), PASSWORD_MAX);
         ui_text_fixed_vc(ctx->fb, UI_MARGIN, 240, 22, caption, EPD_DRAW_ALIGN_LEFT, false);
+        if (update.fast_field.width) update.fast_field = ui_rect_union(update.fast_field, caption_area);
     }
     if (controls) {
         ui_clear_rect_fast(ctx->fb, (EpdRect){36, 377, 612, 36});
@@ -661,8 +629,9 @@ static app_redraw_t password_paint(app_ctx_t *ctx, bool field, bool controls) {
         }
     }
     if (update.field || controls) update.area = update.area.width ? ui_rect_union(update.area, extra) : extra;
-    s_area = update.area; s_input_layout = update.layout; s_input_settle = update.settle; s_settle = false;
-    return update.area.width ? APP_REDRAW_AREA : APP_REDRAW_NONE;
+    s_input_update = update;
+    s_settle = false;
+    return ui_keyboard_update_pending(&update) ? APP_REDRAW_AREA : APP_REDRAW_NONE;
 }
 static app_redraw_t provisioning_gesture(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
     if (s_view == TRANSFER_PASSWORD) {
@@ -671,7 +640,7 @@ static app_redraw_t provisioning_gesture(app_ctx_t* ctx, const ui_gesture_event_
         bool feedback = ev->type != UI_GESTURE_LONG_PRESS && ui_keyboard_release();
         if (ev->type != UI_GESTURE_TAP) return feedback ? password_paint(ctx, false, false) : APP_REDRAW_NONE;
         int x = ev->x0, y = ev->y0;
-        if (ui_text_input_tap(&s_password_input, password_control_rect(47), UI_PX_BODY, !s_password_visible, NULL, x, y)) {
+        if (ui_keyboard_field_tap(&s_password_input, password_control_rect(47), UI_PX_BODY, !s_password_visible, NULL, x, y)) {
             return password_paint(ctx, true, false);
         }
         for (int i = 44; i <= 46; ++i) if (ui_rect_hit(password_control_rect(i), x, y)) {
@@ -683,10 +652,21 @@ static app_redraw_t provisioning_gesture(app_ctx_t* ctx, const ui_gesture_event_
         if (result == UI_KEYBOARD_DONE) {
             app_redraw_t changed = provisioning_action(46);
             if (changed == APP_REDRAW_PAGE) return changed;
-            result = UI_KEYBOARD_CHANGED;
+            return password_paint(ctx, true, true);
         }
-        if (result == UI_KEYBOARD_CHANGED) return password_paint(ctx, false, y >= 990 && x >= 534);
+        if (result == UI_KEYBOARD_CHANGED) return password_paint(ctx, false, false);
         return APP_REDRAW_NONE;
+    }
+    if (s_view == TRANSFER_NETWORKS && !s_forget_confirm && !s_scan_pending &&
+        s_network_count > NETWORK_ROWS && ev->type == UI_GESTURE_TAP) {
+        const EpdRect pager = network_pager_area();
+        const int pages = network_pages();
+        const int page = ui_number_pager_hit(pager, ev->x0, ev->y0, s_network_page, pages);
+        if (page >= 0 && ui_number_pager_hit(pager, ev->x, ev->y, s_network_page, pages) == page) {
+            if (page == s_network_page) return APP_REDRAW_NONE;
+            s_network_page = page;
+            return APP_REDRAW_PAGE;
+        }
     }
     int old = s_pressed;
     int origin = provisioning_hit(ev->x0, ev->y0);
@@ -700,7 +680,7 @@ static app_redraw_t provisioning_gesture(app_ctx_t* ctx, const ui_gesture_event_
             return APP_REDRAW_NONE;
         }
         if (s_view == TRANSFER_PASSWORD && origin == 47) {
-            ui_text_input_tap(&s_password_input, password_control_rect(47), UI_PX_BODY,
+            ui_keyboard_field_tap(&s_password_input, password_control_rect(47), UI_PX_BODY,
                               !s_password_visible, NULL, ev->x0, ev->y0);
             render(ctx, ctx->fb);
             s_area = password_control_rect(47);
@@ -724,11 +704,36 @@ static app_redraw_t provisioning_gesture(app_ctx_t* ctx, const ui_gesture_event_
 static EpdRect status_rect(void) { return (EpdRect){36, 676, 612, 270}; }
 static uint64_t free_bytes(void* arg) { return book_store_free_bytes(arg); }
 
+static bool transfer_space_status(bool changed) {
+    if (!s_session_started || !s_root.path[0] || s_media_lost) return false;
+    bool known = s_free_known, error = s_free_error;
+    uint64_t available = s_free;
+    if (s_root.is_flash) {
+        if (changed || !known) available = book_store_free_bytes(&s_root);
+        known = true;
+    } else {
+        if (changed) read_pico_sd_invalidate_space();
+        read_pico_sd_info_t info;
+        if (read_pico_sd_get_info(&info) != ESP_OK) return false;
+        known = info.space_valid;
+        error = !known && info.space_error != ESP_ERR_NOT_FINISHED;
+        if (known) available = info.free_bytes;
+        else if (!error) {
+            const esp_err_t started = read_pico_sd_start_space_refresh();
+            error = started != ESP_OK && started != ESP_ERR_NOT_FINISHED;
+        }
+    }
+    bool repaint = known != s_free_known || error != s_free_error || (known && available != s_free);
+    s_free_known = known;
+    s_free_error = error;
+    s_free = available;
+    return repaint;
+}
+
 static void draw_status(uint8_t* fb) {
     EpdRect area = status_rect();
     ui_clear_rect_fast(fb, area);
-    ui_fill_round_rect(fb, area, 24, UI_GRAY_WHITE);
-    ui_draw_round_rect(fb, area, 24, 0x98);
+    ui_fill_round_rect(fb, area, 24, ui_main_module_gray());
     const char* state = "网络已停止";
     if (s_start_pending || s_status.state == READ_PICO_TRANSFER_STARTING) state = "正在准备传书…";
     else if (s_status.state == READ_PICO_TRANSFER_READY) state = "等待上传";
@@ -762,7 +767,9 @@ static void draw_status(uint8_t* fb) {
         ui_fill_round_rect(fb, track, 5, UI_GRAY_BLACK);
     }
     char capacity[112];
-    if (s_media_lost) snprintf(capacity, sizeof(capacity), "TF 卡已移除，原存储已停用");
+    if (s_media_lost) strcpy(capacity, "TF 卡已移除，原存储已停用");
+    else if (!s_root.path[0]) capacity[0] = 0;
+    else if (!s_free_known) strcpy(capacity, s_free_error ? "TF 卡容量暂不可用" : "正在统计剩余空间…");
     else snprintf(capacity, sizeof(capacity), "%s · 剩余 %.1f MB%s", s_root.is_flash ? "内置" : "TF 卡",
                   s_free / 1048576.0, s_root.is_flash ? " · 单文件 ≤ 1 MB" : "");
     ui_text(fb, area.x + 28, area.y + 190, 18, capacity, EPD_DRAW_ALIGN_LEFT, false);
@@ -786,8 +793,7 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
         transfer_header(fb, "USB 读卡", NULL);
         ui_text(fb, 42, 181, 20, "连接状态", EPD_DRAW_ALIGN_LEFT, false);
         EpdRect status = {36, 211, 612, 190};
-        ui_fill_round_rect(fb, status, 24, UI_GRAY_WHITE);
-        ui_draw_round_rect(fb, status, 24, 0x90);
+        ui_fill_round_rect(fb, status, 24, ui_main_module_gray());
         const char *state = s_usb_start_pending ? "正在准备 TF 卡" :
             !active ? "USB 读卡未开启" :
             s_usb_host_connected ? "电脑已连接" : "等待电脑连接";
@@ -800,15 +806,14 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
         } else ui_text(fb, 64, 309, 20, s_usb_message, EPD_DRAW_ALIGN_LEFT, false);
 
         ui_text(fb, 42, 450, 20, "文件存放位置", EPD_DRAW_ALIGN_LEFT, false);
-        ui_fill_round_rect(fb, (EpdRect){36, 478, 612, 206}, 24, UI_GRAY_WHITE);
+        ui_fill_round_rect(fb, (EpdRect){36, 478, 612, 206}, 24, ui_main_module_gray());
         ui_text(fb, 64, 510, 27, "books", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 64, 553, 19, "EPUB、TXT 书籍", EPD_DRAW_ALIGN_LEFT, false);
-        ui_hairline(fb, 580, 64, 556, 0xb0);
         ui_text(fb, 64, 597, 27, "fonts", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 64, 640, 19, "TTF、OTF 字体", EPD_DRAW_ALIGN_LEFT, false);
 
         ui_text(fb, 42, 740, 20, "完成传输", EPD_DRAW_ALIGN_LEFT, false);
-        ui_fill_round_rect(fb, (EpdRect){36, 766, 612, 147}, 24, UI_GRAY_WHITE);
+        ui_fill_round_rect(fb, (EpdRect){36, 766, 612, 147}, 24, ui_main_module_gray());
         ui_text(fb, 64, 802, 21, "1  在电脑上等待复制完成", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 64, 855, 21, "2  安全弹出 SD_CARD，再结束读卡", EPD_DRAW_ALIGN_LEFT, false);
         ui_fill_round_rect(fb, control_rect(2), 22, s_pressed == 2 ? 0x60 : 0x38);
@@ -822,8 +827,7 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
     ui_clear_page(fb);
     transfer_header(fb, s_mode == READ_PICO_TRANSFER_MODE_AP ? "热点传书" : "WiFi 传书", NULL);
     EpdRect connection = {36, 168, 612, 132};
-    ui_fill_round_rect(fb, connection, 24, UI_GRAY_WHITE);
-    ui_draw_round_rect(fb, connection, 24, 0x98);
+    ui_fill_round_rect(fb, connection, 24, ui_main_module_gray());
     char name[64];
     snprintf(name, sizeof(name), "%s", s_mode == READ_PICO_TRANSFER_MODE_AP ? s_status.ssid : s_status.wifi_ssid);
     if (!name[0]) snprintf(name, sizeof(name), "%s", s_mode == READ_PICO_TRANSFER_MODE_AP ? "kiikoread 热点" : "已保存的 WiFi");
@@ -841,7 +845,7 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
     if (s_status.network_ready && s_qr_ready)
         ui_wifi_qr_draw(fb, (EpdRect){222, 330, 240, 240});
     else {
-        ui_draw_round_rect(fb, (EpdRect){222, 330, 240, 240}, 8, 0xa0);
+        ui_fill_round_rect(fb, (EpdRect){222, 330, 240, 240}, 16, ui_main_module_gray());
         ui_text_vc(fb, 342, 450, 22, s_start_pending ? "正在生成二维码…" : "等待网络地址…", EPD_DRAW_ALIGN_CENTER, false);
     }
     if (s_mode == READ_PICO_TRANSFER_MODE_AP) {
@@ -850,8 +854,7 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
                    EPD_DRAW_ALIGN_CENTER, false);
         for (int i = 0; i < 2; ++i) {
             EpdRect tab = control_rect(i);
-            ui_fill_round_rect(fb, tab, 18, (s_qr_url == (i == 1)) ? 0x42 : UI_GRAY_WHITE);
-            ui_draw_round_rect(fb, tab, 18, 0x92);
+            ui_fill_round_rect(fb, tab, 18, (s_qr_url == (i == 1)) ? UI_GRAY_BLACK : UI_MAIN_SURFACE_GRAY);
             ui_text_vc(fb, tab.x + tab.width / 2, tab.y + tab.height / 2, 21,
                        i ? "打开传书网页" : "连接 kiikoread 热点", EPD_DRAW_ALIGN_CENTER, s_qr_url == (i == 1));
         }
@@ -862,19 +865,29 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
     }
     draw_status(fb);
     EpdRect back = control_rect(2);
-    if (s_pressed == 2) ui_draw_pressed_round_rect(fb, back, UI_BTN_RADIUS);
-    ui_draw_button(fb, back,
+    provisioning_button(fb, back,
                    s_mode == READ_PICO_TRANSFER_MODE_AP && s_status.state == READ_PICO_TRANSFER_ERROR && !s_status.network_ready
-                       ? "重试热点传书" : "停止传输服务", false);
-    transfer_navigation(fb,2);
+                       ? "重试热点传书" : "停止传输服务", 2);
+}
+static bool transfer_navigation_visible(app_ctx_t *ctx) {
+    (void)ctx;
+    return s_view == TRANSFER_METHODS && !s_setup_chrome && !s_cover_wifi_only &&
+           !s_wifi_settings_only && !s_direct_entry;
 }
 static void render(app_ctx_t *ctx,uint8_t *fb) {
     render_content(ctx,fb);
-    transfer_navigation(fb,s_wifi_settings_only?3:2);
+    if (s_view == TRANSFER_PASSWORD && ui_keyboard_visible()) {
+        ui_nav_frame_begin();
+    } else if (transfer_navigation_visible(ctx)) {
+        ui_nav_draw(fb, 2);
+    } else {
+        ui_nav_back(fb, 36, 79);
+    }
 }
 
 
 static void on_enter(app_ctx_t* ctx) {
+    s_presented_transfer_view = -1;
     (void)ctx;
     display_set_bulk_io(true);
     s_media_lost = false;
@@ -905,6 +918,7 @@ static void on_enter(app_ctx_t* ctx) {
     read_pico_transfer_get_saved_wifi(s_status.wifi_ssid, &s_status.wifi_configured);
     s_poll_ms = 0;
     s_free = 0;
+    s_free_known = s_free_error = false;
     if (s_usb_requested) {
         read_pico_sd_info_t usb_sd = {0};
         if (read_pico_sd_get_info(&usb_sd) == ESP_OK) s_usb_capacity_bytes = usb_sd.capacity_bytes;
@@ -980,6 +994,7 @@ static void transfer_on_media_lost(app_ctx_t* ctx) {
     clear_password();
     s_pressed = -1;
     s_free = 0;
+    s_free_known = s_free_error = false;
     memset(&s_root, 0, sizeof(s_root));
     s_media_lost = true;
     s_settle = false;
@@ -1051,13 +1066,13 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_view != TRANSFER_HOME) return network_ui_tick(ctx);
     if (s_start_pending) {
         s_start_pending = false;
+        s_free_known = s_free_error = false;
         // 传书模式也应在启动无线电前释放可重建字形，避免内部内存不足。
         // Release rebuildable glyphs before starting the radio for uploads too.
         ttf_font_cache_clear();
         esp_err_t err = book_store_upload_root(&s_root);
         if (err == ESP_OK) {
             s_media_lost = false;
-            s_free = book_store_free_bytes(&s_root);
             read_pico_transfer_cfg_t cfg = {.mode = s_mode, .root_dir = s_root.path, .is_flash = s_root.is_flash,
                 .file_limit = book_store_file_limit(&s_root), .free_bytes_cb = free_bytes, .free_bytes_ctx = &s_root,
                 .file_changed_cb = book_progress_forget, .file_deleted_cb = transfer_file_deleted,
@@ -1068,7 +1083,6 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             err = read_pico_transfer_start(&cfg);
             s_session_started = err == ESP_OK;
             read_pico_transfer_get_status(&s_status);
-            if (err == ESP_OK) s_free = book_store_free_bytes(&s_root);
         }
         s_status.mode = s_mode;
         if (err != ESP_OK) { s_status.state = READ_PICO_TRANSFER_ERROR; s_status.last_error = err; }
@@ -1094,21 +1108,18 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         next.mode != s_status.mode || strcmp(next.ssid, s_status.ssid) ||
         next.wifi_configured != s_status.wifi_configured || strcmp(next.url, s_status.url) ||
         strcmp(next.wifi_ssid, s_status.wifi_ssid);
-    if (!network_changed && next.state == s_status.state && next.sta_count == s_status.sta_count &&
+    s_settle = next.changed_count != s_status.changed_count || next.done_count != s_status.done_count ||
+        (s_status.state == READ_PICO_TRANSFER_UPLOADING && next.state != READ_PICO_TRANSFER_UPLOADING);
+    bool capacity_changed = next.state != READ_PICO_TRANSFER_UPLOADING && transfer_space_status(s_settle);
+    if (!capacity_changed && !network_changed && next.state == s_status.state && next.sta_count == s_status.sta_count &&
         next.cur_bytes == s_status.cur_bytes && next.cur_total == s_status.cur_total &&
         next.done_count == s_status.done_count && next.changed_count == s_status.changed_count && next.last_error == s_status.last_error &&
         !strcmp(next.cur_name, s_status.cur_name)) return APP_REDRAW_NONE;
-    s_settle = next.changed_count != s_status.changed_count || next.done_count != s_status.done_count ||
-        (s_status.state == READ_PICO_TRANSFER_UPLOADING && next.state != READ_PICO_TRANSFER_UPLOADING);
     s_status = next;
-    if (network_changed) prepare_qr();
-    if (s_settle) {
-        s_free = book_store_free_bytes(&s_root);
-        draw_status(ctx->fb);
-        s_area = status_rect();
-        return APP_REDRAW_AREA;
+    if (network_changed) {
+        prepare_qr();
+        return APP_REDRAW_PAGE;
     }
-    if (network_changed) { s_free = book_store_free_bytes(&s_root); return APP_REDRAW_PAGE; }
     draw_status(ctx->fb);
     s_area = status_rect();
     return APP_REDRAW_AREA;
@@ -1174,7 +1185,7 @@ static app_redraw_t method_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev)
 static app_redraw_t on_gesture(app_ctx_t* ctx, const ui_gesture_event_t* ev) {
     if (s_status.state == READ_PICO_TRANSFER_UPLOADING) return APP_REDRAW_NONE;
 
-    if (ev->type == UI_GESTURE_TAP && ev->y0 < 160 && ev->x0 < 120) {
+    if (s_view != TRANSFER_METHODS && ev->type == UI_GESTURE_TAP && ev->y0 < 160 && ev->x0 < 120) {
         if (s_usb_entry || usb_storage_active()) return stop_usb_for_navigation(ctx, false);
         if (s_view == TRANSFER_PASSWORD) { clear_password(); s_view = TRANSFER_NETWORKS; return APP_REDRAW_PAGE; }
         if (s_view == TRANSFER_NETWORKS) {
@@ -1246,26 +1257,39 @@ static app_redraw_t on_key(app_ctx_t *ctx, int key) {
 }
 
 static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
-    if (redraw != APP_REDRAW_AREA) return false;
-    if (s_view == TRANSFER_PASSWORD) {
-        if (s_input_settle) {
-            guard_draw_result(ctx->hl, update_display_area_full_with(ctx->hl, &E0470_WAVEFORM, MODE_GL16, s_area));
-            s_input_settle = false;
+    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) {
+        const bool closing = s_password_keyboard_presented && s_view != TRANSFER_PASSWORD;
+        const bool view_changed = s_presented_transfer_view >= 0 && s_presented_transfer_view != (int)s_view;
+        s_presented_transfer_view = s_view;
+        s_password_keyboard_presented = s_view == TRANSFER_PASSWORD && ui_keyboard_visible();
+        if (redraw == APP_REDRAW_PAGE && display_main_root_switch_active()) return false;
+        if (closing && redraw == APP_REDRAW_PAGE) {
+            render(ctx, ctx->fb);
+            const EpdRect area = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
+            guard_draw_result(ctx->hl, update_display_clean_main_turn(ctx->hl, area, E0470_TURN_TTB));
             return true;
         }
-        guard_draw_result(ctx->hl, update_display_area_diff_with(ctx->hl,
-            s_input_layout ? &E0470_WAVEFORM : &E0470_FOLLOW_WAVEFORM,
-            s_input_layout ? MODE_GL16 : MODE_DU, s_area));
+        if (view_changed && redraw == APP_REDRAW_PAGE && !ctx->request_app) {
+            render(ctx, ctx->fb);
+            guard_draw_result(ctx->hl, update_display_clean_page(ctx->hl));
+            return true;
+        }
+    }
+    if (redraw != APP_REDRAW_AREA) return false;
+    if (s_view == TRANSFER_PASSWORD && ui_keyboard_update_pending(&s_input_update)) {
+        s_password_keyboard_presented = ui_keyboard_visible();
+        ui_keyboard_present(ctx->hl, &s_input_update);
         return true;
     }
-    guard_draw_result(ctx->hl, update_display_area_with(ctx->hl, s_settle ? &E0470_WAVEFORM : &E0470_FOLLOW_WAVEFORM,
-                      s_settle ? MODE_GL16 : MODE_DU, s_area));
+    guard_draw_result(ctx->hl, s_settle ? update_display_ui_control(ctx->hl, s_area) :
+        update_display_area_with(ctx->hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, s_area));
     s_settle = false;
     return true;
 }
 
 static bool transfer_edge_back(app_ctx_t *ctx) {
     (void)ctx;
+    if (s_view == TRANSFER_PASSWORD && ui_keyboard_visible()) return false;
     return !usb_storage_active() && s_status.state != READ_PICO_TRANSFER_UPLOADING;
 }
 static bool transfer_navigation_enabled(app_ctx_t *ctx) {
@@ -1282,7 +1306,8 @@ static bool transfer_back_swipe_area(app_ctx_t *ctx,const ui_gesture_event_t *ev
 }
 
 const app_desc_t app_transfer = {
-    .binary_ui = true,.persistent_navigation=true,.navigation_enabled=transfer_navigation_enabled,
+    .binary_ui = false,.persistent_navigation=true,.navigation_enabled=transfer_navigation_enabled,
+    .navigation_visible=transfer_navigation_visible,
     .on_media_lost = transfer_on_media_lost,
     .title = "传书 Transfer", .detail = "热点或已有 WiFi，浏览器上传", .enter_full = false,
     .on_enter = on_enter, .on_exit = transfer_on_exit, .render = render, .present = present,

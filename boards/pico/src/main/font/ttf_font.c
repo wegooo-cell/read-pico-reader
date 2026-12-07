@@ -21,9 +21,18 @@
  */
 
 #include "ttf_font.h"
+#if KIIKO_PICO_RESCUE_LAYOUT
+#include "pico_mfpk.h"
+#include "pico_gfc.h"
+#include "read_pico_sd.h"
+#endif
 #include "text_glue.h"
 #include "ttf_stroke_filter.h"
 #include "ui_hanzi_aa_scale.h"
+#ifdef ESP_PLATFORM
+#include "ui_kit.h"
+enum { TTF_FRAMEBUFFER_BG = 16 };
+#endif
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -33,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "settings.h"
@@ -72,6 +82,7 @@ static void ttf_free(void* ptr, void* userdata) {
 // vanish after a few page turns (measured: an image wanted 384 KB with 269 KB left).
 // 320 KB still re-rasterizes a page of body text; the cost is a few extra glyphs per turn.
 #define TTF_CACHE_LIMIT (320 * 1024)
+#define TTF_PREVIEW_CACHE_LIMIT (24 * 1024)
 // 哈希桶数。/ Hash buckets.
 #define TTF_CACHE_BUCKETS 256
 // 两档字号的像素高，对齐 ui_kit 正文/标题。/ Small/large px, matches ui_kit body/title.
@@ -107,6 +118,9 @@ static ui_hanzi_cache_t s_reader_hanzi;
 
 static const char* const k_font_dirs[] = {
     "/sdcard/assets/fonts",
+#if KIIKO_PICO_RESCUE_LAYOUT
+    "/sdcard/fonts",
+#endif
     NULL,
 };
 
@@ -176,6 +190,10 @@ typedef struct {
 // `s->name` accesses and inside this struct body.
 typedef struct {
     int f_fd;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    pico_mfpk_t *f_pack;
+    uint64_t f_gfc_face;
+#endif
     const uint8_t* f_mem;
     uint32_t f_mem_len;
     bool f_mem_owned;      ///< f_mem 在堆上、关闭槽位时释放 / f_mem is heap, freed on close
@@ -237,9 +255,30 @@ typedef struct {
     bool f_used;           ///< 槽位已被占用 / the slot is in use
 } ttf_slot_t;
 
-static ttf_slot_t s_slots[TTF_FONT_SLOTS];
-static ttf_slot_t* s_cur = &s_slots[TTF_FONT_SLOT_SYSTEM];
-static int s_cur_index = TTF_FONT_SLOT_SYSTEM;
+// EPUB runs use slot 0 for the reading face and 1–3 for embedded faces. Keep UI outside that range.
+enum { PICO_UI_FONT_SLOT = TTF_FONT_SLOTS, PICO_FONT_SLOT_COUNT = TTF_FONT_SLOTS + 1 };
+static ttf_slot_t s_slots[PICO_FONT_SLOT_COUNT];
+static int s_base_slot = PICO_UI_FONT_SLOT;
+static unsigned s_raster_revision;
+unsigned ttf_pico_raster_revision(void) { return s_raster_revision; }
+static ttf_slot_t* s_cur = &s_slots[PICO_UI_FONT_SLOT];
+static int s_cur_index = PICO_UI_FONT_SLOT;
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+#define TTF_LAYOUT_BOUNDS_BUCKETS 512u
+typedef struct {
+    uint32_t codepoint;
+    int16_t top, bottom;
+    uint16_t weight;
+    uint8_t px;
+    int8_t stroke;
+} ttf_layout_bounds_t;
+static ttf_layout_bounds_t s_layout_bounds[PICO_FONT_SLOT_COUNT][TTF_LAYOUT_BOUNDS_BUCKETS]
+#ifdef ESP_PLATFORM
+    __attribute__((section(".ext_ram.bss")))
+#endif
+    ;
+#endif
 
 // 下面这组宏让 2000 多行现有函数体一行不改地作用在“当前槽”上。新增代码请直接写
 // `s_cur->f_xxx`，不要用宏名，免得以后再加字段时又撞上。
@@ -330,6 +369,9 @@ static void put_be32(uint8_t* p, uint32_t v) {
 }
 
 static bool io_read_raw(uint32_t offset, void* dst, size_t n) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (s_cur->f_pack) return pico_mfpk_read(s_cur->f_pack, offset, dst, n);
+#endif
     if (font_mem != NULL) {
         if ((uint64_t)offset + n > font_mem_len) return false;
         memcpy(dst, font_mem + offset, n);
@@ -480,6 +522,9 @@ static bool io_load_block(uint32_t base) {
 
 static bool file_read_at(uint32_t offset, void* dst, size_t n) {
     if (n == 0) return true;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (s_cur->f_pack) return pico_mfpk_read(s_cur->f_pack, offset, dst, n);
+#endif
     if (font_mem != NULL) {
         if (io_from_map(offset, n, dst)) return true;
         return io_read_raw(offset, dst, n);
@@ -623,6 +668,9 @@ static bool is_junk_name(const char* name) {
 
 static bool is_ttf_name(const char* name) {
     if (is_junk_name(name)) return false;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (pico_mfpk_name(name)) return true;
+#endif
     size_t len = strlen(name);
     return len >= 4 && strcasecmp(name + len - 4, ".ttf") == 0;
 }
@@ -632,6 +680,12 @@ static void font_stem(const char* path, char* out, size_t n) {
     const char* name = slash != NULL ? slash + 1 : path;
     strlcpy(out, name, n);
     size_t len = strlen(out);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (pico_mfpk_name(out)) {
+        out[len - 5] = '\0';
+        return;
+    }
+#endif
     if (len >= 4 && strcasecmp(out + len - 4, ".ttf") == 0) {
         out[len - 4] = '\0';
     }
@@ -724,10 +778,7 @@ static int open_font_file(const char* preferred) {
 }
 
 const char* ttf_font_path(void) {
-    // 系统字体的路径永远取自 0 号槽：内嵌字体可能占着游标，设置页问的仍是系统字体。
-    // The system path always comes from slot 0: an embedded face may own the cursor,
-    // but the settings page is still asking about the system face.
-    return s_slots[TTF_FONT_SLOT_SYSTEM].f_path;
+    return s_slots[s_base_slot].f_path;
 }
 
 bool ttf_font_path_is_builtin(const char* path) {
@@ -735,13 +786,13 @@ bool ttf_font_path_is_builtin(const char* path) {
 }
 
 bool ttf_font_is_builtin(void) {
-    const ttf_slot_t* sys = &s_slots[TTF_FONT_SLOT_SYSTEM];
+    const ttf_slot_t* sys = &s_slots[s_base_slot];
     return sys->f_ready && sys->f_mem != NULL;
 }
 
 const char* ttf_font_display_name(void) {
     static char name[TTF_FONT_NAME_MAX];
-    const char* path = s_slots[TTF_FONT_SLOT_SYSTEM].f_path;
+    const char* path = ttf_font_path();
     if (ttf_font_is_builtin() || ttf_font_path_is_builtin(path)) return "思源黑体（内建）";
     if (path[0] == '\0') return "";
     font_stem(path, name, sizeof(name));
@@ -1811,7 +1862,7 @@ static void cache_reset(void) {
 // all. Refilling caches beats a page of illustrations that cannot be decoded.
 static void cache_clear_all(void) {
     int keep = s_cur_index;
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < PICO_FONT_SLOT_COUNT; i++) {
         if (!s_slots[i].f_ready || i == keep) continue;
         s_cur_index = i;
         s_cur = &s_slots[i];
@@ -1843,6 +1894,11 @@ static void cache_evict_one(void) {
 }
 
 static void cache_reserve(size_t extra) {
+    // Temporary font labels may evict their own rasters without flushing the open book's cache.
+    if (s_cur->f_preview && extra <= TTF_PREVIEW_CACHE_LIMIT) {
+        while (lru_tail && cache_bytes + extra > TTF_PREVIEW_CACHE_LIMIT) cache_evict_one();
+        return;
+    }
     while (lru_tail != NULL && s_cache_total + extra > TTF_CACHE_LIMIT) {
         cache_evict_one();
     }
@@ -1888,22 +1944,66 @@ static int reader_missing_advance(uint32_t cp,int px) {
 }
 static uint8_t s_cover[256];
 static void ttf_cover_lut_init(void);
-static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
+static void cache_insert(glyph_entry_t *entry) {
+    unsigned bucket = cache_bucket(entry->codepoint, entry->size);
+    entry->hash_next = cache_buckets[bucket];
+    cache_buckets[bucket] = entry;
+    cache_bytes += entry->bitmap_bytes + sizeof(*entry);
+    s_cache_total += entry->bitmap_bytes + sizeof(*entry);
+    lru_touch(entry);
+}
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+void ttf_font_flush_glyph_cache(void) {
+    uint32_t media, mount;
+    if (read_pico_sd_cover_identity(&media, &mount)) pico_gfc_flush(media, mount);
+}
+
+static glyph_entry_t *load_cached_raster(bool reader, uint32_t media, uint32_t mount,
+                                         uint32_t cp, int px, uint16_t style) {
+    pico_gfc_metrics_t metrics;
+    uint8_t *bitmap;
+    if (!pico_gfc_get(reader, s_cur->f_gfc_face, media, mount, cp, px, style, &metrics, &bitmap))
+        return NULL;
+    const size_t bytes = (size_t)metrics.width * metrics.height;
+    cache_reserve(bytes + sizeof(glyph_entry_t));
+    glyph_entry_t *entry = heap_caps_calloc(1, sizeof(*entry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!entry) {
+        heap_caps_free(bitmap);
+        return NULL;
+    }
+    *entry = (glyph_entry_t){.codepoint = cp, .size = px, .weight = current_weight,
+        .stroke = s_stroke_adjust, .width = metrics.width, .height = metrics.height,
+        .left = metrics.left, .top = metrics.top, .advance_x = metrics.advance,
+        .bitmap = bitmap, .bitmap_bytes = bytes};
+    cache_insert(entry);
+    return entry;
+}
+#endif
+
+typedef struct {
+    const stbtt_fontinfo *face;
+    float scale;
+    int gid, x, y, width, height;
+    bool supplemental;
+} glyph_shape_t;
+
+static bool glyph_shape(uint32_t codepoint, int pixel_height, glyph_shape_t *shape,
+                        uint8_t extra[UI_HANZI_AA_RECORD]) {
     int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
     const stbtt_fontinfo *raster_font=&font_info;
     bool borrowed=false,supplemental=false;
-    uint8_t extra[UI_HANZI_AA_RECORD];
     if (!gid) {
         const stbtt_fontinfo *builtin=reader_builtin_fallback();
         int fallback=builtin?stbtt_FindGlyphIndex(builtin,(int)codepoint):0;
         if (fallback) { raster_font=builtin;gid=fallback;borrowed=true; }
         else if (ui_hanzi_has(codepoint)) {
             // 内存不足时下次重试，不把方块缓存成该字。/ Retry after memory pressure; never cache .notdef for this character.
-            if (!ui_hanzi_get_aa_cached(&s_reader_hanzi,codepoint,extra)) return NULL;
+            if (!ui_hanzi_get_aa_cached(&s_reader_hanzi,codepoint,extra)) return false;
             supplemental=true;
         }
     }
-    if (!borrowed && !supplemental && !pack_glyph_tree(gid)) return NULL;
+    if (!borrowed && !supplemental && !pack_glyph_tree(gid)) return false;
 
     float scale = stbtt_ScaleForPixelHeight(raster_font, (float)pixel_height);
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -1916,7 +2016,21 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     if (width < 0) width = 0;
     if (height < 0) height = 0;
 
-    if (width > 1024 || height > 1024 || (size_t)width * height > TTF_CACHE_LIMIT / 2) return NULL;
+    if (width > 1024 || height > 1024 || (size_t)width * height > TTF_CACHE_LIMIT / 2) return false;
+    *shape = (glyph_shape_t){raster_font, scale, gid, x0, y0, width, height, supplemental};
+    return true;
+}
+
+static int glyph_stroke_padding(void) {
+    const int stroke = s_stroke_adjust < 0 ? -s_stroke_adjust : s_stroke_adjust;
+    return (stroke + 15) / 16;
+}
+
+static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
+    uint8_t extra[UI_HANZI_AA_RECORD];
+    glyph_shape_t shape;
+    if (!glyph_shape(codepoint, pixel_height, &shape, extra)) return NULL;
+    int x0 = shape.x, y0 = shape.y, width = shape.width, height = shape.height;
     size_t bitmap_bytes = (size_t)width * (size_t)height;
     cache_reserve(bitmap_bytes + sizeof(glyph_entry_t));
 
@@ -1933,16 +2047,16 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
             heap_caps_free(entry);
             return NULL;
         }
-        if (supplemental) {
+        if (shape.supplemental) {
             ttf_cover_lut_init();
             ui_hanzi_aa_raster(extra,pixel_height,x0,y0,width,height,entry->bitmap,s_cover);
         } else stbtt_MakeGlyphBitmap(
-            raster_font, entry->bitmap, width, height, width, scale, scale, gid
+            shape.face, entry->bitmap, width, height, width, shape.scale, shape.scale, shape.gid
         );
     }
 
     if (bitmap_bytes && s_stroke_adjust) {
-        int pad=((s_stroke_adjust<0?-s_stroke_adjust:s_stroke_adjust)+15)/16;
+        int pad = glyph_stroke_padding();
         size_t adjusted_bytes = (size_t)(width + 2*pad) * (height + 2*pad);
         uint8_t *adjusted = heap_caps_malloc(adjusted_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!adjusted) {
@@ -1959,7 +2073,7 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     }
     int advance = 0;
     int lsb = 0;
-    if (!supplemental) stbtt_GetGlyphHMetrics(raster_font, gid, &advance, &lsb);
+    if (!shape.supplemental) stbtt_GetGlyphHMetrics(shape.face, shape.gid, &advance, &lsb);
 
     entry->codepoint = codepoint;
     entry->size = (uint8_t)pixel_height;
@@ -1969,15 +2083,11 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     entry->height = (int16_t)height;
     entry->left = (int16_t)x0;
     entry->top = (int16_t)(-y0);
-    entry->advance_x = supplemental ? (int16_t)reader_missing_advance(codepoint,pixel_height) : (int16_t)lroundf(advance * scale);
+    entry->advance_x = shape.supplemental ? (int16_t)reader_missing_advance(codepoint,pixel_height)
+                                         : (int16_t)lroundf(advance * shape.scale);
     entry->bitmap_bytes = bitmap_bytes;
 
-    unsigned bucket = cache_bucket(codepoint, pixel_height);
-    entry->hash_next = cache_buckets[bucket];
-    cache_buckets[bucket] = entry;
-    cache_bytes += bitmap_bytes + sizeof(*entry);
-    s_cache_total += bitmap_bytes + sizeof(*entry);
-    lru_touch(entry);
+    cache_insert(entry);
     return entry;
 }
 
@@ -1991,9 +2101,30 @@ static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
         return entry;
     }
     if (bench_on) bench.misses++;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    uint32_t media, mount;
+    bool reader = s_cur_index != PICO_UI_FONT_SLOT;
+    uint16_t style = 0;
+    const bool disk_cache = s_cur->f_gfc_face && current_weight >= 0 && current_weight <= 1000 &&
+        codepoint <= 0x10ffff && stbtt_FindGlyphIndex(&font_info, (int)codepoint) > 0 &&
+        read_pico_sd_cover_identity(&media, &mount);
+    if (disk_cache) {
+        style = (uint16_t)(current_weight * 65 + s_stroke_adjust + 32);
+        entry = load_cached_raster(reader, media, mount, codepoint, pixel_height, style);
+        if (entry) return entry;
+    }
+#endif
     int64_t t0 = bench_on ? esp_timer_get_time() : 0;
     entry = rasterize_glyph(codepoint, pixel_height);
     if (bench_on) bench.raster_us += esp_timer_get_time() - t0;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (entry && disk_cache) {
+        pico_gfc_metrics_t metrics = {entry->left, entry->top, entry->advance_x,
+                                      (uint16_t)entry->width, (uint16_t)entry->height};
+        pico_gfc_put(reader, s_cur->f_gfc_face, media, mount, codepoint, pixel_height, style,
+                     &metrics, entry->bitmap);
+    }
+#endif
     return entry;
 }
 
@@ -2069,6 +2200,10 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
     // There are no glyf blocks to prefetch for CFF: `file_loca` is empty and the walk below
     // would index a null table.
     if (text == NULL || glyf_ram != NULL || cff_outline) return;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    // Packed faces have their own small block cache. Check the raster cache before any outline I/O.
+    if (s_cur->f_pack || s_cur->f_gfc_face) return;
+#endif
     touch_n = 0;
     const char* cursor = text;
     uint32_t cps[TTF_GATHER_MAX];
@@ -2125,17 +2260,13 @@ static int measure_width(int pixel_height, const char* text) {
     return width;
 }
 
-// 这两个查询问的是“系统字体”：主循环、设置页和书架都靠它们判断当前字体能否排这本书。
-// 内嵌字体把游标借走时，这里必须仍然看 0 号槽。
-// These two answer for the system face: the loop, settings and shelf ask whether the
-// active face can set this book. While an embedded face owns the cursor, slot 0 is
-// still the answer.
+// Queries describe the current context's base face even if an embedded run owns the cursor.
 bool ttf_font_ready(void) {
-    return s_slots[TTF_FONT_SLOT_SYSTEM].f_ready;
+    return s_slots[s_base_slot].f_ready;
 }
 
 bool ttf_font_has_text(const char *text) {
-    const ttf_slot_t* sys = &s_slots[TTF_FONT_SLOT_SYSTEM];
+    const ttf_slot_t* sys = &s_slots[s_base_slot];
     if (!sys->f_ready || !text) return false;
     while (*text) {
         if (!stbtt_FindGlyphIndex(&sys->f_font_info, (int)decode_utf8(&text))) return false;
@@ -2148,6 +2279,10 @@ bool ttf_font_has_text(const char *text) {
 // current slot alone would miss the embedded ones.
 void ttf_set_weight(int wght) {
     int w = clamp_weight(wght);
+    if (s_base_slot == PICO_UI_FONT_SLOT) {
+        s_slots[PICO_UI_FONT_SLOT].f_weight = w;
+        return;
+    }
     for (int i = 0; i < TTF_FONT_SLOTS; i++) {
         s_slots[i].f_weight = w;
     }
@@ -2170,7 +2305,7 @@ void ttf_set_stroke_adjust(int level) {
 int ttf_get_stroke_adjust(void) {return s_stroke_adjust/16;}
 
 int ttf_get_weight(void) {
-    return s_slots[TTF_FONT_SLOT_SYSTEM].f_weight;
+    return s_slots[s_base_slot].f_weight;
 }
 
 int ttf_ascender(int size) {
@@ -2215,6 +2350,11 @@ void ttf_bench_end(ttf_bench_stats_t* out) {
 }
 
 static void abandon_font_source(void) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+    pico_mfpk_close(s_cur->f_pack);
+    s_cur->f_pack = NULL;
+    s_cur->f_gfc_face = 0;
+#endif
     if (font_fd >= 0) {
         close(font_fd);
         font_fd = -1;
@@ -2229,11 +2369,12 @@ static void abandon_font_source(void) {
     font_mem_len = 0;
 }
 
-// 只清“当前槽”。对外入口 ttf_font_unload() 永远作用于 0 号槽，见文件后半的字体槽一节。
-// Clears the current slot only. The public ttf_font_unload() always acts on slot 0; see
-// the font-slot section further down.
+// Release the face selected by the cursor.
 static void unload_here(void) {
     font_ready = false;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    memset(s_layout_bounds[s_cur_index], 0, sizeof(s_layout_bounds[s_cur_index]));
+#endif
     cache_reset();
     io_unmap();
     io_reset();
@@ -2264,8 +2405,26 @@ static void unload_here(void) {
 }
 
 static esp_err_t load_opened_font(void) {
-    font_file_pos = UINT32_MAX;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (font_fd >= 0 && pico_mfpk_name(font_path)) {
+        const esp_err_t status = pico_mfpk_open(font_fd, false, &s_cur->f_pack);
+        if (status != ESP_OK) {
+            abandon_font_source();
+            return status;
+        }
+    }
+    if (font_fd >= 0 && !s_cur->f_preview &&
+        (s_cur->f_pack || !strncmp(font_path, "/sdcard/", 8))) {
+        s_cur->f_gfc_face = pico_gfc_face_key(font_fd, font_path,
+            s_cur->f_pack ? pico_mfpk_sha(s_cur->f_pack) : NULL);
+    }
+    if (!s_cur->f_pack) io_ensure();
+    const bool map_outlines = font_mem != NULL && !s_cur->f_preview;
+#else
     io_ensure();
+    const bool map_outlines = !s_cur->f_preview;
+#endif
+    font_file_pos = UINT32_MAX;
     io_reset();
     io_unmap();
 
@@ -2284,14 +2443,14 @@ static esp_err_t load_opened_font(void) {
 
     // CFF 没有 glyf 表，长度为零，不必去映射。
     // A CFF face has no glyf table; its length is zero and there is nothing to map.
-    if (file_glyf_len && !s_cur->f_preview) {
+    if (file_glyf_len && map_outlines) {
         try_map_table(
             file_glyf_off, file_glyf_len, &glyf_ram, &glyf_ram_off, &glyf_ram_len, "glyf"
         );
     }
 
     load_variation(header, sizeof(header));
-    if (gvar_ready && file_gvar_len > 0 && !s_cur->f_preview) {
+    if (gvar_ready && file_gvar_len > 0 && map_outlines) {
         try_map_table(
             file_gvar_off, file_gvar_len,
             &gvar_ram, &gvar_ram_off, &gvar_ram_len, "gvar"
@@ -2332,10 +2491,6 @@ static esp_err_t load_opened_font(void) {
 
 /* ---- 字体槽 / Font slots ---- */
 
-// 槽 0 是系统字体，只由 ttf_font_open* 重载；1..N 装书籍内嵌字体，按需打开。
-// Slot 0 is the system face, reloaded only through ttf_font_open*; slots 1..N hold
-// embedded book faces opened on demand.
-
 // 这里清的是槽结构本身，包括只在装载时赋初值的文件游标、packed 记忆和字重。
 // This clears the slot struct itself, including the file cursor, the packed-glyph memo
 // and the weight that only get their initial values at load time.
@@ -2360,11 +2515,28 @@ static void slot_restore(int index) {
 
 void ttf_font_slots_init(void) {
     if (s_slots_ready) return;
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < PICO_FONT_SLOT_COUNT; i++) {
         slot_init(&s_slots[i]);
     }
     s_slots_ready = true;
-    slot_restore(TTF_FONT_SLOT_SYSTEM);
+    slot_restore(s_base_slot);
+}
+
+void ttf_font_set_reader_context(bool reading) {
+    ttf_font_slots_init();
+    const int slot = reading ? TTF_FONT_SLOT_SYSTEM : PICO_UI_FONT_SLOT;
+    if (s_base_slot != slot) {
+        // The inactive base never retains mapped outlines, files or block buffers.
+        slot_restore(s_base_slot);
+        unload_here();
+        heap_caps_free(io_data);
+        heap_caps_free(io_run_buf);
+        slot_init(s_cur);
+        s_base_slot = slot;
+    }
+    slot_restore(slot);
+    s_draw_runs = NULL;
+    s_draw_run_count = 0;
 }
 
 // 借游标去指定槽干活；返回原槽号，调用方负责还原。
@@ -2379,7 +2551,7 @@ static int slot_lend(int slot) {
 int ttf_font_select(int slot) {
     ttf_font_slots_init();
     int keep = s_cur_index;
-    if (slot >= 0 && slot < TTF_FONT_SLOTS) {
+    if (slot >= 0 && slot < PICO_FONT_SLOT_COUNT) {
         s_cur_index = slot;
         s_cur = &s_slots[slot];
     }
@@ -2391,11 +2563,11 @@ int ttf_font_selected(void) {
 }
 
 bool ttf_font_slot_ready(int slot) {
-    return slot >= 0 && slot < TTF_FONT_SLOTS && s_slots[slot].f_ready;
+    return slot >= 0 && slot < PICO_FONT_SLOT_COUNT && s_slots[slot].f_ready;
 }
 
 bool ttf_font_slot_has_text(int slot, const char* text) {
-    if (slot < 0 || slot >= TTF_FONT_SLOTS || text == NULL) return false;
+    if (slot < 0 || slot >= PICO_FONT_SLOT_COUNT || text == NULL) return false;
     const ttf_slot_t* s = &s_slots[slot];
     if (!s->f_ready) return false;
     while (*text) {
@@ -2404,14 +2576,12 @@ bool ttf_font_slot_has_text(int slot, const char* text) {
     return true;
 }
 
-// 对外入口永远拆系统字体：主循环和存储卡页说的都是“把当前字体放掉”，
-// 不能让游标停在内嵌槽上时误伤书籍字体。
-// The public entry always drops the system face: the loop and the card page mean the
-// active face, and must not hit a book face just because the cursor sits there.
+// Release the active base face, regardless of the current embedded run.
 void ttf_font_unload(void) {
+    ++s_raster_revision;
     (void)ui_hanzi_cache_release(&s_reader_hanzi);
     ttf_font_slots_init();
-    int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
+    int keep = slot_lend(s_base_slot);
     unload_here();
     s_cur_index = keep;
     s_cur = &s_slots[keep];
@@ -2428,7 +2598,7 @@ size_t ttf_font_cache_clear_all(void) {
     ttf_font_slots_init();
     int keep = s_cur_index;
     size_t freed = ui_hanzi_cache_release(&s_reader_hanzi);
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < PICO_FONT_SLOT_COUNT; i++) {
         if (!s_slots[i].f_ready) continue;
         s_cur_index = i;
         s_cur = &s_slots[i];
@@ -2437,7 +2607,13 @@ size_t ttf_font_cache_clear_all(void) {
         packed_root = -1;
         packed_weight = -1;
         io_reset();
+#if KIIKO_PICO_RESCUE_LAYOUT
+        pico_mfpk_release_blocks(s_cur->f_pack);
+#endif
     }
+#if KIIKO_PICO_RESCUE_LAYOUT
+    pico_gfc_release();
+#endif
     s_cur_index = keep;
     s_cur = &s_slots[keep];
     return freed;
@@ -2445,7 +2621,6 @@ size_t ttf_font_cache_clear_all(void) {
 
 void ttf_font_close_embedded(void) {
     ttf_font_slots_init();
-    int keep = s_cur_index;
     for (int i = TTF_FONT_SLOT_SYSTEM + 1; i < TTF_FONT_SLOTS; i++) {
         if (!s_slots[i].f_used) continue;
         s_cur_index = i;
@@ -2453,11 +2628,7 @@ void ttf_font_close_embedded(void) {
         unload_here();
         s_slots[i].f_used = false;
     }
-    if (keep <= TTF_FONT_SLOT_SYSTEM || !s_slots[keep].f_used) {
-        keep = TTF_FONT_SLOT_SYSTEM;
-    }
-    s_cur_index = keep;
-    s_cur = &s_slots[keep];
+    slot_restore(s_base_slot);
 }
 
 int ttf_font_open_mem(uint8_t* data, size_t len, const char* label) {
@@ -2503,10 +2674,7 @@ int ttf_font_open_mem(uint8_t* data, size_t len, const char* label) {
     return slot;
 }
 
-// 系统字体永远住在 0 号槽。这两个入口把游标借过去再还回来，免得设置页换系统字体
-// 时踩掉正在用的内嵌槽。
-// The system face always lives in slot 0. These entries lend the cursor and restore it,
-// so reloading the system face never clobbers a live embedded slot.
+// Loading a base face leaves any embedded slots intact.
 static esp_err_t open_builtin_here(void) {
     unload_here();
     if (!ensure_work()) return ESP_ERR_NO_MEM;
@@ -2556,8 +2724,9 @@ static esp_err_t open_path_here(const char* path) {
 }
 
 esp_err_t ttf_font_open_builtin(void) {
+    ++s_raster_revision;
     ttf_font_slots_init();
-    int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
+    int keep = slot_lend(s_base_slot);
     esp_err_t err = open_builtin_here();
     s_cur_index = keep;
     s_cur = &s_slots[keep];
@@ -2565,8 +2734,9 @@ esp_err_t ttf_font_open_builtin(void) {
 }
 
 esp_err_t ttf_font_open(const char* path) {
+    ++s_raster_revision;
     ttf_font_slots_init();
-    int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
+    int keep = slot_lend(s_base_slot);
     esp_err_t err = open_path_here(path);
     s_cur_index = keep;
     s_cur = &s_slots[keep];
@@ -2577,12 +2747,18 @@ esp_err_t ttf_font_open(const char* path) {
 bool ttf_font_draw_with_path(const char *path, ttf_face_draw_fn draw, void *context) {
     if (!path || !draw) return false;
     ttf_font_slots_init();
-    int slot = TTF_FONT_SLOT_SYSTEM;
+    int slot = s_base_slot;
     const bool borrowed = !ttf_font_ready() || strcmp(path, ttf_font_path());
     if (borrowed) {
-        for (slot = TTF_FONT_SLOT_SYSTEM + 1; slot < TTF_FONT_SLOTS; ++slot)
-            if (!s_slots[slot].f_used) break;
-        if (slot == TTF_FONT_SLOTS) return false;
+        // The reader can borrow the inactive UI slot even if the EPUB uses every embedded face slot.
+        if (s_base_slot != PICO_UI_FONT_SLOT &&
+            !s_slots[PICO_UI_FONT_SLOT].f_ready && !s_slots[PICO_UI_FONT_SLOT].f_used) {
+            slot = PICO_UI_FONT_SLOT;
+        } else {
+            for (slot = TTF_FONT_SLOT_SYSTEM + 1; slot < TTF_FONT_SLOTS; ++slot)
+                if (!s_slots[slot].f_used) break;
+            if (slot == TTF_FONT_SLOTS) return false;
+        }
     }
     const int saved_weight = s_slots[slot].f_weight;
     const int keep = slot_lend(slot);
@@ -2595,9 +2771,15 @@ bool ttf_font_draw_with_path(const char *path, ttf_face_draw_fn draw, void *cont
         unload_here();
         s_cur->f_used = true;
         s_cur->f_preview = true;
-        s_cur->f_weight = s_slots[TTF_FONT_SLOT_SYSTEM].f_weight;
-        font_fd = open_font_file(path);
-        ok = font_fd >= 0 && ensure_work() && load_opened_font() == ESP_OK;
+        s_cur->f_weight = s_slots[s_base_slot].f_weight;
+        if (ttf_font_path_is_builtin(path)) {
+            font_mem = builtin_ttf_start;
+            font_mem_len = (uint32_t)(builtin_ttf_end - builtin_ttf_start);
+            strlcpy(font_path, TTF_FONT_BUILTIN, sizeof(font_path));
+        } else {
+            font_fd = open_font_file(path);
+        }
+        ok = (font_mem || font_fd >= 0) && ensure_work() && load_opened_font() == ESP_OK;
     }
     if (ok) ok = draw(context);
     if (borrowed) {
@@ -2614,10 +2796,18 @@ bool ttf_font_draw_with_path(const char *path, ttf_face_draw_fn draw, void *cont
     return ok;
 }
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+esp_err_t ttf_font_convert_system(const char *source, const char *destination, size_t limit) {
+    return pico_mfpk_install(source, destination, limit);
+}
+#else
+#include "ttf_system_copy.inc"
+#endif
+
 esp_err_t ttf_font_init(void) {
     ttf_font_slots_init();
     if (ttf_font_ready()) return ESP_OK;
-    const char* path = app_settings_font_path();
+    const char* path = s_base_slot == PICO_UI_FONT_SLOT ? app_settings_system_font_path() : app_settings_font_path();
     if (ttf_font_path_is_builtin(path)) {
         return ttf_font_open_builtin();
     }
@@ -2652,6 +2842,50 @@ void ttf_measure_line_px(
     if (above != NULL) *above = max_above;
     if (below != NULL) *below = max_below;
 }
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+int ttf_layout_measure_stroke(int stroke) {
+    const int old = s_stroke_adjust;
+    s_stroke_adjust = stroke;
+    return old;
+}
+
+void ttf_measure_layout_line_px(int pixel_height, const char *text, int *above, int *below) {
+    int max_above = 0, max_below = 0;
+    if (font_ready && text) {
+        pixel_height = clamp_px(pixel_height);
+        const char *cursor = text;
+        while (*cursor) {
+            run_apply((size_t)(cursor - text));
+            const uint32_t cp = decode_utf8(&cursor);
+            const unsigned bucket = ((cp * UINT32_C(2654435761) >> 23) ^ (unsigned)pixel_height)
+                                    & (TTF_LAYOUT_BOUNDS_BUCKETS - 1u);
+            ttf_layout_bounds_t *bounds = &s_layout_bounds[s_cur_index][bucket];
+            if (bounds->codepoint != cp || bounds->px != pixel_height ||
+                bounds->weight != current_weight || bounds->stroke != s_stroke_adjust) {
+                int top, bottom;
+                const glyph_entry_t *raster = cache_lookup(cp, pixel_height);
+                if (raster) {
+                    top = raster->top;
+                    bottom = raster->height - raster->top;
+                } else {
+                    glyph_shape_t shape;
+                    uint8_t extra[UI_HANZI_AA_RECORD];
+                    if (!glyph_shape(cp, pixel_height, &shape, extra)) continue;
+                    const int pad = shape.width && shape.height ? glyph_stroke_padding() : 0;
+                    top = pad - shape.y;
+                    bottom = shape.y + shape.height + pad;
+                }
+                *bounds = (ttf_layout_bounds_t){cp, top, bottom, current_weight, pixel_height, s_stroke_adjust};
+            }
+            if (bounds->top > max_above) max_above = bounds->top;
+            if (bounds->bottom > max_below) max_below = bounds->bottom;
+        }
+    }
+    if (above) *above = max_above;
+    if (below) *below = max_below;
+}
+#endif
 
 int ttf_text_width_px(int pixel_height, const char* text) {
     if (!font_ready || text == NULL) return 0;
@@ -2724,6 +2958,12 @@ static void blit_upright(uint8_t* framebuffer, int pen_x, int baseline,
         for (int gx = 0; gx < glyph->width; gx++) {
             uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
             if (alpha == 0) continue;
+#ifdef ESP_PLATFORM
+            if (bg == TTF_FRAMEBUFFER_BG) {
+                ui_blend_pixel(pen_x + glyph->left + gx, yy, fg << 4, s_cover[alpha], framebuffer);
+                continue;
+            }
+#endif
             epd_draw_pixel(pen_x + glyph->left + gx, yy, mix_ink_aa(alpha, fg, bg, antialias) << 4, framebuffer);
         }
     }
@@ -2763,6 +3003,13 @@ void ttf_draw_text_px(
         cursor_x += glyph->advance_x;
     }
 }
+
+#ifdef ESP_PLATFORM
+void ttf_draw_ui_text_px(uint8_t *fb, int x, int y, int px, const char *text,
+                         enum EpdFontFlags align, uint8_t fg) {
+    ttf_draw_text_px(fb, x, y, px, text, align, fg, TTF_FRAMEBUFFER_BG);
+}
+#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options

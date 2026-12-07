@@ -5,6 +5,8 @@
  * 冻结：禁止覆盖当前槽；离页或锁屏先等待任务结束。/ Frozen: never overwrite the running slot; join before leaving or locking.
  * 用户修订：分段擦除并串行化闪存与屏幕推送，启动前检查连续内存，低内存安全失败。
  * User revision: erase incrementally and serialize flash with display output; require memory headroom and fail safely on shortage.
+ * 用户2026-11-26：主源kiikoread和备用MindReset分别点选，检查和下载沿用所选来源及该版本渠道。
+ * User2026-11-26: select primary kiikoread or backup MindReset explicitly and use the selected source and version channel for checking and downloading.
  */
 #include "ota_online.h"
 #include "esp_app_desc.h"
@@ -27,6 +29,8 @@
 #include <time.h>
 
 static SemaphoreHandle_t s_mutex, s_done, s_flash_display;
+static StaticSemaphore_t s_flash_display_storage;
+static portMUX_TYPE s_flash_display_init = portMUX_INITIALIZER_UNLOCKED;
 static pico_update_status_t *s_status;
 static atomic_bool s_cancel;
 static bool s_joinable, s_download;
@@ -36,10 +40,12 @@ static bool initialize(void) {
     if (!s_status) s_status = heap_caps_calloc(1, sizeof(*s_status), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_mutex) s_mutex = xSemaphoreCreateMutex();
     if (!s_done) s_done = xSemaphoreCreateBinary();
-    if (!s_flash_display) s_flash_display = xSemaphoreCreateRecursiveMutex();
-    return s_status && s_mutex && s_done && s_flash_display;
+    return s_status && s_mutex && s_done;
 }
 bool pico_online_display_begin(void) {
+    portENTER_CRITICAL(&s_flash_display_init);
+    if (!s_flash_display) s_flash_display = xSemaphoreCreateRecursiveMutexStatic(&s_flash_display_storage);
+    portEXIT_CRITICAL(&s_flash_display_init);
     return s_flash_display && xSemaphoreTakeRecursive(s_flash_display, portMAX_DELAY) == pdTRUE;
 }
 void pico_online_display_end(bool held) {
@@ -138,6 +144,9 @@ static bool online(bool *owned) {
 typedef struct {
     uint32_t start, end, size;
     bool valid;
+    unsigned range_headers, location_headers;
+    char *location;
+    bool invalid_location;
 } download_range_t;
 static esp_err_t range_header(esp_http_client_event_t *event) {
     download_range_t *range = event->user_data;
@@ -145,30 +154,47 @@ static esp_err_t range_header(esp_http_client_event_t *event) {
         return ESP_OK;
     if (!strcasecmp(event->header_key, "Content-Range")) {
         unsigned long start, end, size; char tail;
-        range->valid = strnlen(event->header_value, 96) < 96 &&
+        range->valid = ++range->range_headers == 1 && strnlen(event->header_value, 96) < 96 &&
             sscanf(event->header_value, "bytes %lu-%lu/%lu%c", &start, &end, &size, &tail) == 3 &&
             start <= end && end < size && size <= UINT32_MAX;
         if (range->valid) { range->start = start; range->end = end; range->size = size; }
     }
+    if (range->location && !strcasecmp(event->header_key, "Location")) {
+        size_t n = strnlen(event->header_value, PICO_MINDRESET_CDN_URL_MAX);
+        if (++range->location_headers != 1 || n >= PICO_MINDRESET_CDN_URL_MAX)
+            range->invalid_location = true;
+        else memcpy(range->location, event->header_value, n + 1);
+    }
     return ESP_OK;
 }
-static esp_http_client_handle_t open_http_range(const char *url, uint32_t offset,
-        download_range_t *range, int *status, int64_t *length) {
-    if (range) memset(range, 0, sizeof(*range));
+static esp_http_client_handle_t open_request(const char *url, const char *body, uint32_t offset,
+        download_range_t *range, char *location, int *status, int64_t *length) {
+    if (range) { memset(range, 0, sizeof(*range)); range->location = location; }
     esp_http_client_config_t cfg = {.url = url, .timeout_ms = 15000, .buffer_size = 2048,
         .buffer_size_tx = 1024, .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true, .keep_alive_enable = true,
         .event_handler = range_header, .user_data = range};
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return NULL;
-    esp_http_client_set_header(client, "User-Agent", PICO_OTA_CAPABILITY);
-    esp_http_client_set_header(client, "Accept-Encoding", "identity");
-    esp_http_client_set_header(client, "Cache-Control", "no-cache");
+    if (esp_http_client_set_method(client, body ? HTTP_METHOD_POST : HTTP_METHOD_GET) != ESP_OK ||
+        esp_http_client_set_header(client, "User-Agent", PICO_OTA_CAPABILITY) != ESP_OK ||
+        esp_http_client_set_header(client, "Accept-Encoding", "identity") != ESP_OK ||
+        esp_http_client_set_header(client, "Cache-Control", "no-cache") != ESP_OK) goto fail;
+    size_t body_size = body ? strnlen(body, 512) : 0;
+    if (body_size >= 512 || (body && esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK))
+        goto fail;
     if (offset) {
         char value[48]; snprintf(value, sizeof(value), "bytes=%lu-", (unsigned long)offset);
         if (esp_http_client_set_header(client, "Range", value) != ESP_OK) goto fail;
     }
-    if (esp_http_client_open(client, 0) != ESP_OK || atomic_load(&s_cancel)) goto fail;
+    if (esp_http_client_open(client, (int)body_size) != ESP_OK || atomic_load(&s_cancel)) goto fail;
+    int64_t write_deadline = esp_timer_get_time() + 15000000;
+    for (size_t written = 0; written < body_size;) {
+        if (esp_timer_get_time() >= write_deadline) goto fail;
+        int n = esp_http_client_write(client, body + written, (int)(body_size - written));
+        if (n <= 0 || (size_t)n > body_size - written || atomic_load(&s_cancel)) goto fail;
+        written += (size_t)n;
+    }
     *length = esp_http_client_fetch_headers(client);
     if (*length < 0 || atomic_load(&s_cancel)) goto fail;
     *status = esp_http_client_get_status_code(client);
@@ -178,8 +204,29 @@ fail:
     esp_http_client_cleanup(client);
     return NULL;
 }
-static esp_http_client_handle_t open_http(const char *url, int *status, int64_t *length) {
-    return open_http_range(url, 0, NULL, status, length);
+// 每次初始下载和续传均重新获取签名地址；不缓存短期链接，不向CDN发送组织凭据。
+// Resolve a fresh signed URL for every initial/resumed request; never cache it or send organization credentials.
+static esp_http_client_handle_t open_http_range(const char *url, uint32_t offset,
+        download_range_t *range, int *status, int64_t *length) {
+    if (atomic_load(&s_cancel)) return NULL;
+    if (pico_github_url_valid(url)) return open_request(url, NULL, offset, range, NULL, status, length);
+    if (!pico_mindreset_url_valid(url)) return NULL;
+    char *signed_url = heap_caps_calloc(PICO_MINDRESET_CDN_URL_MAX, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!signed_url) return NULL;
+    download_range_t redirect;
+    esp_http_client_handle_t grant = open_request(url, NULL, 0, &redirect, signed_url, status, length);
+    bool received_grant = grant != NULL;
+    if (grant) esp_http_client_cleanup(grant);
+    bool valid = received_grant && *status == 302 && redirect.location_headers == 1 &&
+        !redirect.invalid_location && pico_mindreset_cdn_url_valid(signed_url) && !atomic_load(&s_cancel);
+    esp_http_client_handle_t client = valid ? open_request(signed_url, NULL, offset, range, NULL, status, length) : NULL;
+    heap_caps_free(signed_url);
+    // 过期签名和临时服务错误回到外层有界重试，重试时再次申请新签名。
+    // Expired signatures and temporary errors use the outer bounded retry, obtaining another fresh URL.
+    if (client && (*status == 403 || *status == 410 || *status == 408 || *status == 429 || *status >= 500)) {
+        esp_http_client_cleanup(client); client = NULL;
+    }
+    return client;
 }
 // 复用连接管理器等待短暂断网恢复，允许取消，不重启整个无线服务。
 // Wait for the connection manager to recover a short outage, with cancellation and no radio restart.
@@ -208,25 +255,42 @@ static int read_chunk(esp_http_client_handle_t client, uint8_t *buffer, int cap,
     }
     return -1;
 }
-static bool check_feed(void) {
-    char *json = heap_caps_malloc(8193, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    pico_release_t *release = heap_caps_calloc(1, sizeof(*release), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!json || !release) { state(PICO_UPDATE_FAILED, "内存不足，请退出传书后重试"); goto failed; }
-    // GitHub Pages清单优先，官网清单备用；同一缓冲区顺序请求，无并发TLS连接。
-    // Prefer GitHub Pages metadata, falling back to the website with one shared buffer and no concurrent TLS clients.
-    static const char *const feeds[] = {PICO_OTA_FEED_URL, PICO_OTA_FEED_FALLBACK_URL};
-    bool valid = false;
-    for (size_t source = 0; source < sizeof(feeds) / sizeof(feeds[0]) && !atomic_load(&s_cancel); ++source) {
-        char url[192]; snprintf(url, sizeof(url), "%s?t=%lld", feeds[source], (long long)time(NULL));
+// GitHub只使用当前版本对应的清单。/ GitHub uses the feed for the running version's channel.
+static bool github_query(const esp_app_desc_t *running, char *json, pico_release_t *release, bool *need_update) {
+    const char *url=pico_github_feed_url(running->version);
+    if (!url || atomic_load(&s_cancel) || !wait_network()) return false;
+    int code=-1; int64_t length=-1;
+    esp_http_client_handle_t client=open_request(url,NULL,0,NULL,NULL,&code,&length);
+    if (!client) return false;
+    if (code!=200 || length>8192) {esp_http_client_cleanup(client);return false;}
+    size_t received=0; int n=-1; int64_t idle=esp_timer_get_time()+30000000;
+    while (received<8192 && (n=read_chunk(client,(uint8_t*)json+received,(int)(8192-received),&idle))>0) received+=n;
+    bool complete=esp_http_client_is_complete_data_received(client);
+    esp_http_client_cleanup(client);json[received]=0;
+    if (n<0 || !complete || pico_release_parse(json,received,release)!=ESP_OK ||
+        !pico_ota_same_channel(release->version,running->version) ||
+        pico_version_compare(running->version,release->minimum_base_version)<0) return false;
+    *need_update=pico_version_compare(release->version,running->version)>0;
+    return true;
+}
+
+static bool mindreset_query(const esp_app_desc_t *running, char *json, pico_release_t *release, bool *need_update) {
+    char body[384];
+    if (pico_mindreset_query_body(running->version, body, sizeof(body)) != ESP_OK) return false;
+    for (unsigned attempt = 0; attempt < 2 && !atomic_load(&s_cancel); ++attempt) {
         int code = -1; int64_t length = -1;
         esp_http_client_handle_t client = NULL;
-        for (int i = 0; i < 2 && !atomic_load(&s_cancel); ++i) {
-            if (wait_network()) client = open_http(url, &code, &length);
-            if (client) break;
-            vTaskDelay(pdMS_TO_TICKS(250));
+        if (wait_network()) client = open_request(PICO_MINDRESET_QUERY_URL, body, 0, NULL, NULL, &code, &length);
+        if (!client) { vTaskDelay(pdMS_TO_TICKS(250)); continue; }
+        if (code == 404) {
+            esp_http_client_cleanup(client);
+            break;
         }
-        if (!client) continue;
-        if (code != 200 || length > 8192) { esp_http_client_cleanup(client); continue; }
+        if (code != 200 || length > 8192) {
+            esp_http_client_cleanup(client);
+            if (code == 429 || code >= 500) vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
         size_t received = 0;
         int64_t idle = esp_timer_get_time() + 30000000;
         int n = -1;
@@ -235,19 +299,34 @@ static bool check_feed(void) {
         bool complete = esp_http_client_is_complete_data_received(client);
         esp_http_client_cleanup(client);
         json[received] = 0;
-        if (n >= 0 && complete && pico_release_parse(json, received, release) == ESP_OK) { valid = true; break; }
+        if (n >= 0 && complete && pico_mindreset_parse(json, received, running->version, release, need_update) == ESP_OK)
+            return true;
     }
-    if (!valid) { state(PICO_UPDATE_FAILED, "更新服务器连接失败或清单无效，请稍后重试"); goto failed; }
+    return false;
+}
+
+static bool check_feed(pico_update_source_t source) {
+    char *json = heap_caps_malloc(8193, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    pico_release_t *release = heap_caps_calloc(1, sizeof(*release), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!json || !release) { state(PICO_UPDATE_FAILED, "内存不足，请退出传书后重试"); goto failed; }
     const esp_app_desc_t *running = esp_app_get_description();
-    if (strcmp(release->project, running->project_name) || !layout_valid() ||
-        pico_version_compare(running->version, release->minimum_base_version) < 0) {
+    if (strcmp(running->project_name, PICO_OTA_PROJECT) || !layout_valid() ||
+        !pico_mindreset_channel(running->version)) {
         state(PICO_UPDATE_FAILED, "基础包不兼容，请先通过官网完整刷机"); goto failed;
+    }
+    bool need_update = false;
+    bool valid = source == PICO_UPDATE_SOURCE_GITHUB
+        ? github_query(running, json, release, &need_update)
+        : mindreset_query(running, json, release, &need_update);
+    if (!valid) { state(PICO_UPDATE_FAILED, "更新源连接失败或信息无效，请稍后重试"); goto failed; }
+    if (need_update && !release->size) {
+        state(PICO_UPDATE_FAILED, "此版本未提供 OTA 升级包"); goto failed;
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     memcpy(&s_status->release, release, sizeof(*release));
     xSemaphoreGive(s_mutex);
-    state(pico_version_compare(release->version, running->version) > 0 ? PICO_UPDATE_AVAILABLE : PICO_UPDATE_LATEST,
-          pico_version_compare(release->version, running->version) > 0 ? "发现新版本，可下载安装" : "当前已是最新版本");
+    state(need_update ? PICO_UPDATE_AVAILABLE : PICO_UPDATE_LATEST,
+          need_update ? "发现新版本，可下载安装" : "当前已是最新版本");
     heap_caps_free(json); heap_caps_free(release);
     return true;
 failed:
@@ -268,7 +347,15 @@ static bool download(void) {
     uint8_t *buffer = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     uint8_t *header = heap_caps_malloc(288, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!release || !buffer || !header) { state(PICO_UPDATE_FAILED, "内存不足，无法下载升级包"); goto failed; }
-    xSemaphoreTake(s_mutex, portMAX_DELAY); *release = s_status->release; xSemaphoreGive(s_mutex);
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *release = s_status->release;
+    pico_update_source_t source = s_status->source;
+    xSemaphoreGive(s_mutex);
+    bool source_matches = source == PICO_UPDATE_SOURCE_GITHUB ? pico_github_url_valid(release->url)
+        : source == PICO_UPDATE_SOURCE_MINDRESET && pico_mindreset_url_valid(release->url);
+    if (!source_matches) {
+        state(PICO_UPDATE_FAILED, "更新源连接失败或信息无效，请稍后重试"); goto failed;
+    }
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
     if (!layout_valid() || !target || target == esp_ota_get_running_partition() || release->size > target->size) {
         state(PICO_UPDATE_FAILED, "基础包不兼容，请通过官网完整刷机"); goto failed;
@@ -290,7 +377,8 @@ static bool download(void) {
         if (!client) {
             if (wait_network()) client = open_http_range(release->url, total, &range, &code, &length);
             if (!client) {
-                if (atomic_load(&s_cancel) || retries++ >= 3) { error = ESP_FAIL; break; }
+                if (atomic_load(&s_cancel)) { error=ESP_FAIL;break; }
+                if (retries++ >= 3) { error = ESP_FAIL; break; }
                 vTaskDelay(pdMS_TO_TICKS(250 * retries)); continue;
             }
             // 续传必须严格匹配起点与全文件长度；最终仍验证整本镜像的 SHA256。
@@ -308,7 +396,8 @@ static bool download(void) {
             esp_http_client_cleanup(client); client = NULL;
             if (n == 0 && complete && total == release->size) break;
             complete = false;
-            if (total >= release->size || atomic_load(&s_cancel) || retries++ >= 3) { error = ESP_FAIL; break; }
+            if (total >= release->size || atomic_load(&s_cancel)) {error=ESP_FAIL;break;}
+            if (retries++ >= 3) { error = ESP_FAIL; break; }
             vTaskDelay(pdMS_TO_TICKS(250 * retries));
             continue;
         }
@@ -369,7 +458,13 @@ static void worker(void *unused) {
         restore_ps = esp_wifi_get_ps(&previous_ps) == ESP_OK && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
         if (!memory_available(32768, 8192, 262144))
             state(PICO_UPDATE_FAILED, "内存不足，请退出传书后重试");
-        else if (s_download) (void)download(); else (void)check_feed();
+        else if (s_download) (void)download();
+        else {
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            pico_update_source_t source = s_status->source;
+            xSemaphoreGive(s_mutex);
+            (void)check_feed(source);
+        }
     }
     if (restore_ps) (void)esp_wifi_set_ps(previous_ps);
     if (owned) read_pico_transfer_stop();
@@ -378,7 +473,7 @@ static void worker(void *unused) {
     xSemaphoreGive(s_done);
     vTaskDelete(NULL);
 }
-static esp_err_t start(bool downloading) {
+static esp_err_t start(bool downloading, pico_update_source_t source) {
     if (!initialize()) return ESP_ERR_NO_MEM;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool busy = s_status->busy;
@@ -386,6 +481,12 @@ static esp_err_t start(bool downloading) {
     xSemaphoreGive(s_mutex);
     if (busy || (downloading && !available)) return ESP_ERR_INVALID_STATE;
     if (s_joinable) { xSemaphoreTake(s_done, portMAX_DELAY); s_joinable = false; }
+    if (!downloading) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_status->source = source;
+        memset(&s_status->release, 0, sizeof(s_status->release));
+        xSemaphoreGive(s_mutex);
+    }
     if (!memory_available(49152, 16384, 524288)) {
         state(PICO_UPDATE_FAILED, "内存不足，请退出传书后重试");
         return ESP_ERR_NO_MEM;
@@ -404,8 +505,13 @@ static esp_err_t start(bool downloading) {
     s_joinable = true;
     return ESP_OK;
 }
-esp_err_t pico_online_check(void) { return start(false); }
-esp_err_t pico_online_download(void) { return start(true); }
+esp_err_t pico_online_check(void) { return pico_online_check_source(PICO_UPDATE_SOURCE_GITHUB); }
+esp_err_t pico_online_check_source(pico_update_source_t source) {
+    if (source != PICO_UPDATE_SOURCE_GITHUB && source != PICO_UPDATE_SOURCE_MINDRESET)
+        return ESP_ERR_INVALID_ARG;
+    return start(false, source);
+}
+esp_err_t pico_online_download(void) { return start(true, PICO_UPDATE_SOURCE_NONE); }
 void pico_online_cancel_join(void) {
     if (s_joinable) {
         atomic_store(&s_cancel, true);

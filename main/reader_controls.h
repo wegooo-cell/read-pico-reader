@@ -5,6 +5,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum { READER_EDGE_LEFT, READER_EDGE_RIGHT, READER_EDGE_TOP, READER_EDGE_BOTTOM };
+static inline unsigned reader_edge(uint32_t edges, unsigned side) {
+    return (edges >> (8u * side)) & 255u;
+}
+static inline uint32_t reader_edges_symmetric(unsigned x, unsigned y) {
+    return x * UINT32_C(0x0101) | (y * UINT32_C(0x01010000));
+}
+static inline unsigned reader_edge_limit(unsigned side) {
+    return side < READER_EDGE_TOP ? 160u : 240u;
+}
+
 typedef enum {
     RC_NONE, RC_PREVIOUS, RC_NEXT, RC_TOOLS, RC_FULLSCREEN, RC_CONTENTS,
     RC_BOOKMARK, RC_AUTOTURN, RC_EFFECT, RC_REFRESH, RC_GUIDE,
@@ -41,13 +52,26 @@ static inline bool reader_controls_valid(const reader_controls_config_t *c) {
     return h==reader_controls_checksum(c);
 }
 static inline reader_controls_config_t reader_controls_defaults(bool s31) {
-    reader_controls_config_t c={.version=1,
-        .actions={RC_FULLSCREEN,RC_NONE,RC_CONTENTS,RC_BOOKMARK,RC_TOOLS,RC_AUTOTURN,RC_PREVIOUS,RC_NEXT},
-        .sides={s31?RC_SIDE_BRIGHTNESS:RC_SIDE_OFF,s31?RC_SIDE_WARMTH:RC_SIDE_OFF},.seconds_le={READER_AUTO_MAX_SECONDS,0}};
-    reader_controls_seal(&c);return c;
+    reader_controls_config_t c = {
+        .version = 1,
+        .actions = {
+            [RC_TAP_CENTER] = s31 ? RC_FULLSCREEN : RC_TOOLS,
+            [RC_DOUBLE_CENTER] = RC_NONE,
+            [RC_HOLD] = RC_CONTENTS,
+            [RC_BOTTOM_LEFT] = s31 ? RC_BOOKMARK : RC_TOOLS,
+            [RC_BOTTOM_CENTER] = RC_TOOLS,
+            [RC_BOTTOM_RIGHT] = s31 ? RC_AUTOTURN : RC_TOOLS,
+            [RC_TAP_PREVIOUS] = RC_PREVIOUS,
+            [RC_TAP_NEXT] = RC_NEXT,
+        },
+        .sides = {s31 ? RC_SIDE_BRIGHTNESS : RC_SIDE_OFF, s31 ? RC_SIDE_WARMTH : RC_SIDE_OFF},
+        .seconds_le = {READER_AUTO_MAX_SECONDS, 0},
+    };
+    reader_controls_seal(&c);
+    return c;
 }
 static inline bool reader_controls_action_allowed(unsigned a,bool s31) {
-    return a<RC_ACTION_COUNT && (s31||a<RC_LIGHT||a==RC_TOOLS_TOGGLE);
+    return a<RC_ACTION_COUNT && (s31 || (a!=RC_FULLSCREEN && (a<RC_LIGHT || a==RC_TOOLS_TOGGLE)));
 }
 /// 只读当前机型的设置。/ Read preferences filtered for this board.
 const reader_controls_config_t *app_settings_reader_controls(void);

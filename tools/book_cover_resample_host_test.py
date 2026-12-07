@@ -31,13 +31,26 @@ typedef struct {unsigned x,y,width,height;} book_crop_t;
 '''
 for name in ('luminance','scale_axis'):unit+=fn(name)+'\n'
 unit+='typedef struct {uint16_t at;uint8_t frac;} scale_step_t;\n'
-for name in ('scale_map','scale_next','bilinear4','book_cover_crop'):unit+=fn(name)+'\n'
-unit+='typedef struct {const uint8_t *data;size_t size,pos;FILE *file;} png_input_t;\n'
+for name in ('scale_map','scale_next','bilinear4','book_cover_crop','book_cover_resample_gray'):unit+=fn(name)+'\n'
+unit+='typedef bool (*book_image_read_fn)(void *, uint8_t *, size_t);\n'
+unit+='typedef struct {const uint8_t *data;size_t size,pos;FILE *file;book_image_read_fn read;void *read_context;} png_input_t;\n'
+unit+=(root/'main/book/book_png_interlace.inc').read_text()+'\n'
 for name in ('png_read_mem','png_gray_rows','png_gray_input'):unit+=fn(name)+'\n'
 unit+=r'''
 #undef free
 int main(int argc,char **argv){
  assert(argc==3);
+ const uint8_t fine[]={0,32,64,96,48,80,112,144,96,128,160,192,144,176,208,240};
+ uint8_t resized[8]={0,0,0,0,0xaa,0xaa,0xaa,0xaa};
+ assert(book_cover_resample_gray(fine,4,4,2,2,resized)&&!live);
+ assert(resized[0]==40&&resized[1]==104&&resized[2]==136&&resized[3]==200);
+ for(unsigned i=4;i<8;++i)assert(resized[i]==0xaa);
+ uint8_t identity[16];
+ assert(book_cover_resample_gray(fine,4,4,4,4,identity)&&!memcmp(fine,identity,16)&&!live);
+ assert(book_cover_resample_gray(fine,4,4,4,2,resized)&&!live);
+ assert(!memcmp(resized,fine+4,8));
+ assert(!book_cover_resample_gray(fine,4,4,0,2,resized));
+ for(int i=0;i<2;++i){fail_after=i;assert(!book_cover_resample_gray(fine,4,4,2,2,resized)&&!live);}fail_after=-1;
  for(unsigned src=1;src<90;src++)for(unsigned dst=1;dst<130;dst++)for(unsigned i=0;i<dst;i++){
   int at,f;scale_axis(i,dst,src,&at,&f);assert(at>=0&&(unsigned)at<src&&f>=0&&f<256);
  }

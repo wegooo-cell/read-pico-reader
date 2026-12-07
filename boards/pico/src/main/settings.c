@@ -54,9 +54,13 @@
 #define NVS_KEY_PIN_LOCK_AT "pin_lck_at"
 #define NVS_KEY_HOME_FULL "home_full"
 #define NVS_KEY_CLOCK_12H "clk12"
-#define NVS_KEY_LOW_GHOST "lowghost"
-#define NVS_KEY_LOW_GHOST_RESTORE "lgmig2"
+#define NVS_KEY_NAV_STYLE "nav_style"
 #define NVS_KEY_HOME_COMPONENT "home_widget"
+#define NVS_KEY_SOUND_FEEDBACK "sound_feedback"
+#define NVS_KEY_BATTERY_PERCENT "battery_percent"
+#define NVS_KEY_HOME_WIDGET_MODE "home_wg_v2"
+#define NVS_KEY_HOME_WEATHER_CITY "home_w_city"
+#define NVS_KEY_HOME_WEATHER_LOCATION "home_w_loc"
 #define NVS_KEY_HOME_GOAL "home_goal"
 #define NVS_KEY_MAIN_REFRESH "main_mode"
 #define NVS_KEY_AUTO_LOCK "idle_lock"
@@ -68,6 +72,7 @@
 #define NVS_KEY_SYS_SIZE "sys_size"
 #define NVS_KEY_SYS_CONTRAST "sys_contrast"
 #define NVS_KEY_LOCK_STYLE "lock_ui"
+#define NVS_KEY_READER_LOCK_STYLE "rd_lock_ui"
 #define NVS_KEY_WALLPAPER "wallpaper"
 #define NVS_KEY_BOOKMARK "lock_png"
 #define NVS_KEY_WAKE "lwake"
@@ -91,6 +96,7 @@
 #define NVS_KEY_READER_KEYS_V2 "rd_keys_v2"
 #define NVS_KEY_VERTICAL_TURN "rd_vertical"
 #define NVS_KEY_BLE_TURNER "ble_turn"
+#define NVS_KEY_BLE_REVERSE "ble_reverse"
 #define NVS_KEY_SHELF_RECENT "shelf_recent"
 #define NVS_KEY_BOOK_LINE "bk_line"
 #define NVS_KEY_BOOK_LINE_FULL "bk_line_full"
@@ -98,6 +104,7 @@
 #define NVS_KEY_BOOK_PARA "bk_para"
 #define NVS_KEY_BOOK_MARGIN "bk_margin"
 #define NVS_KEY_BOOK_MARGIN_Y "bk_margin_y"
+#define NVS_KEY_BOOK_EDGES "bk_edges"
 #define NVS_KEY_BOOK_TRACK "bk_track"
 #define NVS_KEY_BOOK_INDENT "bk_indent"
 #define NVS_KEY_BOOK_INDENT_ADJUST "bk_indent_adj"
@@ -120,8 +127,35 @@ static uint8_t s_pin_grace_code_v;  // 0-4 档位码，NVS 存码不存分钟 / 
 static uint32_t s_pin_locked_at;    // 最近一次带密码锁屏的 unix 秒 / last PIN-enabled lock, unix seconds
 static bool s_home_full_refresh = true;
 static bool s_clock_12h;
-static bool s_low_ghost = true;
+static app_nav_style_t s_nav_style = APP_NAV_ROUNDED;
 static app_home_component_t s_home_component = APP_HOME_MOON;
+enum {
+    HOME_WIDGET_BACKGROUND = 0x80,
+    HOME_WIDGET_ROUND_CLOCK = 0x40,
+    HOME_WIDGET_DOT_CLOCK = 0x20,
+    HOME_WIDGET_DOT_WEATHER = 0x10,
+    HOME_WIDGET_MODE_MASK = 0x0f,
+};
+_Static_assert(APP_HOME_WIDGET_MODE_COUNT <= HOME_WIDGET_MODE_MASK + 1, "home widget mode overlaps option flags");
+static uint8_t s_home_widget_options;
+static bool s_sound_feedback, s_battery_percent;
+static app_weather_location_t s_home_weather_location;
+static uint32_t s_home_weather_revision;
+static const app_weather_location_t s_legacy_weather_cities[] = {
+    { .province = "北京", .city = "北京" }, { .province = "上海", .city = "上海" },
+    { .province = "浙江", .city = "杭州" }, { .province = "广东", .city = "广州" },
+    { .province = "广东", .city = "深圳" }, { .province = "江苏", .city = "南京" },
+    { .province = "四川", .city = "成都" }, { .province = "重庆", .city = "重庆" },
+    { .province = "湖北", .city = "武汉" }, { .province = "陕西", .city = "西安" },
+    { .province = "江苏", .city = "苏州" }, { .province = "福建", .city = "厦门" },
+};
+static bool weather_location_valid(const app_weather_location_t *location) {
+    // 省、区都为空时，同一条记录保存待识别的输入。/ An empty province and county mark a saved unresolved query.
+    return location && location->city[0] && (location->province[0] || !location->county[0]) &&
+        memchr(location->province, 0, sizeof(location->province)) &&
+        memchr(location->city, 0, sizeof(location->city)) &&
+        memchr(location->county, 0, sizeof(location->county));
+}
 static uint8_t s_home_goal_minutes = 30;
 static app_main_refresh_mode_t s_main_refresh;
 static char s_device_name[64] = "kiikoread";
@@ -130,8 +164,45 @@ static char s_status_signature[96];
 static char s_font[FONT_PATH_MAX];
 static char s_system_font[FONT_PATH_MAX];
 static uint8_t s_system_size = 120;
-static uint8_t s_system_contrast = 100;
-static uint8_t s_lock_style;
+
+typedef struct {
+    uint8_t source;
+    char wallpaper[288];
+} lock_art_setting_t;
+
+// Retain the NVS layout from the fixed-cover firmware for upgrades and downgrades.
+typedef struct {
+    lock_art_setting_t setting;
+    char legacy_book_path[288];
+} lock_art_record_t;
+static lock_art_setting_t s_lock_art[2];
+static const char *const s_lock_art_keys[] = {"lck_press", "lck_rings"};
+
+static bool valid_lock_style(uint8_t style) {
+    return style <= APP_LOCK_COLLAGE || style == APP_LOCK_PRESS || style == APP_LOCK_RINGS;
+}
+
+static bool valid_lock_art_path(const char *path) {
+    return path && !strncmp(path, "/sdcard/", 8) && path[8] && !strstr(path, "/../");
+}
+
+static void load_lock_art(nvs_handle_t h) {
+    for (unsigned i = 0; i < sizeof(s_lock_art) / sizeof(*s_lock_art); ++i) {
+        lock_art_record_t record;
+        size_t size = sizeof(record);
+        if (nvs_get_blob(h, s_lock_art_keys[i], &record, &size) != ESP_OK || size != sizeof(record) ||
+            record.setting.source > APP_LOCK_ART_BOOK) {
+            s_lock_art[i] = (lock_art_setting_t){0};
+            continue;
+        }
+        lock_art_setting_t *entry = &record.setting;
+        if (!memchr(entry->wallpaper, 0, sizeof(entry->wallpaper)) || !valid_lock_art_path(entry->wallpaper))
+            entry->wallpaper[0] = 0;
+        s_lock_art[i] = *entry;
+    }
+}
+
+static uint8_t s_lock_style, s_reader_lock_style;
 static char s_wallpaper[288];
 static char s_bookmark[288];
 static uint8_t s_last_wake;
@@ -148,9 +219,20 @@ static int s_book_line = 130;
 static int s_book_para = 50;
 static uint8_t s_book_margin = 24;
 static uint8_t s_book_margin_y;
+static uint32_t s_book_edges = 0x1818;
+
+static bool reader_edges_valid(uint32_t edges) {
+    for (unsigned side = 0; side < 4; ++side)
+        if (reader_edge(edges, side) > reader_edge_limit(side)) return false;
+    return true;
+}
+static uint8_t edge_pair_projection(uint32_t edges, unsigned side) {
+    unsigned half = (reader_edge(edges, side) + reader_edge(edges, side + 1)) / 2;
+    return half > 48 ? 48 : (uint8_t)half;
+}
 static bool s_reader_power_turn;
-static bool s_reader_immersive;
-static bool s_reader_default_fullscreen;
+static bool s_reader_immersive = true;
+static bool s_reader_default_fullscreen = true;
 static bool s_reader_equal_margins;
 static bool s_reader_hide_images;
 static bool s_reader_hold_refresh;
@@ -158,7 +240,7 @@ static const char *s_reader_key_names[] = {"rd_key_l", "rd_key_m", "rd_key_r"};
 static uint8_t s_reader_hold_action = APP_READER_KEY_HOME;
 static uint8_t s_reader_keys[3] = {APP_READER_KEY_PREV, APP_READER_KEY_TOOLS, APP_READER_KEY_NEXT};
 static bool s_reader_vertical_turn;
-static bool s_ble_turner;
+static bool s_ble_turner, s_ble_reverse;
 static bool s_shelf_recent_sort;
 static uint8_t s_shelf_order;
 // 书内自带字体默认开启：多数带字体的书排版就是靠它才对得上版。
@@ -230,7 +312,16 @@ static void migrate_reader_full_off(nvs_handle_t read) {
 }
 
 void app_settings_init(void) {
-    s_reader_controls_loaded=false;s_shelf_badges=true;s_shelf_covers=true;
+    s_sound_feedback = true;
+    s_battery_percent = false;
+    s_home_widget_options = APP_HOME_WIDGET_CLOCK | HOME_WIDGET_BACKGROUND | HOME_WIDGET_DOT_CLOCK;
+    s_reader_immersive = s_reader_default_fullscreen = true;
+    s_staged_shutdown = true;
+    s_lock_style = s_reader_lock_style = APP_LOCK_TICKET;
+    memset(s_lock_art, 0, sizeof(s_lock_art));
+    s_home_weather_location = (app_weather_location_t){0};
+    s_home_weather_revision = 0;
+    s_reader_controls_loaded=false;s_shelf_badges=true;
     s_book_heading_style = BOOK_HEADING_DEFAULT_STYLE;
     s_book_heading_align = BOOK_HEADING_DEFAULT_ALIGN;
     s_book_heading_size = APP_BOOK_HEADING_SIZE_DEFAULT;
@@ -239,6 +330,7 @@ void app_settings_init(void) {
     s_home_full_refresh = true;
     s_home_component = APP_HOME_MOON;
     s_shelf_style = 6;
+    s_nav_style = APP_NAV_ROUNDED;
     esp_err_t err = nvs_flash_init();
     // 设置分区异常时保留原数据供恢复，绝不因空间不足自动擦除用户资料。
     // Preserve settings on NVS errors; a full partition must never silently erase profile data.
@@ -247,6 +339,9 @@ void app_settings_init(void) {
         return;
     }
 
+#ifdef ESP_PLATFORM
+    (void)app_settings_restore_recover();
+#endif
     app_setup_init();
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
@@ -273,24 +368,31 @@ void app_settings_init(void) {
     raw = 0;
     if (nvs_get_u8(h, NVS_KEY_CLOCK_12H, &raw) == ESP_OK) s_clock_12h = raw != 0;
     raw = 0;
-    if (nvs_get_u8(h, NVS_KEY_LOW_GHOST, &raw) == ESP_OK) s_low_ghost = raw != 0;
-    // 实验版的“默认关闭”迁移可能把 lowghost 写成了 0；本版一次性恢复为开，之后按用户开关。
-    // The experiment's default-off migration may have stored 0; restore it once here, then follow
-    // the user's switch.
-    uint8_t low_restore = 0;
-    if (nvs_get_u8(h, NVS_KEY_LOW_GHOST_RESTORE, &low_restore) != ESP_OK) {
-        s_low_ghost = true;
-        nvs_put_u8(NVS_KEY_LOW_GHOST, 1);
-        nvs_put_u8(NVS_KEY_LOW_GHOST_RESTORE, 1);
-    }
+    if (nvs_get_u8(h, NVS_KEY_NAV_STYLE, &raw) == ESP_OK && raw < APP_NAV_STYLE_COUNT) s_nav_style = (app_nav_style_t)raw;
     raw = 0;
     s_home_component = nvs_get_u8(h, NVS_KEY_HOME_COMPONENT, &raw) == ESP_OK && raw < APP_HOME_COMPONENT_COUNT
         ? (raw == 3 ? APP_HOME_CLOCK : (app_home_component_t)raw) : APP_HOME_MOON;
+    if (s_home_component == APP_HOME_FOLDER) s_home_widget_options = APP_HOME_WIDGET_COVER;
+    if (nvs_get_u8(h, NVS_KEY_SOUND_FEEDBACK, &raw) == ESP_OK && raw <= 1) s_sound_feedback = raw == 1;
+    if (nvs_get_u8(h, NVS_KEY_BATTERY_PERCENT, &raw) == ESP_OK) s_battery_percent = raw == 1;
+    if (nvs_get_u8(h, NVS_KEY_HOME_WIDGET_MODE, &raw) == ESP_OK &&
+        (raw & HOME_WIDGET_MODE_MASK) < APP_HOME_WIDGET_MODE_COUNT)
+        s_home_widget_options = raw;
+    size_t weather_size = sizeof(s_home_weather_location);
+    if (nvs_get_blob(h, NVS_KEY_HOME_WEATHER_LOCATION, &s_home_weather_location, &weather_size) != ESP_OK ||
+        weather_size != sizeof(s_home_weather_location) || !weather_location_valid(&s_home_weather_location)) {
+        s_home_weather_location = (app_weather_location_t){0};
+        uint8_t legacy_city = 0;
+        if (nvs_get_u8(h, NVS_KEY_HOME_WEATHER_CITY, &legacy_city) == ESP_OK && legacy_city > 0 &&
+            legacy_city <= sizeof(s_legacy_weather_cities) / sizeof(s_legacy_weather_cities[0]))
+            s_home_weather_location = s_legacy_weather_cities[legacy_city - 1];
+    }
+    if (s_home_weather_location.city[0]) s_home_weather_revision = 1;
     raw = 30;
     s_home_goal_minutes = nvs_get_u8(h, NVS_KEY_HOME_GOAL, &raw) == ESP_OK && raw >= 5 && raw <= 180 && raw % 5 == 0 ? raw : 30;
     raw = 0;
-    s_main_refresh = nvs_get_u8(h, NVS_KEY_MAIN_REFRESH, &raw) == ESP_OK && raw <= APP_MAIN_REFRESH_WATER
-        ? (app_main_refresh_mode_t)raw : APP_MAIN_REFRESH_NORMAL;
+    s_main_refresh = nvs_get_u8(h, NVS_KEY_MAIN_REFRESH, &raw) == ESP_OK && raw == APP_MAIN_REFRESH_WATER
+        ? APP_MAIN_REFRESH_WATER : APP_MAIN_REFRESH_NORMAL;
     raw = 0;
 
     raw = 0;
@@ -323,13 +425,15 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_SYS_SIZE, &system_size) == ESP_OK &&
         system_size >= 100 && system_size <= 200 && system_size % 10 == 0)
         s_system_size = system_size;
-    uint8_t system_contrast = 100;
-    if (nvs_get_u8(h, NVS_KEY_SYS_CONTRAST, &system_contrast) == ESP_OK &&
-        system_contrast >= 100 && system_contrast <= 140 && system_contrast % 10 == 0)
-        s_system_contrast = system_contrast;
     uint8_t lock_style = 0;
-    if (nvs_get_u8(h, NVS_KEY_LOCK_STYLE, &lock_style) == ESP_OK && lock_style <= 3)
-        s_lock_style = lock_style;
+    if (nvs_get_u8(h, NVS_KEY_LOCK_STYLE, &lock_style) == ESP_OK) {
+        if (valid_lock_style(lock_style)) s_lock_style = lock_style;
+        else if (lock_style == APP_LOCK_PNG_COVER) s_reader_lock_style = APP_LOCK_PNG_COVER;
+    }
+    if (nvs_get_u8(h, NVS_KEY_READER_LOCK_STYLE, &lock_style) == ESP_OK &&
+        (lock_style == APP_LOCK_TICKET || lock_style == APP_LOCK_PNG_COVER))
+        s_reader_lock_style = lock_style;
+    load_lock_art(h);
     size_t wallpaper_len = sizeof(s_wallpaper);
     if (nvs_get_str(h, NVS_KEY_WALLPAPER, s_wallpaper, &wallpaper_len) != ESP_OK ||
         strncmp(s_wallpaper, "/sdcard/", 8)) s_wallpaper[0] = 0;
@@ -361,14 +465,15 @@ void app_settings_init(void) {
         s_reader_full_pages = reader_full_pages;
     migrate_reader_full_off(h);
     uint8_t reader_turn_effect = 0;
-    if (nvs_get_u8(h, NVS_KEY_READER_TURN, &reader_turn_effect) == ESP_OK && reader_turn_effect <= READER_TURN_EFFECT_MAX)
-        s_reader_turn_effect = reader_turn_effect == 2 ? 3 : reader_turn_effect;
+    s_reader_turn_effect = nvs_get_u8(h, NVS_KEY_READER_TURN, &reader_turn_effect) == ESP_OK &&
+        reader_turn_effect <= READER_TURN_EFFECT_MAX ? reader_turn_effect : 0;
     uint8_t power_turn = 0;
     if (nvs_get_u8(h, NVS_KEY_POWER_TURN, &power_turn) == ESP_OK) s_reader_power_turn = power_turn == 1;
     uint8_t immersive = 0;
     if (nvs_get_u8(h, NVS_KEY_IMMERSIVE, &immersive) == ESP_OK) s_reader_immersive = immersive == 1;
     uint8_t default_fullscreen=0;
-    s_reader_default_fullscreen = nvs_get_u8(h,NVS_KEY_DEFAULT_FULLSCREEN,&default_fullscreen)==ESP_OK && default_fullscreen==1;
+    if (nvs_get_u8(h, NVS_KEY_DEFAULT_FULLSCREEN, &default_fullscreen) == ESP_OK)
+        s_reader_default_fullscreen = default_fullscreen == 1;
     uint8_t equal_margins=0;
     s_reader_equal_margins=nvs_get_u8(h,NVS_KEY_EQUAL_MARGINS,&equal_margins)==ESP_OK&&equal_margins==1;
     uint8_t hold_refresh = 0;
@@ -391,11 +496,12 @@ void app_settings_init(void) {
     uint8_t hide_images = 0, recent_sort = 0, ble_turner = 0, book_fonts = 1, book_vertical = 0;
     if (nvs_get_u8(h, NVS_KEY_HIDE_IMAGES, &hide_images) == ESP_OK) s_reader_hide_images = hide_images == 1;
     if (nvs_get_u8(h, NVS_KEY_BLE_TURNER, &ble_turner) == ESP_OK) s_ble_turner = ble_turner == 1;
+    uint8_t ble_reverse;
+    s_ble_reverse = nvs_get_u8(h, NVS_KEY_BLE_REVERSE, &ble_reverse) == ESP_OK && ble_reverse == 1;
     s_shelf_order = 0;
     if (nvs_get_u8(h, NVS_KEY_SHELF_RECENT, &recent_sort) == ESP_OK) s_shelf_order = recent_sort < 8 ? recent_sort : 0;
     s_shelf_recent_sort = s_shelf_order == 1 || s_shelf_order == 3;
     uint8_t badges=1;if(nvs_get_u8(h,"shelf_badges",&badges)==ESP_OK&&badges<=1)s_shelf_badges=badges;
-    uint8_t covers=1;if(nvs_get_u8(h,"shelf_covers",&covers)==ESP_OK&&covers<=1)s_shelf_covers=covers;
     if (nvs_get_u8(h, NVS_KEY_BOOK_FONTS, &book_fonts) == ESP_OK) s_book_fonts = book_fonts == 1;
     if (nvs_get_u8(h, NVS_KEY_BOOK_VERTICAL, &book_vertical) == ESP_OK) s_book_vertical = book_vertical == 1;
     s_book_tracking = -APP_BOOK_TRACK_MIN;
@@ -440,6 +546,12 @@ void app_settings_init(void) {
         s_book_margin_y = s_book_vertical ? s_book_margin : 0;
         if (s_book_vertical) s_book_margin = 24;
     }
+    s_book_edges = reader_edges_symmetric(s_book_margin, s_book_margin_y);
+    uint32_t edges;
+    if (nvs_get_u32(h, NVS_KEY_BOOK_EDGES, &edges) == ESP_OK && reader_edges_valid(edges) &&
+        edge_pair_projection(edges, READER_EDGE_LEFT) == s_book_margin &&
+        edge_pair_projection(edges, READER_EDGE_TOP) == s_book_margin_y)
+        s_book_edges = edges;
     uint8_t shelf_style = 6;
     const bool saved_shelf = nvs_get_u8(h, NVS_KEY_SHELF_STYLE, &shelf_style) == ESP_OK && shelf_style >= 1 && shelf_style <= 6;
     if (saved_shelf) s_shelf_style = shelf_style == 3 || shelf_style == 4 ? 2 : shelf_style;
@@ -542,6 +654,26 @@ static esp_err_t home_preference_save(const char *key, uint8_t value) {
     nvs_close(h);
     return err;
 }
+bool app_settings_battery_percent(void) {
+    return s_battery_percent;
+}
+
+bool app_settings_set_battery_percent(bool enabled) {
+    if (enabled == s_battery_percent) return true;
+    if (home_preference_save(NVS_KEY_BATTERY_PERCENT, enabled) != ESP_OK) return false;
+    s_battery_percent = enabled;
+    return true;
+}
+
+bool app_settings_sound_feedback(void) {
+    return s_sound_feedback;
+}
+bool app_settings_set_sound_feedback(bool enabled) {
+    if (enabled == s_sound_feedback) return true;
+    if (home_preference_save(NVS_KEY_SOUND_FEEDBACK, enabled) != ESP_OK) return false;
+    s_sound_feedback = enabled;
+    return true;
+}
 esp_err_t app_settings_set_home_component(app_home_component_t component) {
     if ((unsigned)component >= APP_HOME_COMPONENT_COUNT || component == 3) return ESP_ERR_INVALID_ARG;
     esp_err_t err = home_preference_save(NVS_KEY_HOME_COMPONENT, component);
@@ -556,22 +688,68 @@ esp_err_t app_settings_set_home_goal_minutes(uint8_t minutes) {
 }
 
 bool app_settings_home_full_refresh(void) { return s_home_full_refresh; }
-bool app_settings_clock_12h(void) { return s_clock_12h; }
-bool app_settings_low_ghost(void) { return s_low_ghost; }
-void app_settings_set_low_ghost(bool enabled) {
-    if (enabled == s_low_ghost) return;
-    s_low_ghost = enabled;
-    nvs_put_u8(NVS_KEY_LOW_GHOST, enabled ? 1 : 0);
+app_home_widget_mode_t app_settings_home_widget_mode(void) {
+    return s_home_widget_options & HOME_WIDGET_MODE_MASK;
 }
-void app_settings_set_clock_12h(bool enabled) {
-    if (enabled == s_clock_12h) return;
-    s_clock_12h = enabled;
-    nvs_put_u8(NVS_KEY_CLOCK_12H, enabled ? 1 : 0);
+bool app_settings_home_widget_background(void) {
+    return (s_home_widget_options & HOME_WIDGET_BACKGROUND) != 0;
 }
+home_clock_style_t app_settings_home_compact_clock(void) {
+    if (s_home_widget_options & HOME_WIDGET_DOT_CLOCK) return HOME_CLOCK_DOT;
+    return (s_home_widget_options & HOME_WIDGET_ROUND_CLOCK) ? HOME_CLOCK_ROUND : HOME_CLOCK_FLOWER;
+}
+bool app_settings_home_dot_weather(void) {
+    return (s_home_widget_options & HOME_WIDGET_DOT_WEATHER) != 0;
+}
+const app_weather_location_t *app_settings_home_weather_location(void) { return &s_home_weather_location; }
+uint32_t app_settings_home_weather_revision(void) { return s_home_weather_revision; }
+
+bool app_settings_set_home_widgets(app_home_widget_mode_t mode, bool background, home_clock_style_t compact_clock,
+                                   bool dot_weather) {
+    if ((unsigned)mode >= APP_HOME_WIDGET_MODE_COUNT || (unsigned)compact_clock >= HOME_CLOCK_WIDE) return false;
+    const uint8_t options = mode | (background ? HOME_WIDGET_BACKGROUND : 0) |
+        (compact_clock == HOME_CLOCK_ROUND ? HOME_WIDGET_ROUND_CLOCK : 0) |
+        (compact_clock == HOME_CLOCK_DOT ? HOME_WIDGET_DOT_CLOCK : 0) |
+        (dot_weather ? HOME_WIDGET_DOT_WEATHER : 0);
+    if (options == s_home_widget_options) return true;
+    if (home_preference_save(NVS_KEY_HOME_WIDGET_MODE, options) != ESP_OK) return false;
+    s_home_widget_options = options;
+    return true;
+}
+
+bool app_settings_set_home_weather_location(const app_weather_location_t *location) {
+    if (!weather_location_valid(location)) return false;
+    if (!strcmp(location->province, s_home_weather_location.province) &&
+        !strcmp(location->city, s_home_weather_location.city) &&
+        !strcmp(location->county, s_home_weather_location.county)) return true;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t result = nvs_set_blob(h, NVS_KEY_HOME_WEATHER_LOCATION, location, sizeof(*location));
+    if (result == ESP_OK) result = nvs_commit(h);
+    nvs_close(h);
+    if (result != ESP_OK) return false;
+    s_home_weather_location = *location;
+    if (++s_home_weather_revision == 0) s_home_weather_revision = 1;
+    return true;
+}
+
+bool app_settings_clock_12h(void){return s_clock_12h;}
+void app_settings_set_clock_12h(bool enabled){
+    if(enabled!=s_clock_12h&&shelf_preference_put(NVS_KEY_CLOCK_12H,enabled))s_clock_12h=enabled;
+}
+app_nav_style_t app_settings_nav_style(void) { return s_nav_style; }
+bool app_settings_set_nav_style(app_nav_style_t style) {
+    if ((unsigned)style >= APP_NAV_STYLE_COUNT) return false;
+    if (style == s_nav_style) return true;
+    if (!shelf_preference_put(NVS_KEY_NAV_STYLE, (uint8_t)style)) return false;
+    s_nav_style = style;
+    return true;
+}
+
 app_main_refresh_mode_t app_settings_main_refresh_mode(void) { return s_main_refresh; }
-bool app_settings_main_fast_refresh(void) { return s_main_refresh == APP_MAIN_REFRESH_FAST; }
+bool app_settings_main_fast_refresh(void) { return false; }
 void app_settings_set_main_refresh_mode(app_main_refresh_mode_t mode) {
-    if (mode < APP_MAIN_REFRESH_NORMAL || mode > APP_MAIN_REFRESH_WATER || mode == s_main_refresh) return;
+    if ((mode != APP_MAIN_REFRESH_NORMAL && mode != APP_MAIN_REFRESH_WATER) || mode == s_main_refresh) return;
     s_main_refresh = mode;
     nvs_put_u8(NVS_KEY_MAIN_REFRESH, (uint8_t)mode);
 }
@@ -639,18 +817,65 @@ void app_settings_set_system_font_size(uint8_t percent) {
     nvs_close(h);
     if(err==ESP_OK)s_system_size=percent;
 }
-uint8_t app_settings_system_contrast(void) { return s_system_contrast; }
-void app_settings_set_system_contrast(uint8_t percent) {
-    if (percent < 100 || percent > 140 || percent % 10 || percent == s_system_contrast) return;
-    s_system_contrast = percent;
-    nvs_put_u8(NVS_KEY_SYS_CONTRAST, percent);
-}
+uint8_t app_settings_system_contrast(void) { return 100; }
+void app_settings_set_system_contrast(uint8_t percent) { (void)percent; }
 uint8_t app_settings_lock_style(void) { return s_lock_style; }
+uint8_t app_settings_reader_lock_style(void) { return s_reader_lock_style; }
+
 void app_settings_set_lock_style(uint8_t style) {
-    if (style > 3 || style == s_lock_style) return;
-    s_lock_style = style;
-    nvs_put_u8(NVS_KEY_LOCK_STYLE, style);
+    if (!valid_lock_style(style) || style == s_lock_style) return;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_READER_LOCK_STYLE, s_reader_lock_style);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_LOCK_STYLE, style);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) s_lock_style = style;
 }
+
+bool app_settings_set_reader_lock_style(uint8_t style) {
+    if (style != APP_LOCK_TICKET && style != APP_LOCK_PNG_COVER) return false;
+    if (style == s_reader_lock_style) return true;
+    if (!shelf_preference_put(NVS_KEY_READER_LOCK_STYLE, style)) return false;
+    s_reader_lock_style = style;
+    return true;
+}
+
+app_lock_art_source_t app_settings_lock_art_source(uint8_t style) {
+    if (style != APP_LOCK_PRESS && style != APP_LOCK_RINGS) return APP_LOCK_ART_IMAGE;
+    return (app_lock_art_source_t)s_lock_art[style - APP_LOCK_PRESS].source;
+}
+
+const char *app_settings_lock_art_wallpaper(uint8_t style) {
+    if (style != APP_LOCK_PRESS && style != APP_LOCK_RINGS) return "";
+    return s_lock_art[style - APP_LOCK_PRESS].wallpaper;
+}
+
+bool app_settings_set_lock_art_source(uint8_t style, app_lock_art_source_t source, const char *path) {
+    if ((style != APP_LOCK_PRESS && style != APP_LOCK_RINGS) ||
+        (unsigned)source > APP_LOCK_ART_BOOK) return false;
+    const unsigned index = style - APP_LOCK_PRESS;
+    const lock_art_setting_t *previous = &s_lock_art[index];
+    if (source == APP_LOCK_ART_IMAGE &&
+        (!valid_lock_art_path(path) || strnlen(path, sizeof(previous->wallpaper)) >= sizeof(previous->wallpaper)))
+        return false;
+    if (previous->source == source &&
+        (source == APP_LOCK_ART_BOOK || !strcmp(previous->wallpaper, path))) return true;
+
+    lock_art_record_t record = {.setting = *previous};
+    record.setting.source = source;
+    if (source == APP_LOCK_ART_IMAGE)
+        strlcpy(record.setting.wallpaper, path, sizeof(record.setting.wallpaper));
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t error = nvs_set_blob(h, s_lock_art_keys[index], &record, sizeof(record));
+    if (error == ESP_OK) error = nvs_commit(h);
+    nvs_close(h);
+    if (error != ESP_OK) return false;
+    s_lock_art[index] = record.setting;
+    return true;
+}
+
 const char* app_settings_bookmark_path(void) { return s_bookmark; }
 void app_settings_set_bookmark_path(const char *path) {
     const char *ext=path?strrchr(path,'.'):NULL;
@@ -858,6 +1083,12 @@ void app_settings_set_book_vertical(bool on) {
     if (err == ESP_OK) s_book_vertical = on;
 }
 bool app_settings_ble_turner(void) { return s_ble_turner; }
+bool app_settings_ble_reverse(void) { return s_ble_reverse; }
+void app_settings_set_ble_reverse(bool reverse) {
+    if (s_ble_reverse == reverse) return;
+    s_ble_reverse = reverse;
+    nvs_put_u8(NVS_KEY_BLE_REVERSE, reverse);
+}
 app_reader_key_action_t app_settings_reader_key_action(unsigned key) {
     return key < 3 ? (app_reader_key_action_t)s_reader_keys[key] : APP_READER_KEY_NONE;
 }
@@ -957,20 +1188,12 @@ void app_settings_set_book_indent_adjust(int8_t px) {
 uint8_t app_settings_book_reading_line(void) { return s_book_reading_line; }
 void app_settings_set_book_reading_line(uint8_t style) {
     if (style > 2 || style == s_book_reading_line) return;
-    s_book_reading_line = style;
-    nvs_put_u8(NVS_KEY_BOOK_RULE, style);
+    (void)book_rule_set_format(style, s_book_rule_full);
 }
 bool app_settings_book_reading_line_full(void) { return s_book_rule_full; }
 bool app_settings_set_book_reading_line_full(bool full) {
     if (full == s_book_rule_full) return true;
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_set_u8(h, NVS_KEY_BOOK_RULE_FULL, full ? 1 : 0);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    if (err != ESP_OK) return false;
-    s_book_rule_full = full;
-    return true;
+    return book_rule_set_format(s_book_reading_line, full);
 }
 int8_t app_settings_book_reading_line_offset(void) { return (int8_t)((int)s_book_rule_offset - 4) * 2; }
 void app_settings_set_book_reading_line_offset(int8_t offset_px) {
@@ -1006,16 +1229,30 @@ void app_settings_set_book_paragraph_spacing(int percent) {
     if(percent<BOOK_READER_PARAGRAPH_MIN || percent>BOOK_READER_PARAGRAPH_MAX || percent%BOOK_READER_PARAGRAPH_STEP || s_book_para==percent)return;
     (void)app_settings_try_book_layout(s_book_px,s_book_margin,s_book_line,percent,s_book_margin_y);
 }
+uint32_t app_settings_book_edges(void) { return s_book_edges; }
+
 bool app_settings_try_book_layout(uint8_t px, uint8_t margin, int line, int paragraph, uint8_t margin_y) {
-    if(px<BOOK_READER_PX_MIN || px>BOOK_READER_PX_MAX || margin>48 || margin_y>48 ||
+    if (margin > 48 || margin_y > 48) return false;
+    uint32_t edges = s_book_edges;
+    const uint32_t symmetric = reader_edges_symmetric(margin, margin_y);
+    if (margin != s_book_margin) edges = (edges & 0xffff0000u) | (symmetric & 0xffffu);
+    if (margin_y != s_book_margin_y) edges = (edges & 0xffffu) | (symmetric & 0xffff0000u);
+    return app_settings_try_book_layout_edges(px, line, paragraph, edges);
+}
+
+bool app_settings_try_book_layout_edges(uint8_t px, int line, int paragraph, uint32_t edges) {
+    if(px<BOOK_READER_PX_MIN || px>BOOK_READER_PX_MAX || !reader_edges_valid(edges) ||
        line<BOOK_READER_LINE_MIN || line>BOOK_READER_LINE_MAX ||
        paragraph<BOOK_READER_PARAGRAPH_MIN || paragraph>BOOK_READER_PARAGRAPH_MAX || paragraph%10)return false;
     nvs_handle_t h;
     if(nvs_open(NVS_NS,NVS_READWRITE,&h)!=ESP_OK)return false;
     esp_err_t error=nvs_set_u8(h,NVS_KEY_BOOK_PX,px);
 #define LAYOUT_PUT(key,value) do {if(error==ESP_OK)error=nvs_set_u8(h,key,value);} while(0)
+    uint8_t margin = edge_pair_projection(edges, READER_EDGE_LEFT);
+    uint8_t margin_y = edge_pair_projection(edges, READER_EDGE_TOP);
     LAYOUT_PUT(NVS_KEY_BOOK_MARGIN,margin);
     LAYOUT_PUT(NVS_KEY_BOOK_MARGIN_Y,margin_y);
+    if (error == ESP_OK && edges != s_book_edges) error = nvs_set_u32(h, NVS_KEY_BOOK_EDGES, edges);
     LAYOUT_PUT(NVS_KEY_BOOK_LINE,book_reader_legacy_line(line));
     LAYOUT_PUT(NVS_KEY_BOOK_LINE_FULL,line-100);
     LAYOUT_PUT(NVS_KEY_BOOK_PARA,book_reader_legacy_paragraph(paragraph));
@@ -1025,6 +1262,7 @@ bool app_settings_try_book_layout(uint8_t px, uint8_t margin, int line, int para
     nvs_close(h);
     if(error!=ESP_OK)return false;
     s_book_px=px;s_book_margin=margin;s_book_margin_y=margin_y;s_book_line=line;s_book_para=paragraph;
+    s_book_edges = edges;
     return true;
 }
 uint8_t app_settings_shelf_style(void) { return s_shelf_style; }
@@ -1110,12 +1348,7 @@ static bool backup_hold_valid(const settings_backup_hold_t *hold) {
     return hold->action < APP_READER_KEY_COUNT && stored == backup_hold_checksum(hold);
 }
 // v26复用五字节校验块保存阅读线预设，不改变旧字段偏移。/ V26 seals the guide preset in five bytes without moving legacy fields.
-// v28只在完整备份追加书架封面开关；标准互换文件不变，旧版恢复时封面保持显示。
-// V28 appends the shelf-cover switch to the full backup only; the interchange file is unchanged and older restores keep covers on.
-static bool backup_shelf_covers_valid(const settings_backup_hold_t *covers) {
-    uint32_t sum=0;for(unsigned i=0;i<4;++i)sum|=(uint32_t)covers->checksum[i]<<(8*i);
-    return covers->action<=1&&sum==backup_hold_checksum(covers);
-}
+
 static bool backup_guide_valid(const settings_backup_hold_t *guide) {
     uint32_t sum=0;for(unsigned i=0;i<4;++i)sum|=(uint32_t)guide->checksum[i]<<(8*i);
     return book_rule_saved_valid(guide->action)&&sum==backup_hold_checksum(guide);
@@ -1165,7 +1398,7 @@ static bool backup_home_valid(const settings_backup_home_t *v) {
 static unsigned backup_version(const settings_backup_v1_t *backup) {
     if (memcmp(backup->magic, "PICOSET", 7)) return 0;
     unsigned char c = backup->magic[7];
-    return c >= '1' && c <= '9' ? c - '0' : c >= 'A' && c <= 'S' ? c - 'A' + 10 : 0;
+    return c >= '1' && c <= '9' ? c - '0' : c >= 'A' && c <= 'V' ? c - 'A' + 10 : 0;
 }
 
 static void backup_erase_secret(void *ptr, size_t size) {
@@ -1244,21 +1477,24 @@ static bool backup_card_ready(void) {
 
 // 备份先写进调用方给的流：TF 卡和内存导出共用同一份字节。
 // Write into a caller-owned stream so the card and memory exports share one byte layout.
+#include "settings_backup_extensions.inc"
+
 static esp_err_t backup_write_stream(FILE *file, bool rotate, bool compatible) {
     settings_backup_v1_t backup = {0};
-    memcpy(backup.magic, compatible ? "PICOSETP" : "PICOSETS", sizeof(backup.magic));
+    memcpy(backup.magic, compatible ? "PICOSETP" : "PICOSETV", sizeof(backup.magic));
     uint8_t *f = backup.flags;
     f[BK_SLEEP] = s_sleep;
     f[BK_PICKUP] = s_pickup_wake;
     f[BK_SYS_SIZE] = s_system_size;
-    f[BK_SYS_CONTRAST] = s_system_contrast;
-    f[BK_LOCK] = s_lock_style;
+    f[BK_SYS_CONTRAST] = app_settings_system_contrast();
+    f[BK_LOCK] = compatible && s_lock_style == APP_LOCK_TICKET && s_reader_lock_style == APP_LOCK_PNG_COVER
+        ? APP_LOCK_PNG_COVER : s_lock_style <= APP_LOCK_COLLAGE ? s_lock_style : APP_LOCK_TICKET;
     f[BK_BOOK_PX] = compatible && s_book_px>90 ? 90 : s_book_px;
     // v15复用已退役的晃动标志保存关闭抗锯齿；旧备份始终恢复开启。
     // v15 reuses the retired shake flag for disabled AA; older backups always restore AA on.
     f[BK_SHAKE] = s_book_antialias ? 0 : 1;
     f[BK_FULL_PAGES] = compatible && s_reader_full_pages == 20 ? 15 : s_reader_full_pages;
-    f[BK_TURN] = compatible && s_reader_turn_effect > 2 ? 0 : s_reader_turn_effect;
+    f[BK_TURN] = s_reader_turn_effect;
     f[BK_POWER_TURN] = s_reader_power_turn;
     // v22：独立入口与沉浸位，保留固定布局与旧版读取。/ Independent entry/immersion bits; retain layout and legacy decoding.
     f[BK_IMMERSIVE] = (uint8_t)s_reader_immersive + 2*(uint8_t)s_reader_default_fullscreen + 4*(uint8_t)s_reader_equal_margins;
@@ -1353,13 +1589,13 @@ static esp_err_t backup_write_stream(FILE *file, bool rotate, bool compatible) {
     uint32_t guide_hash=backup_hold_checksum(&guide);
     for(unsigned i=0;i<4;++i)guide.checksum[i]=guide_hash>>(8*i);
     if(ok && !compatible)ok=fwrite(&guide,1,sizeof(guide),file)==sizeof(guide);
-    settings_backup_hold_t covers={.action=s_shelf_covers};
-    uint32_t covers_hash=backup_hold_checksum(&covers);
-    for(unsigned i=0;i<4;++i)covers.checksum[i]=covers_hash>>(8*i);
-    if(ok && !compatible)ok=fwrite(&covers,1,sizeof(covers),file)==sizeof(covers);
-    // V28 appends the vertical inset and its check byte before history.
-    const uint8_t margin_y_block[] = {s_book_margin_y, (uint8_t)~s_book_margin_y};
-    if (ok && !compatible) ok = fwrite(margin_y_block, 1, 2, file) == 2;
+    if (ok && !compatible) {
+        uint32_t edges[] = {s_book_edges, ~s_book_edges};
+        const uint8_t nav[] = {(uint8_t)s_nav_style, (uint8_t)~s_nav_style};
+        ok = backup_extra_write(file) && fwrite(edges, sizeof(edges), 1, file) == 1 &&
+             fwrite(nav, sizeof(nav), 1, file) == 1;
+    }
+
     if (ok) ok = book_history_backup_write(file) == ESP_OK;
     if (ok) ok = fflush(file) == 0;
     // memstream 没有文件描述符；只有卡上的文件需要 fsync。
@@ -1464,7 +1700,7 @@ static bool backup_file_exists(const char *path, bool directory) {
 // 应用一个只读备份流：卡上的文件与内存里收到的一段字节走同一条校验/写入路径。
 // Apply one read-only backup stream; the card file and the received memory block share
 // this validation and write path.
-static esp_err_t backup_apply_stream(FILE *file, bool apply) {
+static esp_err_t backup_apply_stream_raw(FILE *file, bool apply) {
     settings_backup_v1_t backup;
     bool ok = fread(&backup, 1, sizeof(backup), file) == sizeof(backup);
     unsigned version = ok ? backup_version(&backup) : 0;
@@ -1548,12 +1784,19 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     if(ok&&version>=25)ok=fread(&shelf,1,sizeof(shelf),file)==sizeof(shelf)&&backup_shelf_valid(&shelf);
     settings_backup_hold_t guide={0};
     if(ok&&version>=26)ok=fread(&guide,1,sizeof(guide),file)==sizeof(guide)&&backup_guide_valid(&guide);
-    settings_backup_hold_t covers={.action=1};
-    if(ok&&version>=28)ok=fread(&covers,1,sizeof(covers),file)==sizeof(covers)&&backup_shelf_covers_valid(&covers);
-    uint8_t margin_y_block[2] = {0};
-    if (ok && version >= 28)
-        ok = fread(margin_y_block, 1, 2, file) == 2 && margin_y_block[0] <= 48 &&
-             (margin_y_block[0] ^ margin_y_block[1]) == 255;
+    settings_backup_extra_t extra = {0};
+    if (ok) ok = backup_extra_read(file, version >= 30 ? 29 : version, &extra);
+    uint32_t edges[2] = {0};
+    if (ok && version >= 30)
+        ok = fread(edges, sizeof(edges), 1, file) == 1 && edges[0] == ~edges[1] &&
+             reader_edges_valid(edges[0]) &&
+             edge_pair_projection(edges[0], READER_EDGE_LEFT) == backup.flags[BK_MARGIN] &&
+             edge_pair_projection(edges[0], READER_EDGE_TOP) == extra.margin_y;
+    uint8_t nav[2] = {0};
+    if (ok && version >= 31)
+        ok = fread(nav, sizeof(nav), 1, file) == 1 && nav[0] < APP_NAV_STYLE_COUNT &&
+             (nav[0] ^ nav[1]) == 0xff;
+
     bool has_history = ok && version >= 6;
     if (has_history) {
         history_position = ftell(file);
@@ -1591,8 +1834,8 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
         backup.flags[BK_TRACKING]=(uint8_t)(px-APP_BOOK_TRACK_MIN);
     }
     backup.flags[BK_MARGIN] = backup.flags[BK_MARGIN] > 48 ? 48 : backup.flags[BK_MARGIN];
-    uint8_t margin_y = margin_y_block[0];
-    if (version < 28 && s_book_vertical) {
+    uint8_t margin_y = extra.margin_y;
+    if (!extra.has_margin_y && s_book_vertical) {
         margin_y = backup.flags[BK_MARGIN];
         backup.flags[BK_MARGIN] = 24;
     }
@@ -1632,7 +1875,8 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_VERTICAL_TURN, (profile.home_full_refresh & 32) != 0);
 
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_HOME_FULL, profile.home_full_refresh & 1);
-    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_CLOCK_12H, (profile.home_full_refresh & 64) != 0);
+    if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_CLOCK_12H,(profile.home_full_refresh&64)!=0);
+    if (err == ESP_OK && version >= 31) err = nvs_set_u8(h, NVS_KEY_NAV_STYLE, nav[0]);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_MAIN_REFRESH, (uint8_t)main_refresh);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_HOME_COMPONENT, home.component);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_HOME_GOAL, home.minutes);
@@ -1648,6 +1892,8 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     BACKUP_SET_U8(NVS_KEY_BOOK_PX, BK_BOOK_PX);
 
     BACKUP_SET_U8(NVS_KEY_READER_FULL, BK_FULL_PAGES);
+    // 已明确恢复的全刷频率不再触发首次迁移。/ An explicitly restored interval is already migrated.
+    if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_FULL_OFF_MIGRATION,1);
     BACKUP_SET_U8(NVS_KEY_READER_TURN, BK_TURN);
     BACKUP_SET_U8(NVS_KEY_POWER_TURN, BK_POWER_TURN);
     if (err == ESP_OK) err = nvs_set_u8(h,NVS_KEY_IMMERSIVE,backup.flags[BK_IMMERSIVE]&1);
@@ -1668,6 +1914,8 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_LINE_FULL,restored_line-100);
     BACKUP_SET_U8(NVS_KEY_BOOK_MARGIN, BK_MARGIN);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_BOOK_MARGIN_Y, margin_y);
+    if (err == ESP_OK) err = nvs_set_u32(h, NVS_KEY_BOOK_EDGES,
+        version >= 30 ? edges[0] : reader_edges_symmetric(backup.flags[BK_MARGIN], margin_y));
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_PARA,book_reader_legacy_paragraph(restored_para));
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_PARA_FULL,restored_para+100);
     BACKUP_SET_U8(NVS_KEY_SHELF_STYLE, BK_SHELF);
@@ -1677,7 +1925,12 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     BACKUP_SET_STR(NVS_KEY_FONT, backup.font);
     BACKUP_SET_STR(NVS_KEY_SYS_FONT, backup.system_font);
     if(bookmark.path[0] && !backup_file_exists(bookmark.path,false))bookmark.path[0]=0;
-    if(!bookmark.path[0] && backup.flags[BK_LOCK]==3)backup.flags[BK_LOCK]=0;
+    const uint8_t reader_lock = bookmark.path[0] &&
+        (extra.reader_lock == APP_LOCK_PNG_COVER + 1 ||
+         (!extra.reader_lock && backup.flags[BK_LOCK] == APP_LOCK_PNG_COVER))
+        ? APP_LOCK_PNG_COVER : APP_LOCK_TICKET;
+    if (backup.flags[BK_LOCK] == APP_LOCK_PNG_COVER) backup.flags[BK_LOCK] = APP_LOCK_TICKET;
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_READER_LOCK_STYLE, reader_lock);
     BACKUP_SET_STR(NVS_KEY_BOOKMARK, bookmark.path);
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_LOCK_STYLE,backup.flags[BK_LOCK]);
     BACKUP_SET_STR(NVS_KEY_WALLPAPER, backup.wallpaper);
@@ -1687,67 +1940,11 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
 #undef BACKUP_SET_STR
     if(err==ESP_OK)err=nvs_set_blob(h,"rd_controls",&controls,sizeof(controls));
     if(err==ESP_OK)err=nvs_set_u8(h,"shelf_badges",shelf.badges);
-    if(err==ESP_OK)err=nvs_set_u8(h,"shelf_covers",covers.action);
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_RULE_SAVED,guide.action);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     if (err != ESP_OK) { backup_erase_secret(&wifi, sizeof(wifi)); return err; }
 
-    s_reader_controls=controls;s_reader_controls_loaded=true;
-    memcpy(s_reader_keys, keys.actions, sizeof(s_reader_keys));
-    s_reader_hold_action = hold.action;
-    s_book_weight = fine_weight/APP_BOOK_WEIGHT_SUBSTEPS+2;
-    s_book_weight_fine = fine_weight;
-    s_book_antialias = antialias;
-    const uint8_t *f = backup.flags;
-    s_sleep = (app_sleep_mode_t)f[BK_SLEEP];
-    s_staged_shutdown = (staged_shutdown & 1) != 0;
-    s_auto_lock_minutes = idle_minutes;
-    s_ble_turner = (profile.home_full_refresh & 8) != 0;
-    s_reader_hold_refresh = (profile.home_full_refresh & 16) != 0;
-    s_reader_vertical_turn = (profile.home_full_refresh & 32) != 0;
-    s_home_full_refresh = (profile.home_full_refresh & 1) != 0;
-    s_clock_12h = (profile.home_full_refresh & 64) != 0;
-    s_main_refresh = main_refresh;
-    s_reader_hide_images = (profile.home_full_refresh & 2) != 0;
-    s_shelf_recent_sort = (profile.home_full_refresh & 4) != 0;
-    s_shelf_order=shelf.order;s_shelf_recent_sort=s_shelf_order==1||s_shelf_order==3;s_shelf_badges=shelf.badges;s_shelf_covers=covers.action;
-    strlcpy(s_device_name, profile.device_name, sizeof(s_device_name));
-    strlcpy(s_avatar, profile.avatar, sizeof(s_avatar));
-    strlcpy(s_status_signature, profile.status_signature, sizeof(s_status_signature));
-    s_pickup_wake = f[BK_PICKUP];
-    s_system_size = f[BK_SYS_SIZE];
-    s_system_contrast = f[BK_SYS_CONTRAST];
-    s_lock_style = f[BK_LOCK];
-    s_book_px = f[BK_BOOK_PX];
-
-    s_reader_full_pages = f[BK_FULL_PAGES];
-    s_reader_turn_effect = f[BK_TURN] == 2 ? 3 : f[BK_TURN];
-    s_reader_power_turn = f[BK_POWER_TURN];
-    s_reader_immersive = (f[BK_IMMERSIVE]&1)!=0;
-    s_reader_default_fullscreen = version>=22 && (f[BK_IMMERSIVE]&2)!=0;
-    s_reader_equal_margins = version>=23 && (f[BK_IMMERSIVE]&4)!=0;
-    s_book_tracking = f[BK_TRACKING];
-    s_book_indent = indent;
-    s_book_indent_adjust = adjust.encoded;
-    s_book_reading_line = f[BK_READING_LINE] % 3;
-    s_book_rule_full = version >= 21 && f[BK_READING_LINE] >= 3;
-    s_book_rule_saved=guide.action;
-    s_book_rule_offset = rule_offset;
-    s_book_line = restored_line;
-    s_book_margin = f[BK_MARGIN];
-    s_book_margin_y = margin_y;
-    s_book_para = restored_para;
-    s_shelf_style = f[BK_SHELF];
-    strlcpy(s_book_background, background.path, sizeof(s_book_background));
-    s_home_component = (app_home_component_t)home.component;
-    s_home_goal_minutes = home.minutes;
-    strlcpy(s_books_dir,backup.books_dir,sizeof(s_books_dir));
-    strlcpy(s_fonts_dir,backup.fonts_dir,sizeof(s_fonts_dir));
-    strlcpy(s_font, backup.font, sizeof(s_font));
-    strlcpy(s_system_font, backup.system_font, sizeof(s_system_font));
-    strlcpy(s_wallpaper, backup.wallpaper, sizeof(s_wallpaper));
-    strlcpy(s_bookmark,bookmark.path,sizeof(s_bookmark));
     if (has_history) {
         // 同一个只读流回到阅读记录段，不再按路径重开。
         // Rewind the same read-only stream to the history section instead of reopening by path.
@@ -1762,6 +1959,8 @@ static esp_err_t backup_apply_stream(FILE *file, bool apply) {
     }
     return ESP_OK;
 }
+
+#include "settings_restore_transaction.inc"
 
 esp_err_t app_settings_backup_restore(void) {
     if (!backup_card_ready()) return ESP_ERR_INVALID_STATE;

@@ -12,6 +12,7 @@ static app_book_heading_style_t s_book_heading_style = BOOK_HEADING_DEFAULT_STYL
 static app_book_heading_align_t s_book_heading_align = BOOK_HEADING_DEFAULT_ALIGN;
 static uint8_t s_book_heading_size = APP_BOOK_HEADING_SIZE_DEFAULT;
 
+#if KIIKO_BOARD_METALIO47
 static bool book_heading_size_valid(unsigned percent) {
     return percent >= APP_BOOK_HEADING_SIZE_MIN && percent <= APP_BOOK_HEADING_SIZE_MAX &&
            percent % APP_BOOK_HEADING_SIZE_STEP == 0;
@@ -80,6 +81,18 @@ bool app_settings_set_book_heading_size(unsigned percent) {
     s_book_heading_size = percent;
     return true;
 }
+
+#else
+static void book_heading_style_load(nvs_handle_t h) { (void)h; }
+
+app_book_heading_style_t app_settings_book_heading_style(void) { return BOOK_HEADING_DEFAULT_STYLE; }
+app_book_heading_align_t app_settings_book_heading_align(void) { return BOOK_HEADING_DEFAULT_ALIGN; }
+unsigned app_settings_book_heading_size(void) { return APP_BOOK_HEADING_SIZE_DEFAULT; }
+
+bool app_settings_set_book_heading_style(app_book_heading_style_t style) { return style == BOOK_HEADING_DEFAULT_STYLE; }
+bool app_settings_set_book_heading_align(app_book_heading_align_t align) { return align == BOOK_HEADING_DEFAULT_ALIGN; }
+bool app_settings_set_book_heading_size(unsigned percent) { return percent == APP_BOOK_HEADING_SIZE_DEFAULT; }
+#endif
 
 static void reader_controls_normalize(reader_controls_config_t *c) {
     reader_controls_config_t d=reader_controls_defaults(KIIKO_BOARD_METALIO47);

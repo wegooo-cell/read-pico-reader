@@ -25,6 +25,9 @@ extern const app_desc_t app_book;
 static int64_t local_probe_contact_start_us;
 static void click_present(app_ctx_t *ctx,const app_desc_t *current,EpdRect area);
 static void local_probe_quick(app_ctx_t *ctx,const app_desc_t *current,bool open);
+#if !KIIKO_BOARD_METALIO47
+static void play_touch_navigation_feedback(app_ctx_t *ctx, int tab);
+#endif
 
 static void local_latency_init(void) {
     int flags=fcntl(STDIN_FILENO,F_GETFL,0);
@@ -46,7 +49,12 @@ static app_redraw_t local_latency_poll(app_ctx_t *ctx,const app_desc_t *current)
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),(unsigned)uxTaskGetStackHighWaterMark(NULL));
             ESP_LOGI("latency","READER fx=%d lg=%d px=%d",app_settings_reader_turn_effect(),
-                app_settings_low_ghost(),app_settings_book_px());
+#if KIIKO_BOARD_METALIO47
+                app_settings_low_ghost(),
+#else
+                0,
+#endif
+                app_settings_book_px());
 #if KIIKO_BOARD_METALIO47
             ESP_LOGI("latency","CONTEXT recovery=%d radio=%d font=%s",pico_boot_recovery(),read_pico_transfer_radio_busy(),ttf_font_path());
 #endif
@@ -71,8 +79,18 @@ static app_redraw_t local_latency_poll(app_ctx_t *ctx,const app_desc_t *current)
             // 重放同一底栏请求/按压反馈路径，计时包含反馈扫描，不冒充触摸硬件或光学测量。
             // Replay root request/press feedback, including its scan, without claiming physical touch or optical measurement.
             local_probe_contact_start_us=esp_timer_get_time();
+#if KIIKO_BOARD_METALIO47
             ui_nav_request(ctx,a);ui_click_feedback_nav_request(a);
             EpdRect area;if(ui_click_feedback_nav_tick(ctx->fb,esp_timer_get_time()/1000,&area))click_present(ctx,current,area);
+#else
+            play_touch_navigation_feedback(ctx,a);
+            if(a!=app_index_of(current))ui_nav_request(ctx,a);
+            else {
+                ESP_LOGI("latency","CONTACT to=%d total_us=%lld",a,
+                    (long long)(esp_timer_get_time()-local_probe_contact_start_us));
+                local_probe_contact_start_us=0;
+            }
+#endif
             ESP_LOGI("latency","NAV_REQUEST page=%d",a);
         } else if(sscanf(line,"perf page %d",&a)==1&&a>=0&&a<4) {
             ui_nav_request(ctx,a);ESP_LOGI("latency","REQUEST page=%d",a);
@@ -101,8 +119,12 @@ static app_redraw_t local_latency_poll(app_ctx_t *ctx,const app_desc_t *current)
             app_settings_set_reader_turn_effect((uint8_t)a);
             ESP_LOGI("latency","TURNFX %d",app_settings_reader_turn_effect());
         } else if(sscanf(line,"perf lowghost %d",&a)==1&&(a==0||a==1)) {
+#if KIIKO_BOARD_METALIO47
             app_settings_set_low_ghost(a!=0);
             ESP_LOGI("latency","LOWGHOST %d",app_settings_low_ghost());
+#else
+            ESP_LOGI("latency","LOWGHOST 0");
+#endif
         } else if(sscanf(line,"perf open %d %n",&a,&b)==1&&b>0&&a>=0&&a<1000) {
             // 只允许基准书：写入目标章首的进度后按路径打开，测试从固定位置开始，不碰用户书籍。
             // Bench book only: seed progress at the chapter start, then open by path from a fixed spot.

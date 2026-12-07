@@ -20,10 +20,14 @@ with tempfile.TemporaryDirectory(prefix='book-library-') as directory:
 static bool first_import;static int finish_error;
 bool app_setup_library_pending(void){return first_import;}
 esp_err_t app_setup_library_complete(void){if(finish_error)return finish_error;first_import=false;return ESP_OK;}
-static int status;static bool present=true,mounted=true;static unsigned revisions;
-esp_err_t read_pico_sd_get_info(read_pico_sd_info_t *info){memset(info,0,sizeof(*info));info->present=present;info->mounted=mounted;return status;}
+static int status;static bool present=true,mounted=true;static unsigned revisions, media_reads;
+esp_err_t read_pico_sd_get_info(read_pico_sd_info_t *info){++media_reads;memset(info,0,sizeof(*info));info->present=present;info->mounted=mounted;return status;}
 esp_err_t book_store_prepare_flash(void){return ESP_OK;}
 void book_store_notify_changed(void){++revisions;}
+static bool cancel_after(void *context){
+ unsigned *checks=context;
+ return --*checks==0;
+}
 int main(void){
  assert(book_library_mode()==BOOK_LIBRARY_UNSET&&book_library_error()==ESP_OK);
  assert(!book_library_contains(LIBRARY_SD_ROOT "/books/zero.txt"));
@@ -32,8 +36,21 @@ int main(void){
  assert(book_library_add(LIBRARY_SD_ROOT "/books/../outside.txt")==ESP_ERR_INVALID_ARG);
  assert(book_library_add(LIBRARY_SD_ROOT "/books/..")==ESP_ERR_INVALID_ARG);
  assert(book_library_commit()==ESP_OK&&revisions==1);
- book_library_invalidate();assert(book_library_mode()==BOOK_LIBRARY_SELECTED);
- for(unsigned i=0;i<5001;++i){snprintf(path,sizeof(path),LIBRARY_SD_ROOT "/books/title-%u.txt",i);assert(book_library_contains(path));}
+ book_library_invalidate();
+ unsigned checks=3;
+ assert(book_library_prepare(cancel_after,&checks)==ESP_ERR_NOT_FINISHED&&!checks);
+ assert(book_library_mode()==BOOK_LIBRARY_SELECTED);
+ assert(book_library_begin(false)==ESP_OK&&book_library_add(LIBRARY_SD_ROOT "/books/interrupted.txt")==ESP_OK);
+ checks=3;
+ assert(book_library_commit_interruptible(cancel_after,&checks)==ESP_ERR_NOT_FINISHED&&!checks&&revisions==1);
+ assert(access(LIBRARY_SD_ROOT "/.kiikoread/bookshelf-v1.tmp",F_OK)!=0);
+ book_library_abort();
+ assert(!book_library_contains(LIBRARY_SD_ROOT "/books/interrupted.txt"));
+ unsigned prepared_reads=media_reads;
+ for(unsigned i=0;i<5001;++i){snprintf(path,sizeof(path),LIBRARY_SD_ROOT "/books/title-%u.txt",i);assert(book_library_contains_prepared(path));}
+ assert(media_reads==prepared_reads);
+ book_library_invalidate();
+ assert(!book_library_contains_prepared(path)&&book_library_prepare(NULL,NULL)==ESP_OK);
  assert(!book_library_contains(LIBRARY_SD_ROOT "/books/extra.epub"));
  assert(book_library_begin(false)==ESP_OK&&book_library_add(LIBRARY_SD_ROOT "/books/cancel.txt")==ESP_OK);book_library_abort();
  assert(!book_library_contains(LIBRARY_SD_ROOT "/books/cancel.txt"));

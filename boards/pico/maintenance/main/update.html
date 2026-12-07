@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KiikoRead PICO · 系统更新</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #161616; background: #f2f2f2; font: 16px system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 5vh auto; padding: 1.5rem; background: white; }
+  h1 { font-size: 1.85rem; margin: 0.35rem 0; }
+  p { line-height: 1.55; }
+  label { display: block; margin: 1rem 0; }
+  input { display: block; max-width: 100%; margin: .5rem 0; font: inherit; }
+  input[type=text] { width: 100%; padding: .5rem; }
+  button { font: inherit; padding: .65rem 1.2rem; background: #171717; color: white; border: 0; }
+  button:disabled { opacity: .55; }
+  progress { width: 100%; margin-top: 1rem; }
+</style>
+<main>
+  <small>KIIKOREAD PICO</small>
+  <h1>无线升级</h1>
+  <p>请选择本地 OTA 固件和随包附带的 <code>update.json</code> 或校验文件。安装时保持设备供电。</p>
+  <label>固件 <input id="firmware" type="file" accept=".bin" required></label>
+  <label>清单或校验文件 <input id="manifest" type="file" accept=".json,.sha256,.txt"></label>
+  <details id="manual">
+    <summary>手动输入校验值</summary>
+    <label>SHA-256 <input id="hash" type="text" maxlength="64" autocomplete="off" spellcheck="false"></label>
+  </details>
+  <p><button id="install">校验并安装</button></p>
+  <progress id="progress" hidden max="100"></progress>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const digestPattern = /^[0-9a-f]{64}$/i;
+
+  async function getDigest(file) {
+    const manifest = byId('manifest').files[0];
+    if (!manifest) return byId('hash').value.trim();
+    if (manifest.size > 8192) throw new Error('清单或校验文件过大');
+    const text = (await manifest.text()).trim();
+    if (!text.startsWith('{')) return text.split(/\s+/, 1)[0];
+    const meta = JSON.parse(text);
+    if (meta.schema !== 1 || meta.project !== 'Read_Pico' ||
+        meta.board !== 'RDP-G01-W' || meta.layout !== 'pico-single-main-v1') {
+      throw new Error('这份清单与当前 PICO 分区不兼容');
+    }
+    if (meta.size !== file.size) throw new Error('固件大小与清单不一致');
+    return meta.sha256 || '';
+  }
+
+  byId('install').onclick = async () => {
+    const button = byId('install'), status = byId('status'), progress = byId('progress');
+    button.disabled = true;
+    try {
+      const file = byId('firmware').files[0];
+      if (!file) throw new Error('请先选择固件');
+      const digest = await getDigest(file);
+      if (!digestPattern.test(digest)) throw new Error('请选择随包清单或输入完整校验值');
+      const request = new XMLHttpRequest();
+      request.open('POST', '/install');
+      request.setRequestHeader('Content-Type', 'application/octet-stream');
+      request.setRequestHeader('X-Image-SHA256', digest);
+      progress.hidden = false;
+      progress.value = 0;
+      status.textContent = '正在发送固件';
+      request.upload.onprogress = event => {
+        if (event.lengthComputable) progress.value = 100 * event.loaded / event.total;
+      };
+      request.upload.onload = () => {
+        progress.removeAttribute('value');
+        status.textContent = '已发送，设备正在完成固件校验';
+      };
+      request.onload = () => {
+        status.textContent = request.status === 200 ? '安装完成，设备正在重启' : request.responseText || '安装失败';
+        if (request.status === 200) progress.value = 100;
+        else progress.hidden = true;
+        button.disabled = request.status === 200;
+      };
+      request.onerror = () => {
+        status.textContent = '连接中断，请查看 PICO 屏幕上的安装结果';
+        progress.hidden = true;
+        button.disabled = false;
+      };
+      request.send(file);
+    } catch (error) {
+      status.textContent = error.message || '无法读取清单';
+      button.disabled = false;
+    }
+  };
+</script>
+</html>

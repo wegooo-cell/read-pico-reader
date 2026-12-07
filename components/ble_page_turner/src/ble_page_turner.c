@@ -598,6 +598,17 @@ static void report_map_hints(const uint8_t *map, size_t len) {
 static uint8_t extract_primary_code(const uint8_t *p, size_t n) {
     const size_t preferred = s_preferred_byte == 0xFF ? n : s_preferred_byte + (n == 9 ? 1u : 0u);
     // 已知布局的零键码是释放，不能把报告 ID 或修饰键误当按键。/ A known zero usage is release, not a report ID or modifier key.
+#if !KIIKO_BOARD_METALIO47
+    // 键盘数组可能先报告其他按键；优先选真正的翻页键。/ A keyboard array can list another key first; prefer a recognised page key.
+    if (s_has_keyboard_page && !s_has_gamepad_page && preferred < n) {
+        for (size_t i = preferred; i < n; ++i) {
+            const uint8_t usage = p[i];
+            if ((usage >= 0x4e && usage <= 0x52) || usage == 0x4b ||
+                usage == 0x28 || usage == 0x58 || usage == 0x2c) return usage;
+        }
+        return p[preferred] <= 3 ? 0 : p[preferred];
+    }
+#endif
     if (preferred < n) return p[preferred];
     const size_t limit = n < 8 ? n : 8;
     for (size_t i = 0; i < limit; ++i)
@@ -731,7 +742,13 @@ static void ingest_report(const uint8_t *data, size_t len) {
         // symptom, with the same key reported over and over. Auto-repeat does not come through
         // here, so holding to turn pages is unaffected.
         const bool changed = code != s_held_usage || mods != s_held_mods;
-        const bool debounced = code == s_emit_usage && now - s_emit_ms < SAME_KEY_DEBOUNCE_MS;
+        uint32_t debounce_ms = SAME_KEY_DEBOUNCE_MS;
+#if !KIIKO_BOARD_METALIO47
+        // 有明确释放的标准键盘可快速双按；其他报告继续用原防抖。/ Clean keyboard releases permit fast double taps; other reports keep the original debounce.
+        if (s_has_keyboard_page && !s_has_consumer_page && !s_has_gamepad_page &&
+            (len == 8 || len == 9) && !s_held_usage) debounce_ms = 65;
+#endif
+        const bool debounced = code == s_emit_usage && now - s_emit_ms < debounce_ms;
         if (changed && !debounced) {
             s_emit_usage = code;
             s_emit_ms = now;
@@ -836,9 +853,31 @@ static const ble_pt_device_t *device_find(const char *addr) {
 // Route verified model reports before generic HID. Keep physical payloads for existing bindings;
 // HBTR trajectories alone use stable direction frames because coordinates vary on every gesture.
 static bool ingest_input_report(uint16_t handle,const uint8_t *data,size_t len) {
+#if KIIKO_BOARD_METALIO47
     if(s_remote_model==PT_GENERIC) { ingest_report(data,len);return true; }
+#endif
     uint8_t i=0;
     while(i<s_input_chr_count&&s_input_chr_vals[i]!=handle)++i;
+#if !KIIKO_BOARD_METALIO47
+    if (s_remote_model == PT_GENERIC) {
+        if (i == s_input_chr_count) return false;
+        const uint8_t type = s_input_report_types[i];
+        if (type == 4) {
+            if (len != 8 && len != 9) return false;
+            const bool keyboard = s_has_keyboard_page;
+            const uint8_t preferred = s_preferred_byte;
+            s_has_keyboard_page = true;
+            s_preferred_byte = 2;
+            ingest_report(data, len);
+            s_has_keyboard_page = keyboard;
+            s_preferred_byte = preferred;
+        } else {
+            if (type > 1) return false;
+            ingest_report(data, len);
+        }
+        return true;
+    }
+#endif
     if(i==s_input_chr_count||!pt_report_supported(s_remote_model,s_input_report_ids[i],s_input_report_types[i]))return false;
     if(!pt_hbtr(s_remote_model)&&s_button_channel&&handle!=s_button_channel)return false;
     uint8_t code=pt_decode(s_remote_model,&s_remote_decoder,s_input_report_ids[i],data,len);
@@ -1135,6 +1174,11 @@ static int chr_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
                 s_input_chr_cccds[index] = 0;
                 s_input_chr_ends[index]=s_hid_svc_end;
                 s_input_chr_refs[index]=0;s_input_report_ids[index]=s_input_report_types[index]=0;
+#if !KIIKO_BOARD_METALIO47
+                // 4 标记协议固定的 Boot Keyboard，即使没有 Report Map 也可解码。
+                // Tag a fixed-layout Boot Keyboard even when Report Map is unavailable.
+                if (is_boot_kbd) s_input_report_types[index] = 4;
+#endif
             }
             return 0;
         }
@@ -2276,6 +2320,9 @@ ble_pt_action_t ble_pt_action_for_usage(uint8_t usage, uint8_t mods) {
         case 0x4E:  // PageDown
         case 0x2C:  // Space
         case 0x28:  // Enter
+#if !KIIKO_BOARD_METALIO47
+        case 0x58:  // Keypad Enter
+#endif
             return BLE_PT_ACTION_NEXT;
         default:
             return BLE_PT_ACTION_NONE;

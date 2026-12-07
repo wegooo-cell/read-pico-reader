@@ -22,6 +22,18 @@
 #include "esp_log.h"
 #include "read_pico_sd.h"
 #include "sleep.h"
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
+#include "book_store.h"
+#include "ui_boot_progress.h"
+#include "read_pico_sd.h"
+#if KIIKO_PICO_RESCUE_LAYOUT
+#include "pico_mfpk.h"
+#include "esp_vfs_fat.h"
+#include "esp_log.h"
+#endif
 #endif
 
 static bool s_reading;
@@ -37,6 +49,32 @@ static bool font_file(const char *path, struct stat *st) {
     return path && stat(path, st) == 0 && S_ISREG(st->st_mode) && st->st_size > 0;
 }
 
+#if !KIIKO_BOARD_METALIO47
+static const char *const s_system_font_banks[] = {
+    "/flash/sysfont1/", "/flash/sysfont2/", "/flash/sysfont3/",
+};
+#if KIIKO_PICO_RESCUE_LAYOUT
+enum { FONT_FAT_RESERVE = 4096 };
+static uint64_t s_font_available;
+#else
+enum { INTERNAL_FONT_LIMIT = 2304 * 1024 };
+#endif
+
+static bool font_in_bank(const char *path, const char *bank) {
+    return path && !strncmp(path, bank, strlen(bank));
+}
+
+bool app_font_is_internal(const char *path) {
+    for (size_t i = 0; i < sizeof(s_system_font_banks) / sizeof(*s_system_font_banks); ++i)
+        if (font_in_bank(path, s_system_font_banks[i])) return true;
+    return false;
+}
+
+static const char *system_path(void) {
+    const char *chosen = app_settings_system_font_path();
+    return !pico_boot_recovery() && chosen[0] ? chosen : TTF_FONT_BUILTIN;
+}
+#else
 static const char* system_path(char fallback[TTF_FONT_PATH_MAX]) {
     if (pico_boot_recovery()) return TTF_FONT_BUILTIN;
 #if KIIKO_BOARD_METALIO47
@@ -53,12 +91,18 @@ static const char* system_path(char fallback[TTF_FONT_PATH_MAX]) {
     return item && font_file(item->path, &st) ? item->path : TTF_FONT_BUILTIN;
 }
 
+#endif
+
 static bool activate(const char* path) {
 #if KIIKO_BOARD_METALIO47
     // 有意暂停TF时不stat/卸载旧槽；挂载恢复后沿原选择重试。
     // Do not stat/unload retained faces while media is intentionally paused; retry the saved choice after mount.
     if(!ttf_font_path_is_builtin(path) && (app_sleep_media_pending() || !read_pico_sd_io_ready()))return false;
     const bool had_builtin=ttf_font_ready()&&ttf_font_is_builtin();
+#else
+    if ((app_font_is_internal(path) && book_store_prepare_flash() != ESP_OK) ||
+        (!strncmp(path, "/sdcard/", 8) && !read_pico_sd_io_ready()))
+        path = TTF_FONT_BUILTIN;
 #endif
     struct stat st = {0};
     bool builtin = ttf_font_path_is_builtin(path);
@@ -113,11 +157,18 @@ static bool activate(const char* path) {
 
 bool app_font_activate_system(void) {
     s_reading = false;
+#if !KIIKO_BOARD_METALIO47
+    ttf_font_set_reader_context(false);
+#endif
     ttf_set_stroke_adjust(0);
     ttf_set_antialias(true);
     const char* chosen = app_settings_system_font_path();
+#if KIIKO_BOARD_METALIO47
     char fallback[TTF_FONT_PATH_MAX];
     const char* path = system_path(fallback);
+#else
+    const char *path = system_path();
+#endif
     bool changed = activate(path);
     // 未选字体时由内建思源黑体绘制界面；TTF 仍保留完整字库供文件名缺字回退。
     // Built-in Source Han Sans draws default UI; the full TTF remains loaded for missing glyphs.
@@ -128,11 +179,211 @@ bool app_font_activate_system(void) {
     return changed;
 }
 
+#if !KIIKO_BOARD_METALIO47
+static void clear_system_font_bank(const char *bank) {
+    DIR *dir = opendir(bank);
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char path[TTF_FONT_PATH_MAX];
+        const int n = snprintf(path, sizeof(path), "%s%s", bank, entry->d_name);
+        if (n > 0 && n < (int)sizeof(path)) (void)unlink(path);
+    }
+    closedir(dir);
+}
+
+static bool validate_system_font(void *unused) {
+    (void)unused;
+    return ttf_font_slot_ready(ttf_font_selected());
+}
+
+static esp_err_t install_system_font(const char *source, const char *destination,
+                                     size_t available, const char *prior, bool show_progress) {
+    const bool installing = source && destination[0];
+    if (installing) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+        const esp_err_t status = pico_mfpk_install_with_progress(source, destination, available,
+                                                                show_progress ? ui_loading_centered_report : NULL);
+#else
+        (void)show_progress;
+        const esp_err_t status = ttf_font_convert_system(source, destination, available);
+#endif
+        if (status != ESP_OK) {
+            (void)unlink(destination);
+            return status;
+        }
+    }
+    if (destination[0] && !ttf_font_draw_with_path(destination, validate_system_font, NULL)) {
+        if (installing) (void)unlink(destination);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (show_progress) ui_loading_centered_report(92);
+#endif
+
+    app_settings_set_system_font_path(destination);
+    if (strcmp(destination, app_settings_system_font_path())) {
+        if (installing) (void)unlink(destination);
+        return ESP_FAIL;
+    }
+    s_rejected[0] = 0;
+    app_font_activate_system();
+    const char *active = destination[0] ? destination : TTF_FONT_BUILTIN;
+    if (strcmp(active, ttf_font_path())) {
+        app_settings_set_system_font_path(prior);
+        if (!strcmp(prior, app_settings_system_font_path())) {
+            app_font_activate_system();
+            if (installing) (void)unlink(destination);
+        }
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    const char *reader = app_settings_font_path();
+    if (app_font_is_internal(prior) && strcmp(prior, destination) && (strcmp(prior, reader)
+#if KIIKO_PICO_RESCUE_LAYOUT
+        || !pico_mfpk_name(reader)
+#endif
+        )) (void)unlink(prior);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (show_progress) ui_loading_centered_report(96);
+#endif
+    return ESP_OK;
+}
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+static bool same_font_name(const char *installed, const char *source) {
+    if (!app_font_is_internal(installed) || !pico_mfpk_name(installed)) return false;
+    const char *old = strrchr(installed, '/') + 1;
+    const char *name = strrchr(source, '/') + 1;
+    const char *extension = strrchr(name, '.');
+    const size_t base = strlen(old) - 5;
+    return extension && (size_t)(extension - name) == base && !strncmp(old, name, base);
+}
+#endif
+
+esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl) {
+    if (!source) source = "";
+    char prior[TTF_FONT_PATH_MAX];
+    strlcpy(prior, app_settings_system_font_path(), sizeof(prior));
+    if ((!source[0] || app_font_is_internal(source)) && !strcmp(prior, source)) return ESP_OK;
+    if (source[0] && (strncmp(source, "/sdcard/", 8) || !read_pico_sd_io_ready())) return ESP_ERR_INVALID_STATE;
+
+    const char *bank = NULL;
+    char destination[TTF_FONT_PATH_MAX] = "";
+    struct stat input;
+    size_t available = 0;
+    if (source[0]) {
+        if (!font_file(source, &input)) return ESP_ERR_INVALID_STATE;
+        esp_err_t status = book_store_prepare_flash();
+        if (status != ESP_OK) return status;
+        const char *reader = app_settings_font_path();
+#if KIIKO_PICO_RESCUE_LAYOUT
+        s_font_available = 0;
+        const char *const candidates[] = {prior, reader};
+        for (unsigned i = 0; i < sizeof(candidates) / sizeof(*candidates); ++i) {
+            const char *candidate = candidates[i];
+            if (i && !strcmp(candidate, prior)) continue;
+            if (same_font_name(candidate, source) && pico_mfpk_matches_source(candidate, source))
+                return install_system_font(NULL, candidate, 0, prior, false);
+        }
+        // Legacy installed subsets could only be the interface font.
+        if (!pico_mfpk_name(reader)) reader = NULL;
+#endif
+        for (size_t i = 0; i < sizeof(s_system_font_banks) / sizeof(*s_system_font_banks); ++i) {
+            const char *candidate = s_system_font_banks[i];
+            if (font_in_bank(prior, candidate) || font_in_bank(reader, candidate)) continue;
+            clear_system_font_bank(candidate);
+            if (!bank) bank = candidate;
+        }
+        if (!bank) return ESP_ERR_INVALID_STATE;
+        char directory[32];
+        snprintf(directory, sizeof(directory), "%.*s", (int)strlen(bank) - 1, bank);
+        if (mkdir(directory, 0775) != 0 && errno != EEXIST) return ESP_FAIL;
+        const char *name = strrchr(source, '/') + 1;
+#if KIIKO_PICO_RESCUE_LAYOUT
+        const char *extension = strrchr(name, '.');
+        if (!extension || extension == name) return ESP_ERR_INVALID_ARG;
+        const int n = snprintf(destination, sizeof(destination), "%s%.*s.mfpk", bank,
+                               (int)(extension - name), name);
+#else
+        const int n = snprintf(destination, sizeof(destination), "%s%s", bank, name);
+#endif
+        if (n <= 0 || n >= (int)sizeof(destination)) return ESP_ERR_INVALID_ARG;
+#if KIIKO_PICO_RESCUE_LAYOUT
+        uint64_t total = 0, free_bytes = 0;
+        status = esp_vfs_fat_info("/flash", &total, &free_bytes);
+        if (status != ESP_OK) {
+            ESP_LOGW("font_context", "font partition space query failed: %s", esp_err_to_name(status));
+            return ESP_FAIL;
+        }
+        s_font_available = free_bytes > FONT_FAT_RESERVE ? free_bytes - FONT_FAT_RESERVE : 0;
+        available = (size_t)s_font_available;
+        ESP_LOGI("font_context", "font partition total=%lu free=%lu install=%lu",
+                 (unsigned long)total, (unsigned long)free_bytes, (unsigned long)available);
+        if (!available) return PICO_MFPK_ERR_NO_SPACE;
+#else
+        const book_store_root_t flash = {.path = "/flash", .is_flash = true};
+        const uint64_t free_bytes = book_store_free_bytes(&flash);
+        if (free_bytes < 4096) return ESP_ERR_INVALID_SIZE;
+        available = free_bytes > INTERNAL_FONT_LIMIT ? INTERNAL_FONT_LIMIT : (size_t)free_bytes;
+#endif
+    }
+
+    if (hl) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+        ui_loading_centered_start(hl);
+#else
+        ui_loading_centered_start_labeled(hl, NULL);
+#endif
+    }
+    const esp_err_t status = install_system_font(source, destination, available, prior, hl != NULL);
+    if (hl) ui_loading_centered_finish(hl, status == ESP_OK);
+    return status;
+}
+
+const char *app_font_import_error(esp_err_t status) {
+    switch (status) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+    case PICO_MFPK_ERR_NO_SPACE: {
+        static char notice[100];
+        // 用 KiB 保留可安装容量的精度。/ Report the actual remaining install budget.
+        snprintf(notice, sizeof(notice), "字体区还可用 %lu KiB，装不下此字库",
+                 (unsigned long)(s_font_available / 1024));
+        return notice;
+    }
+    case ESP_ERR_INVALID_SIZE: return "字体包长度异常，请重新复制";
+#else
+    case ESP_ERR_INVALID_SIZE: return "机身空间不足，无法保存此字体";
+#endif
+    case ESP_ERR_INVALID_ARG: return "字体文件名太长";
+    case ESP_ERR_INVALID_STATE: return "请确认 TF 卡和字体文件可用";
+    case ESP_ERR_INVALID_RESPONSE: return "字体无法转换或加载";
+#if KIIKO_PICO_RESCUE_LAYOUT
+    case ESP_ERR_NOT_FOUND: return "找不到选中的字体，请检查 TF 卡";
+    case ESP_ERR_NO_MEM: return "可用内存不足，请重试";
+    case ESP_ERR_NOT_SUPPORTED: return "此字体格式暂不支持";
+    case ESP_ERR_INVALID_CRC: return "字体校验失败，请重新复制";
+#endif
+    default: return "导入字体失败，请重试";
+    }
+}
+#endif
+
 bool app_font_activate_reading(void) {
     s_reading = true;
+#if !KIIKO_BOARD_METALIO47
+    ttf_font_set_reader_context(true);
+#endif
     ttf_set_stroke_adjust_fine(app_settings_book_weight_fine());
     ttf_set_antialias(app_settings_book_antialias());
     const char* saved = pico_boot_recovery() ? TTF_FONT_BUILTIN : app_settings_font_path();
+#if !KIIKO_BOARD_METALIO47
+    if (app_font_is_internal(saved)
+#if KIIKO_PICO_RESCUE_LAYOUT
+        && !pico_mfpk_name(saved)
+#endif
+        ) saved = TTF_FONT_BUILTIN;
+#endif
     bool changed = activate(ttf_font_path_is_builtin(saved) ? TTF_FONT_BUILTIN : saved);
     ui_text_set_system_font(false);
     ui_text_set_system_scale(false);
@@ -161,10 +412,6 @@ void app_font_begin_lock(app_lock_font_t *saved) {
 
 void app_font_end_lock(const app_lock_font_t *saved) {
     if (!saved) return;
-#if KIIKO_BOARD_METALIO47
-#else
-    (void)activate(saved->path);
-#endif
     s_reading = saved->reading;
 #if KIIKO_BOARD_METALIO47
     const char *restore=saved->path;
@@ -178,6 +425,8 @@ void app_font_end_lock(const app_lock_font_t *saved) {
     if (!app_sleep_media_pending() &&
         (ttf_font_path_is_builtin(restore)||read_pico_sd_io_ready())) (void)activate(restore);
 #else
+    ttf_font_set_reader_context(s_reading);
+    (void)activate(saved->path);
 #endif
     ttf_set_stroke_adjust_fine(s_reading ? app_settings_book_weight_fine() : 0);
     ttf_set_antialias(!s_reading || app_settings_book_antialias());

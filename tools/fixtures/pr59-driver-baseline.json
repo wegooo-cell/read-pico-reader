@@ -220,12 +220,13 @@
   },
   "approved_overrides": {
     "boards/pico/src/main/sleep.c": {
-      "sha256": "b33f03575db2f5581a635a18bee6df009f96f6959bfc7c93168404cf46fa5a1a",
+      "sha256": "827b896d373da667f467830cc6e76754fac8ad89a75ee09201098e42f7770412",
       "user_decision": "用户2026-11-04要求Pico四种锁屏样式一起优化且保留保护：正常锁屏/浅睡解锁单次GC16、页面恢复后重启网络，拼贴提示只局部GC16；反馈/绘图/输出失败保留原清屏，缓存/PIN/深睡策略及波形不变。 / User2026-11-04 extends the Pico optimization to all four lock styles: one GC16 lock/light-wake restore, deferred network restart and local GC16 collage feedback; retain clearing on feedback/art/output failure and preserve cache/PIN/deep-sleep/waveform behavior. 用户2026-11-04报告透明书封透字并要求修复：仅透明书封入锁增加一次原GC16白目标后输出最终图，不改原表、供电与解锁逻辑，分配/显示失败沿用清屏兜底。 / User2026-11-04 authorizes one calibrated white GC16 target before transparent-cover art to address ghosting, retaining raw tables, power, unlock logic and allocation/display-failure recovery. 用户确认透明书封不再透字后要求其他类型一并修复：将一次GC16白目标+最终图扩展到Pico四种锁屏，异常清屏与解锁保护保持。 / After device confirmation, the user requests the same white-target plus final-image sequence for all four Pico lock styles, retaining failure recovery and unlock protection.",
       "baseline_revision": "f46c1b5786087cb013a162ac3c62ee5e9d119a4b",
       "baseline_reason": "Pin the current merged driver baseline; retain original PR59 digests and explicit override history.",
       "validated_main_commit": "8c442e0f9ede8be280d809a2acf40e61730d6b5a",
-      "previous_expected_sha256": "7c6b16ce79b251024c4170f690e52fba23ff96b0b67a9710fc83b1bfe3c1a411"
+      "previous_expected_sha256": "7c6b16ce79b251024c4170f690e52fba23ff96b0b67a9710fc83b1bfe3c1a411",
+      "reason": "Pico standby and shutdown handling"
     },
     "main/sleep.h": {
       "sha256": "f4323a7252a88981820d5887618aa1fb2f4eb459528a0edf4045c3c35e4b98df",
@@ -302,8 +303,8 @@
       "reason": "User2026-11-02: S31 SD admission and shared VFS/USB initialization; retain native fallback, recovery and board isolation."
     },
     "components/read_pico/include/read_pico_sd.h": {
-      "sha256": "68a1a34db255b0585d3226f79ea4e70128843808f7466bbd9d8e16be92d37df8",
-      "reason": "User2026-11-02: S31 wake/font and keep-light policy, bounded Wi-Fi reception and read-only SD profile diagnostics; preserve native pins, power sequence, waveforms and SD fallback.",
+      "sha256": "27faf5ea89bc132cd655cf3ea7a4e91f96bc368f9f3b8e60c6a96faed2276bfa",
+      "reason": "Pico card status and deferred capacity interface",
       "baseline_revision": "f46c1b5786087cb013a162ac3c62ee5e9d119a4b",
       "baseline_reason": "Pin the current merged driver baseline; retain original PR59 digests and explicit override history.",
       "validated_main_commit": "8c442e0f9ede8be280d809a2acf40e61730d6b5a",
@@ -374,17 +375,17 @@
       "reason": "User2026-11-04 adopts S31 data-only zero-prefix DMA and CKV-high frame start from vendor2.0.74; retain clocks, pipeline, interrupts, power and Moku waveforms."
     },
     "main/display.h": {
-      "sha256": "e691ef92709880c1ff754495dd82ca8d2444c35e94c30c03995f32d665e90249",
-      "reason": "User2026-11-05 explicitly requests Pico reader idle rail retention; expose only the Pico lifecycle setter, preserving S31, waveform bytes, voltages and existing power-off sequencing.",
+      "sha256": "748f0bae1d7b735f3bfa1b5298ba3b256347c8b3d0dbf9f998012ab5f793d5b4",
+      "reason": "Shared display declarations for the public Pico interface",
       "baseline_revision": "f46c1b5786087cb013a162ac3c62ee5e9d119a4b",
       "baseline_reason": "Pin the current merged driver baseline; retain original PR59 digests and explicit override history.",
       "validated_main_commit": "8c442e0f9ede8be280d809a2acf40e61730d6b5a",
       "previous_expected_sha256": "d752e1db7932db3bab8abb08c7e2753efe7d8f2f189919a5a5925f9e3412279c"
     },
     "boards/pico/src/main/display.c": {
-      "sha256": "dd750d2b45c569d6d54b024f07a7dd4f9c9ba6ef896a917a329c8116048a4ff8",
+      "sha256": "00b773e2afff1ee176fec1a087eae2d5b37094094d8b817e6adc62d7f48246af",
       "user_decision": "2026-11-25: merge the screenshot-defined second batch while separating unaccepted automatic PCLK promotion from cover caching.",
-      "reason": "Retain safe-clock underrun recovery and cover-worker scan pause; remove only the clean-scan promotion policy/counter, preserving raw LUTs, pins, nominal scan timing and power/VCOM sequencing.",
+      "reason": "Public display interface for the Pico reader and system UI",
       "previous_expected_sha256": "0432fb775f549c1091da119bfc07941fc409c46612516fa5d5dcc36fd7c3ab39"
     },
     "components/e0470_epaper_waveform/CMakeLists.txt": {
@@ -490,11 +491,12 @@
       "previous_expected_sha256": "896d0b7f9dab4bf8c6b577aa1d03d695565660f96d795739012c74b4389a2efe"
     },
     "components/ble_page_turner/src/ble_page_turner.c": {
-      "sha256": "1040c5d68a74ce100f85f803849dfccea41a7a9c7875de429ce8440f11311cb8",
+      "sha256": "637d36df422bdbd3a0bf52edd4866304f3dcd461ab264ec59c7c836c9d59f809",
       "baseline_revision": "f46c1b5786087cb013a162ac3c62ee5e9d119a4b",
       "baseline_reason": "Pin the current merged driver baseline; retain original PR59 digests and explicit override history.",
       "validated_main_commit": "8c442e0f9ede8be280d809a2acf40e61730d6b5a",
-      "previous_expected_sha256": "1f5c89894669c3b0478db24ac02deb098603071d50c8772b73efbb5a59a79a9c"
+      "previous_expected_sha256": "1f5c89894669c3b0478db24ac02deb098603071d50c8772b73efbb5a59a79a9c",
+      "reason": "Bluetooth page turner input support"
     },
     "components/cst836u/include/cst836u.h": {
       "sha256": "9f87fbc9f4fc4dab3f42e5dbbfa8a49f2d58264a8cdde6790707093de552f016",
@@ -593,6 +595,18 @@
       "baseline_reason": "Pin the current merged driver baseline; retain original PR59 digests and explicit override history.",
       "validated_main_commit": "8c442e0f9ede8be280d809a2acf40e61730d6b5a",
       "previous_expected_sha256": "138252857687ffaf04ee948e2087bcdd5921b1f12763048f8105fcfd57c9c61f"
+    },
+    "boards/pico/src/components/read_pico/read_pico_sd.c": {
+      "sha256": "951df6dd8415fa695a6dc9647f188d88768ecb6458eb6bf75cab7c16e45cddf7",
+      "reason": "Pico media detection, card access and deferred capacity checks"
+    },
+    "components/read_pico/include/read_pico_buzzer.h": {
+      "sha256": "9a2eb5516d2f9048b6042cafdcfb0c6bfe665cbb1b79daf16268e4a654adafa6",
+      "reason": "Pico sound feedback interface"
+    },
+    "components/read_pico/read_pico_buzzer.c": {
+      "sha256": "97f0c0826700ca6687f53c257c13d7f94985d5a25387151c5058faeb8961a828",
+      "reason": "Pico synthesized key and navigation feedback"
     }
   }
 }

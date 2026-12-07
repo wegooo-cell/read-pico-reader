@@ -41,8 +41,7 @@ typedef struct {
 
 #define TTF_FONT_BUILTIN "builtin"
 
-/// 同时驻留的字体数。0 号槽固定给系统字体，1..N 按需装载书籍内嵌字体。
-/// Resident faces. Slot 0 is always the system face; slots 1..N hold embedded book faces.
+/// Book layout uses slot 0 for its base face and slots 1–3 for embedded fonts.
 #define TTF_FONT_SLOTS 4
 #define TTF_FONT_SLOT_SYSTEM 0
 
@@ -61,8 +60,7 @@ bool ttf_font_slot_ready(int slot);
 /// 该槽的 cmap 是否覆盖 text 的每个字符；槽未就绪时返回 false。
 /// Whether the slot's cmap covers every character of text; false when the slot is empty.
 bool ttf_font_slot_has_text(int slot, const char* text);
-/// 关闭 0 号以外的所有槽并释放其字节，游标回到系统字体。
-/// Close every slot but 0, free its bytes, and put the cursor back on the system face.
+/// Release embedded fonts and restore the current context's base face.
 void ttf_font_close_embedded(void);
 
 /// 灰阶字覆盖率伽马。小于 1 抬中间覆盖率，抗锯齿边缘更深；满墨仍是 0。
@@ -86,6 +84,9 @@ void ttf_font_close_embedded(void);
 esp_err_t ttf_font_init(void);
 esp_err_t ttf_font_open(const char* path);
 esp_err_t ttf_font_open_builtin(void);
+#if !KIIKO_BOARD_METALIO47
+void ttf_font_set_reader_context(bool reading);
+#endif
 #if KIIKO_BOARD_METALIO47
 #include <stdatomic.h>
 typedef struct ttf_font_prepared ttf_font_prepared_t;
@@ -108,6 +109,10 @@ typedef bool (*ttf_face_draw_fn)(void *context);
 /// 绘制期间使用指定字体，随后还原活动槽和字体分段；调用方持有绘制锁。
 /// Use the chosen face for the draw and restore the prior slot and runs. Caller holds the draw lock.
 bool ttf_font_draw_with_path(const char *path, ttf_face_draw_fn draw, void *context);
+#if !KIIKO_BOARD_METALIO47
+/// 生成不依赖原文件的系统字形子集。/ Build a standalone system-face subset within the storage budget.
+esp_err_t ttf_font_convert_system(const char *source, const char *destination, size_t limit);
+#endif
 bool ttf_font_is_builtin(void);
 bool ttf_font_path_is_builtin(const char* path);
 void ttf_font_unload(void);
@@ -137,6 +142,10 @@ void ttf_draw_text_px(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
 );
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+void ttf_draw_ui_text_px(uint8_t *fb, int x, int y, int px, const char *text,
+                         enum EpdFontFlags align, uint8_t fg);
+#endif
 /// Cache the system status glyphs before switching the active font. NULL clears the cache.
 void ttf_status_capture(const char *signature, int number_px, int signature_px);
 /// Draw from the status cache without selecting a font or reading the card.
@@ -192,6 +201,12 @@ int ttf_vertical_text_height_px(int pixel_height, const char* text, int tracking
 
 void ttf_measure_line(int size, const char* text, int* above, int* below);
 void ttf_measure_line_px(int pixel_height, const char* text, int* above, int* below);
+#if KIIKO_PICO_RESCUE_LAYOUT
+/// Exact raster bounds for pagination, without allocating or writing glyph bitmaps.
+void ttf_measure_layout_line_px(int pixel_height, const char *text, int *above, int *below);
+/// 临时切换排版测量的笔画粗细并返回旧值，调用者须在绘制前恢复。/ Swap the layout measurement stroke; restore the returned value before drawing.
+int ttf_layout_measure_stroke(int stroke);
+#endif
 int ttf_text_width_px(int pixel_height, const char* text);
 
 /// 绘制期的字体切换点：从 offset 起改用 slot，直到下一个切换点。
@@ -232,6 +247,9 @@ void ttf_font_cache_clear(void);
 /// faces loaded; returns the bytes reclaimed. Call it before opening a book: the system face's
 /// cache is the easiest PSRAM to reclaim and embedded faces need exactly that room.
 size_t ttf_font_cache_clear_all(void);
+#if KIIKO_PICO_RESCUE_LAYOUT
+void ttf_font_flush_glyph_cache(void);
+#endif
 void ttf_bench_begin(void);
 void ttf_bench_end(ttf_bench_stats_t* out);
 #if KIIKO_BOARD_METALIO47

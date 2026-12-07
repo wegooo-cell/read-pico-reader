@@ -12,18 +12,30 @@ unit=r'''
 #include <stdio.h>
 #include <string.h>
 #include "book_import.h"
+#define KIIKO_BOARD_METALIO47 0
 enum{BOOK_LIBRARY_UNSET,BOOK_LIBRARY_SELECTED,BOOK_LIBRARY_ALL};
 enum{SHELF,BULK,APP_REDRAW_NONE,APP_REDRAW_PAGE,UI_GRAY_BLACK,UI_GRAY_WHITE,EPD_DRAW_ALIGN_CENTER,EPD_DRAW_ALIGN_LEFT,UI_ICON_BOOK_OPEN,UI_ICON_X};
-typedef int app_redraw_t;typedef struct{int leaf;}app_ctx_t;typedef struct{int x,y,width,height;}EpdRect;
+typedef int app_redraw_t;typedef struct{int leaf,now_ms;bool consumed,request_app;}app_ctx_t;typedef struct{int x,y,width,height;}EpdRect;
 typedef struct{char path[40];bool selected,shelved,is_dir;}shelf_entry_t;
 static shelf_entry_t s_shelf[8];static int s_count,s_view,s_filter,s_poll_ms,s_visible_count,s_category_selected,s_rescan_leaf;
 static bool s_manage_books,s_rescan_prompt,s_import_all_pending,s_import_return_bulk,s_import_candidates,s_library_setup_pending,s_shelf_cache_valid,s_scan_pending,s_bulk_selecting,s_bulk_grid,s_sort_menu;
 static bool s_editor_from_bulk;static char s_requested_open[288];
+static bool s_shelf_prepare_pending,s_shelf_read_index,s_shelf_ring_presented,s_shelf_ring_animated;
+static int s_shelf_input_ms;
+static bool tap_pending,mount_pending;
+static unsigned prepare_calls;
+typedef struct{int unused;}read_pico_sd_info_t;
+static struct{EpdRect settle_area;}s_margin_drag;
+static void reader_margin_preview_release(void) {}
+static bool shelf_loading_interrupted(void *context){return tap_pending||((app_ctx_t *)context)->request_app;}
+static int read_pico_sd_get_info(read_pico_sd_info_t *media){(void)media;return mount_pending?ESP_ERR_NOT_FINISHED:ESP_OK;}
+static bool shelf_cache_load(app_ctx_t *ctx,bool background){(void)ctx;(void)background;return false;}
 static char s_query[64],s_shelf_warning[128],s_batch_message[128],s_message[128],s_manage_dir[288];
 static int mode=BOOK_LIBRARY_UNSET,error,write_error,invalidations,aborts,commits,begins,sorts,cover_invalidations;
 static bool members[8],staged[8],hidden[8],choices[8],running;static unsigned unhide_failed;
 static bool (*is_hidden_cb)(const char*),(*unhide_cb)(const char*);
 static int book_library_mode(void){return mode;}static int book_library_error(void){return error;}
+static int book_library_prepare(bool (*cancel)(void *),void *ctx){++prepare_calls;return cancel(ctx)?ESP_ERR_NOT_FINISHED:error;}
 static bool book_library_contains(const char*p){return mode==BOOK_LIBRARY_ALL||members[p[0]-'0'];}
 static void book_library_invalidate(void){++invalidations;}
 static int book_library_begin(bool all){++begins;memcpy(staged,members,sizeof(staged));if(all)memset(staged,1,sizeof(staged));return write_error;}
@@ -35,6 +47,13 @@ static void book_library_abort(void){++aborts;}
 static int book_library_reset(void){if(write_error)return write_error;memset(members,0,sizeof(members));memset(staged,0,sizeof(staged));mode=BOOK_LIBRARY_UNSET;++commits;return ESP_OK;}
 static bool shelf_hidden_load(const char*p){return hidden[p[0]-'0'];}
 static bool shelf_hidden_save(const char*p,bool value){hidden[p[0]-'0']=value;return true;}
+typedef unsigned nvs_handle_t;
+enum {NVS_READONLY};
+#define SHELF_HIDDEN_NS "hidden"
+static int nvs_open(const char *name,int flags,nvs_handle_t *h){(void)name;(void)flags;*h=1;return ESP_OK;}
+static void nvs_close(nvs_handle_t h){assert(h==1);}
+static bool shelf_hidden_read_handle(nvs_handle_t h,const char *path){assert(h==1);return shelf_hidden_load(path);}
+static bool book_library_contains_prepared(const char *path){return book_library_contains(path);}
 book_import_selection_t book_import_selection(const char*p){return choices[p[0]-'0']?BOOK_IMPORT_EXPLICIT:BOOK_IMPORT_NONE;}
 esp_err_t book_import_select(const char*p,bool dir,bool value){(void)dir;choices[p[0]-'0']=value;return ESP_OK;}
 unsigned book_import_choice_count(void){unsigned n=0;for(int i=0;i<8;++i)n+=choices[i];return n;}
@@ -68,14 +87,45 @@ static void ui_text_vc(uint8_t*f,int x,int y,int p,const char*t,int a,bool i){(v
 unit+=(R/'main/apps/book_library_ui.inc').read_text()
 for suffix,source in [('s31',R/'main/apps/app_book.c'),('pico',R/'boards/pico/src/main/apps/app_book.c')]:
     enter=function('on_enter',source)
-    tail=enter[enter.rindex('    if(s_view==SHELF && !s_requested_open[0]){'):]
-    unit+='static void return_'+suffix+'(app_ctx_t *ctx){\n'+tail+'\n'
+    if suffix == 'pico':
+        entry = '    s_shelf_prepare_pending = s_view == SHELF && !s_requested_open[0];'
+        assert entry in enter
+        unit += function('shelf_filter_prepared', source) + '\n'
+        unit += function('shelf_prepare_tick', source) + '\n'
+        tail = enter[enter.rindex(entry):enter.rindex('}')]
+        tail += '    if (s_shelf_prepare_pending) (void)shelf_prepare_tick(ctx);\n}'
+    else:
+        tail = enter[enter.rindex('    if(s_view==SHELF && !s_requested_open[0]){'):]
+    unit += 'static void return_' + suffix + '(app_ctx_t *ctx){\n' + tail + '\n'
     leave=function('book_on_exit',source)
     prefix=leave[:leave.index('    s_lock_reader_path[0]')]
     unit+=prefix.replace('book_on_exit','leave_'+suffix,1)+'    (void)ctx;\n}\n'
 unit+=r'''
 static void populate(void){s_count=s_visible_count=4;for(int i=0;i<4;++i){snprintf(s_shelf[i].path,40,"%d.txt",i);s_shelf[i].selected=false;s_shelf[i].shelved=false;}}
-int main(void){app_ctx_t ctx={20};uint8_t fb=0;
+int main(void){app_ctx_t ctx={.leaf=20};uint8_t fb=0;
+ // A published loading shelf accepts navigation and postpones storage before the import prompt.
+ s_view=SHELF;s_shelf_read_index=s_scan_pending=true;
+ tap_pending=true;return_pico(&ctx);
+ assert(s_shelf_prepare_pending&&s_shelf_read_index&&!s_library_setup_pending&&!prepare_calls);
+ tap_pending=false;mount_pending=true;
+ assert(shelf_prepare_tick(&ctx)==APP_REDRAW_NONE&&s_shelf_prepare_pending&&!prepare_calls);
+ mount_pending=false;
+ assert(shelf_prepare_tick(&ctx)==APP_REDRAW_PAGE&&!s_shelf_prepare_pending&&!s_scan_pending&&s_library_setup_pending);
+ assert(prepare_calls==1);
+ s_shelf_ring_presented=s_shelf_ring_animated=true;
+ leave_pico(&ctx);
+ assert(!s_shelf_ring_presented&&!s_shelf_ring_animated);
+ // A rescan tap during preparation paints feedback without changing enrollment or queuing a reset.
+ s_view=BULK;s_scan_pending=true;members[3]=true;
+ int initial_commits=commits;
+ for(int i=0;i<3;++i)assert(library_restart_import(&ctx)==APP_REDRAW_PAGE&&s_rescan_wait_notice&&members[3]&&commits==initial_commits&&strstr(s_batch_message,"正在准备"));
+ assert(library_rescan_notice_tick()==APP_REDRAW_NONE&&members[3]&&commits==initial_commits);
+ s_scan_pending=false;assert(library_rescan_notice_tick()==APP_REDRAW_PAGE&&!s_rescan_wait_notice&&strstr(s_batch_message,"已就绪")&&members[3]&&commits==initial_commits);
+ assert(library_rescan_notice_tick()==APP_REDRAW_NONE);
+ s_scan_pending=true;library_restart_import(&ctx);s_scan_pending=false;error=ESP_FAIL;
+ assert(library_rescan_notice_tick()==APP_REDRAW_PAGE&&strstr(s_batch_message,"准备失败")&&members[3]&&commits==initial_commits);error=0;
+ s_scan_pending=true;library_restart_import(&ctx);s_view=SHELF;assert(library_rescan_notice_tick()==APP_REDRAW_NONE&&!s_rescan_wait_notice&&members[3]);
+ s_scan_pending=false;members[3]=false;s_batch_message[0]=0;
  // 切页和关闭都不完成导入；下一次真实on_enter重新显示弹窗。
  // Navigation and dismissal retain enrollment; the actual entry branch restores the prompt.
  for(int board=0;board<2;++board)for(int page=0;page<3;++page){
@@ -120,7 +170,7 @@ int main(void){app_ctx_t ctx={20};uint8_t fb=0;
 
  // 重扫先清空持久成员；失败保留原列表，取消及切页不恢复旧成员。
  // Rescan resets membership first; failures preserve it and cancellation cannot restore it.
- s_view=BULK;s_manage_books=false;s_count=s_visible_count=2;s_library_setup_pending=false;
+ s_view=BULK;s_manage_books=false;s_count=s_visible_count=2;s_library_setup_pending=false;s_scan_pending=false;
  s_shelf[0].selected=true;s_sort_menu=true;ctx.leaf=4;strcpy(s_query,"old");
  int before_commits=commits;write_error=ESP_FAIL;
  assert(library_restart_import(&ctx)==APP_REDRAW_PAGE&&s_view==BULK&&s_count==2&&members[3]&&commits==before_commits&&!s_library_setup_pending&&s_batch_message[0]);
@@ -142,6 +192,10 @@ with tempfile.TemporaryDirectory(prefix='library-ui-') as d:
  subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-variable','-fsanitize=address,undefined','-I'+str(p),'-I'+str(R/'main/book'),str(p/'test.c'),'-o',str(p/'test')],check=True);subprocess.run([str(p/'test')],check=True)
 for source in [R/'main/apps/app_book.c',R/'boards/pico/src/main/apps/app_book.c']:
  text=source.read_text();assert '#include "apps/book_library_ui.inc"' in text
- assert 'if (s_shelf_cache_valid && !s_import_candidates&&!s_manage_books) shelf_cache_save();' in text
- assert 'if(!s_import_candidates&&!s_manage_books)shelf_added_load();' in text
+ if 'pico' in source.parts:
+  assert 'shelf_cache_save(ctx)' in text
+  assert 'shelf_added_load(ctx)' in text
+ else:
+  assert 'if (complete && !s_import_candidates&&!s_manage_books) shelf_cache_save();' in text
+  assert 'if(!s_import_candidates&&!s_manage_books)shelf_added_load();' in text
  assert 's_import_candidates&&book_import_running()' in text

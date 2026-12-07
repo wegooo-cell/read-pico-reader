@@ -21,6 +21,7 @@
 #include "book_weread_cover.h"
 #include "book_epub.h"
 #include "book_progress.h"
+#include "book_card_records.h"
 #include "book_title.h"
 #include "epdiy.h"
 #include "esp_heap_caps.h"
@@ -244,7 +245,8 @@ bool book_ticket_draw(uint8_t *fb, bool reader_background) {
     uint32_t day = local_day();
     unsigned cover_width=0,cover_height=0;
     uint8_t *gray = cover_load(path, title, author, &cover_width, &cover_height);
-    cover_background_draw(fb, gray, cover_width, cover_height);
+    if (KIIKO_BOARD_METALIO47 || !reader_background)
+        cover_background_draw(fb, gray, cover_width, cover_height);
     ticket_shadow_draw(fb);
     ticket_paper_draw(fb);
     ui_text(fb, 82, 98, 28, "kiikoread  /  阅读票根", EPD_DRAW_ALIGN_LEFT, false);

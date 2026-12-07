@@ -1,9 +1,15 @@
 /* Shared ticket persistence and time formatting. / 双机共用票根持久化与时长格式。 */
+#include "book_card_records.h"
 #define TICKET_DAY_MS UINT64_C(86400000)
 #define TICKET_STATS_MAGIC UINT32_C(0x52505432)
 #define TICKET_POSITION_MAGIC UINT32_C(0x52505031)
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+#define TICKET_READ(handle, key, out, length) book_card_read_legacy(BOOK_CARD_TICKET, key, out, length)
+#else
+#define TICKET_READ(handle, key, out, length) nvs_get_blob(handle, key, out, length)
 static const char *const ticket_namespace = KIIKO_BOARD_METALIO47 ? "mt_ticket" : "rp_ticket";
+#endif
 
 typedef struct {
     uint32_t magic, day;
@@ -55,8 +61,9 @@ static uint32_t plus_u32(uint32_t old, uint32_t add) {
 }
 
 static esp_err_t stats_read(nvs_handle_t h, ticket_stats_t *out) {
+    (void)h;
     size_t len = sizeof(*out);
-    esp_err_t err = nvs_get_blob(h, "reading_ms", out, &len);
+    esp_err_t err = TICKET_READ(h, "reading_ms", out, &len);
     if (err == ESP_OK)
         return len == sizeof(*out) && out->magic == TICKET_STATS_MAGIC ? ESP_OK : ESP_ERR_INVALID_STATE;
     if (err != ESP_ERR_NVS_NOT_FOUND) return err;
@@ -64,7 +71,7 @@ static esp_err_t stats_read(nvs_handle_t h, ticket_stats_t *out) {
     *out = (ticket_stats_t){.magic = TICKET_STATS_MAGIC};
     legacy_ticket_stats_t totals = {0};
     len = sizeof(totals);
-    err = nvs_get_blob(h, "stats", &totals, &len);
+    err = TICKET_READ(h, "stats", &totals, &len);
     if (err == ESP_OK && len == sizeof(totals) && totals.magic == UINT32_C(0x52505431)) {
         out->total_ms = totals.total_seconds > UINT64_MAX / 1000 ? UINT64_MAX : totals.total_seconds * 1000;
         out->total_turns = totals.total_turns;
@@ -75,7 +82,7 @@ static esp_err_t stats_read(nvs_handle_t h, ticket_stats_t *out) {
     }
     struct {uint32_t magic, day[32], seconds[32];} month;
     len = sizeof(month);
-    err = nvs_get_blob(h, "heat32", &month, &len);
+    err = TICKET_READ(h, "heat32", &month, &len);
     if (err == ESP_OK && len == sizeof(month) && month.magic == UINT32_C(0x52504832)) {
         for (unsigned i = 0; i < 32; ++i)
             if (month.day[i] && month.day[i] % 32 == i)
@@ -84,7 +91,7 @@ static esp_err_t stats_read(nvs_handle_t h, ticket_stats_t *out) {
         if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return err;
         struct {uint32_t magic, day[30], seconds[30];} heat;
         len = sizeof(heat);
-        err = nvs_get_blob(h, "heatmap", &heat, &len);
+        err = TICKET_READ(h, "heatmap", &heat, &len);
         if (err == ESP_OK && len == sizeof(heat) && heat.magic == UINT32_C(0x52504831)) {
             for (unsigned i = 0; i < 30; ++i) if (heat.day[i] && heat.day[i] % 30 == i) {
                 ticket_day_t *slot = &out->days[heat.day[i] % 32];
@@ -107,19 +114,25 @@ static esp_err_t stats_read(nvs_handle_t h, ticket_stats_t *out) {
 
 static void stats_load(ticket_stats_t *out) {
     memset(out, 0, sizeof(*out));
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (stats_read(0, out) != ESP_OK) memset(out, 0, sizeof(*out));
+#else
     nvs_handle_t h;
     if (nvs_open(ticket_namespace, NVS_READONLY, &h) != ESP_OK) return;
     if (stats_read(h, out) != ESP_OK) memset(out, 0, sizeof(*out));
     nvs_close(h);
+#endif
 }
 
 esp_err_t book_ticket_record(uint32_t day, uint32_t milliseconds, uint32_t turns) {
     if (!milliseconds && !turns) return ESP_OK;
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(ticket_namespace, NVS_READWRITE, &h);
-    if (err != ESP_OK) return err;
+    nvs_handle_t h = 0;
+#if !KIIKO_PICO_RESCUE_LAYOUT
+    esp_err_t opened = nvs_open(ticket_namespace, NVS_READWRITE, &h);
+    if (opened != ESP_OK) return opened;
+#endif
     ticket_stats_t stats;
-    err = stats_read(h, &stats);
+    esp_err_t err = stats_read(h, &stats);
     if (err == ESP_OK) {
         stats.total_ms = UINT64_MAX - stats.total_ms < milliseconds ? UINT64_MAX : stats.total_ms + milliseconds;
         stats.total_turns = plus_u32(stats.total_turns, turns);
@@ -133,10 +146,16 @@ esp_err_t book_ticket_record(uint32_t day, uint32_t milliseconds, uint32_t turns
         }
         // 单条记录提交总计和每日数据，保留读取旧格式的能力。
         // Commit totals and daily data in one record, retaining legacy reads.
+#if KIIKO_PICO_RESCUE_LAYOUT
+        err = book_card_write(BOOK_CARD_TICKET, "reading_ms", &stats, sizeof(stats));
+#else
         err = nvs_set_blob(h, "reading_ms", &stats, sizeof(stats));
         if (err == ESP_OK) err = nvs_commit(h);
+#endif
     }
+#if !KIIKO_PICO_RESCUE_LAYOUT
     nvs_close(h);
+#endif
     return err;
 }
 
@@ -199,11 +218,15 @@ void book_ticket_note_position(const char *path, const book_progress_t *progress
         s_position_saved = false;
     }
     if (!saved || s_position_saved) return;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    s_position_saved = book_card_write(BOOK_CARD_TICKET, "position", &s_position, sizeof(s_position)) == ESP_OK;
+#else
     nvs_handle_t h;
     if (nvs_open(ticket_namespace, NVS_READWRITE, &h) != ESP_OK) return;
     if (nvs_set_blob(h, "position", &s_position, sizeof(s_position)) == ESP_OK)
         s_position_saved = nvs_commit(h) == ESP_OK;
     nvs_close(h);
+#endif
 }
 
 static bool position_for_ticket(const char *path, uint32_t size, bool from_reader,
@@ -218,10 +241,14 @@ static bool position_for_ticket(const char *path, uint32_t size, bool from_reade
     if (!saved) return false;
     ticket_position_t position;
     size_t len = sizeof(position);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    const esp_err_t err = TICKET_READ(0, "position", &position, &len);
+#else
     nvs_handle_t h;
     if (nvs_open(ticket_namespace, NVS_READONLY, &h) != ESP_OK) return true;
-    const esp_err_t err = nvs_get_blob(h, "position", &position, &len);
+    const esp_err_t err = TICKET_READ(h, "position", &position, &len);
     nvs_close(h);
+#endif
     if (err == ESP_OK && len == sizeof(position) && position.magic == TICKET_POSITION_MAGIC &&
         position.size == size && position.block == progress->chapter && position.offset == progress->byte_off &&
         !strncmp(position.path, path, sizeof(position.path)) &&

@@ -531,6 +531,7 @@ static void xTaskNotifyGive(void *t){(void)t;}
 #define UI_LOCK_HEIGHT 1216
 static void next_chapter_clear(void);
 '''
+    unit += function('reader_progress', BOOK) + '\n'
     unit += function('save_progress', BOOK) + '\n'
     unit += function('invalidate_prep', BOOK) + '\n'
     unit += preload_block + '\n'

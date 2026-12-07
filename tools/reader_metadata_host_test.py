@@ -16,7 +16,7 @@ unit = r'''
 #include <stdio.h>
 #include <string.h>
 #include "ui_reader_layout.h"
-enum {READING,SHELF,READER_PANEL_NONE,READER_PANEL_OTHER,READER_PANEL_TOUCH_SETTINGS,READER_PANEL_TOUCH_MORE,MODE_DU,EPD_DRAW_ALIGN_LEFT,EPD_DRAW_ALIGN_RIGHT,EPD_DRAW_ALIGN_CENTER,UI_ICON_BOOK_BOOKMARK,UI_ICON_BOOK,UI_ICON_EXPAND};
+enum {READING,SHELF,READER_PANEL_NONE,READER_PANEL_OTHER,READER_PANEL_TOUCH_SETTINGS,READER_PANEL_TOUCH_MORE,MODE_DU,MODE_GL16,EPD_DRAW_ALIGN_LEFT,EPD_DRAW_ALIGN_RIGHT,EPD_DRAW_ALIGN_CENTER,UI_ICON_BOOK_BOOKMARK,UI_ICON_BOOK,UI_ICON_EXPAND};
 enum EpdDrawError {EPD_DRAW_SUCCESS,EPD_DRAW_OTHER_ERROR};
 typedef enum {APP_REDRAW_NONE,APP_REDRAW_DONE} app_redraw_t;
 typedef struct {bool touched;} touch_t;
@@ -89,6 +89,11 @@ static void lock_draw(void){}
 static void unlock_draw(void){}
 static void ui_text_set_system_scale(bool scale){assert(!scale);}
 '''
+if separate_footer:
+    unit = unit.replace('E0470_FOLLOW_WAVEFORM;', 'E0470_WAVEFORM;')
+    unit = unit.replace('wave==&E0470_FOLLOW_WAVEFORM&&mode==MODE_DU',
+                        'wave==&E0470_WAVEFORM&&mode==MODE_GL16')
+    unit += 'static const int *display_main_gray_waveform(void){return &E0470_WAVEFORM;}\n'
 for name in ['draw_reader_header','progress_rect','reader_footer_progress']:
     unit += function(name, source)+'\n'
 if separate_footer:
@@ -172,7 +177,7 @@ int main(void){
  s_reader_footer_pending=true;s_view=SHELF;assert(reader_metadata_tick(&ctx)==APP_REDRAW_NONE&&!s_reader_footer_pending);
  s_view=READING;s_reader_footer_pending=true;s_text=NULL;assert(reader_metadata_tick(&ctx)==APP_REDRAW_NONE&&!s_reader_footer_pending);s_text="body";
  }
- puts("PASS: OFF status/chapter/page-count/percentage with fixed1194/downward6px bar; ON release1207/3px line without text/header or minute overwrite; idle deadline, touch/navigation/panel guards, one FOLLOW DU footer crop, retry and exit cancellation");
+ puts("PASS: OFF status/chapter/page-count/percentage with fixed1194/downward6px bar; ON release1207/3px line without text/header or minute overwrite; idle deadline, touch/navigation/panel guards, independent footer crop, retry and exit cancellation");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='reader-metadata-') as temporary:

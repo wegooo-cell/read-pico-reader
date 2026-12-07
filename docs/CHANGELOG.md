@@ -1,3 +1,10 @@
+## PICO 0.5.0 Beta 3
+
+- 松开阅读字号滑块后优先重排和绘制当前页，空闲时保存进度。
+- 同步 PICO 首页组件、书架及封面缓存、阅读排版、锁屏和设备设置。
+
+English: Faster reading-size changes, plus updated Pico widgets, cover caching, layout, lock screens, and settings.
+
 ## 第二批修正（未发布 / Unreleased）
 
 - 封面迁移遇到建目录、读取目标状态或改名失败时保留唯一旧缓存；目标已存在时保留旧副本供损坏回退，不阻塞其他文件迁移。

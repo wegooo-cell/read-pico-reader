@@ -1,7 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
- * 中文：长按电源的滑动关机层；参考MokuReader液态玻璃，控件底图只在打开时存入PSRAM，关闭释放。
- * English: Slide-to-off layer with liquid glass inspired by MokuReader; snapshot controls in PSRAM on open and release on close.
+ * 中文：白底滑动关机页；控件底图只在打开时存入PSRAM，关闭释放。
+ * English: White slide-to-off screen; snapshot controls in PSRAM on open and release on close.
  * 用户修订：滑动和点按只恢复控件底图并绘制局部反馈，不重新模糊、排字、写设置或调用硬件。
  * User revision: movement/presses restore cached controls without reblurring, shaping text, settings writes or hardware calls.
  */
@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ui_kit.h"
-#include "ui_glass.h"
 #include "esp_heap_caps.h"
 
 enum { HIT_NONE, HIT_SLIDER, HIT_RESTART, HIT_CANCEL };
@@ -168,21 +167,18 @@ static void control_restore(uint8_t *fb,int slot,EpdRect r,EpdRect dirty) {
 static bool control_overlap(EpdRect a,EpdRect b) {
     return a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<a.y+a.height;
 }
-static void power_control_base(uint8_t *fb,int slot,bool glass) {
+static void power_control_base(uint8_t *fb,int slot) {
     EpdRect r=slot?power_button_rect(slot):power_track_rect();
     int radius=slot?UI_POWER_BUTTON_R:UI_POWER_TRACK_H/2;
-    if(!glass||!ui_glass_panel(fb,r,radius,25,160)){
-        ui_fill_round_rect(fb,r,radius,slot?0xf0:0xd0);
-        ui_draw_control_frame(fb,r,radius,0x70);
-    }
+    ui_fill_round_rect(fb,r,radius,0x80);
     if(!slot){
-        ui_text_box(fb,(EpdRect){r.x+80,r.y+45,r.width-160,60},40,"滑动关机",EPD_DRAW_ALIGN_CENTER,false);
+        ui_text_box(fb,(EpdRect){r.x+80,r.y+45,r.width-160,60},40,"滑动关机",EPD_DRAW_ALIGN_CENTER,true);
         return;
     }
     int cx=r.x+r.width/2,cy=r.y+r.height/2;
     // 重启和取消都用图标库的描边字形，和锁、电源同一套线宽。/ Restart and cancel both use the icon set's stroke marks, matching the lock and power line weight.
-    ui_draw_icon(fb,cx,cy-20,44,slot==1?UI_ICON_ROTATE_CW:UI_ICON_X,UI_GRAY_BLACK);
-    ui_text_box(fb,(EpdRect){cx-66,cy+18,132,38},24,slot==1?"重启":"取消",EPD_DRAW_ALIGN_CENTER,false);
+    ui_draw_icon(fb,cx,cy-20,44,slot==1?UI_ICON_ROTATE_CW:UI_ICON_X,UI_GRAY_WHITE);
+    ui_text_box(fb,(EpdRect){cx-66,cy+18,132,38},24,slot==1?"重启":"取消",EPD_DRAW_ALIGN_CENTER,true);
 }
 void ui_power_dialog_end(void) {
     heap_caps_free(s_control_backdrop);s_control_backdrop=NULL;
@@ -193,26 +189,27 @@ void ui_power_dialog_draw_controls(uint8_t *fb,const ui_power_dialog_t *dialog,E
         EpdRect r=slot?power_button_rect(slot):power_track_rect();
         if(!control_overlap(r,dirty))continue;
         if(s_control_backdrop)control_restore(fb,slot,r,dirty);
-        else power_control_base(fb,slot,false);
+        else power_control_base(fb,slot);
         if(!slot){
             int cx=UI_POWER_THUMB_X+dialog->position;
-            epd_fill_circle(cx,UI_POWER_THUMB_Y,UI_POWER_THUMB_R,0xc8,fb);
-            ui_draw_icon(fb,cx,UI_POWER_THUMB_Y,52,UI_ICON_POWER,UI_GRAY_BLACK);
+            epd_fill_circle(cx,UI_POWER_THUMB_Y,UI_POWER_THUMB_R,0x50,fb);
+            ui_draw_icon(fb,cx,UI_POWER_THUMB_Y,52,UI_ICON_POWER,UI_GRAY_WHITE);
         }else if(dialog->pressed&&dialog->hit==slot+1){
             // 内环不覆盖文字或图标，抬手从缓存恢复原灰阶，不出现方框。
             // The inner ring avoids labels/icons; release restores original gray pixels without a box.
             for(int rr=UI_POWER_BUTTON_R-8;rr>=UI_POWER_BUTTON_R-11;--rr)
-                epd_draw_circle(r.x+r.width/2,r.y+r.height/2,rr,UI_GRAY_BLACK,fb);
+                epd_draw_circle(r.x+r.width/2,r.y+r.height/2,rr,0x50,fb);
         }
     }
 }
 void ui_power_dialog_draw(uint8_t *fb,const ui_power_dialog_t *dialog) {
     if(!fb||!dialog)return;
     ui_power_dialog_end();
+    ui_clear_page(fb);
     size_t bytes=control_bytes(power_track_rect())+2*control_bytes(power_button_rect(1));
     s_control_backdrop=heap_caps_malloc(bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     for(int slot=0;slot<3;++slot){
-        power_control_base(fb,slot,s_control_backdrop!=NULL);
+        power_control_base(fb,slot);
         control_save(fb,slot,slot?power_button_rect(slot):power_track_rect());
     }
     ui_power_dialog_draw_controls(fb,dialog,ui_power_dialog_rect());

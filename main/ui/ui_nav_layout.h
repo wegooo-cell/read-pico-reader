@@ -9,7 +9,14 @@
 #define UI_NAV_TOUCH_TOP (UI_NAV_TOP - 16)
 #define UI_NAV_MARKER_TOP (UI_NAV_TOP + 1)
 #define UI_NAV_MARKER_BOTTOM (UI_NAV_TOP + 6)
-// 内容向内收至32列边界；横条单独短刷或并入快刷，外扩范围均止于图标首笔之前。
+#define UI_NAV_MARKER_SCAN_END ((UI_NAV_MARKER_BOTTOM + 31) & ~31)
+#if !KIIKO_BOARD_METALIO47
+#define UI_NAV_SELECTION_TOP (UI_NAV_TOP + 20)
+#define UI_NAV_SELECTION_BOTTOM (UI_NAV_SELECTION_TOP + 64)
+#define UI_NAV_BACK_LEFT 506
+#define UI_NAV_BACK_TOP 1163
+#define UI_NAV_BACK_WIDTH 128
+#endif
+// 内容向内收至32列边界。
 // Round content inward to 32 columns; marker-only or fused fast scans end before any icon ink.
 #define UI_NAV_REFRESH_END (UI_NAV_TOP & ~31)
-#define UI_NAV_MARKER_SCAN_END ((UI_NAV_MARKER_BOTTOM + 31) & ~31)

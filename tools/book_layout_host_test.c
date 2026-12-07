@@ -807,6 +807,7 @@ int main(void) {
     book_layout_draw_page(&fb, 0, r, 10);
     assert(!strcmp(drawn, "abc") && last_tracking_px == -2);
     book_layout_set_typography(0);
+#if KIIKO_BOARD_METALIO47
     book_layout_set_first_line_indent(2);
     r = (EpdRect){10, 20, 400, 120};
     assert(book_layout_build("甲乙丙丁", strlen("甲乙丙丁"), r, 40));
@@ -915,6 +916,68 @@ int main(void) {
     book_layout_set_reading_line_offset(0);
     book_layout_set_reading_line(0);
     book_layout_set_vertical(false);
+#else
+    book_layout_set_spacing(150, 0);
+    book_layout_set_first_line_indent(0);
+    const char guide_text[] = "甲乙\n丙丁\n戊己";
+    r = (EpdRect){10, 20, 400, 190};
+    book_layout_set_reading_line(1);
+    book_layout_set_reading_line_full(true);
+    assert(book_layout_build(guide_text, strlen(guide_text), r, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(test_guide_segments == 2 * ((r.width + 30) / 31));
+    assert(test_guide_first_x == r.x && test_guide_first_y == 69 && test_guide_last_y == 129);
+    assert(test_guide_height == 2 && test_guide_gray == 0x50);
+    const int dashed_count = test_guide_segments;
+    book_layout_draw_cursor_t guide_cursor = {0};
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    int slice;
+    do { slice = book_layout_draw_slice(&fb, 0, r, 40, &guide_cursor); assert(slice >= 0); } while (!slice);
+    assert(test_guide_segments == dashed_count && test_guide_first_y == 69 && test_guide_last_y == 129);
+
+    book_layout_set_reading_line(2);
+    book_layout_set_reading_line_full(false);
+    book_layout_set_reading_line_offset(8);
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(test_guide_segments > 0 && test_guide_segments < 2 * ((r.width + 12) / 13));
+    assert(test_guide_first_y == 69 && test_guide_last_y == 129);
+
+    book_layout_set_spacing(100, 0);
+    assert(book_layout_build(guide_text, strlen(guide_text), r, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(test_guide_segments == 0);
+    book_layout_set_spacing(150, 0);
+    assert(book_layout_build("甲乙", strlen("甲乙"), r, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(test_guide_segments == 0);
+
+    book_layout_set_vertical(true);
+    book_layout_set_reading_line(1);
+    book_layout_set_reading_line_full(true);
+    r = (EpdRect){10, 20, 400, 120};
+    const char guide_columns[] = "甲乙丙丁戊";
+    assert(book_layout_build(guide_columns, strlen(guide_columns), r, 40));
+    vertical_draws = test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(vertical_draws == 2 && test_guide_segments == (r.height + 30) / 31);
+    assert(test_guide_first_x == last_vertical_x + 40 + (first_vertical_x - last_vertical_x - 42) / 2);
+    assert(test_guide_first_y == r.y && test_guide_second_y - test_guide_first_y == 31);
+    book_layout_set_reading_line_offset(0);
+    book_layout_set_reading_line(0);
+    book_layout_set_reading_line_full(false);
+    book_layout_set_vertical(false);
+    book_layout_set_spacing(150, 50);
+#endif
     // 右标点可在安全留白内悬挂，下一页必须仍从正文开始。/ Hang a closer safely without starting the next page with punctuation.
     book_layout_set_first_line_indent(0);
     r = (EpdRect){40, 0, 40, 15};

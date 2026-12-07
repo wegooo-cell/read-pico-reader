@@ -49,7 +49,10 @@ def check_partitions(problems, board, info):
     names = [row['name'] for row in rows]
     if len(names) != len(set(names)):
         fail(problems, f'{board.name}: duplicate partition names in {table.name}')
-    for required in ('nvs', 'otadata', 'ota_0', 'ota_1', 'storage'):
+    single_main = board.name == 'pico'
+    required_partitions = ('nvs', 'otadata', 'rescue', 'reader', 'font') if single_main else (
+        'nvs', 'otadata', 'ota_0', 'ota_1', 'storage')
+    for required in required_partitions:
         if required not in names:
             fail(problems, f'{board.name}: partition table has no {required!r} slot')
     flash = FLASH_SIZES.get(info.get('flash_size', '16MB'), 16 * 1024 * 1024)
@@ -61,7 +64,11 @@ def check_partitions(problems, board, info):
     if limit > flash:
         fail(problems, f'{board.name}: partitions end at 0x{limit:x}, beyond {flash // (1024 * 1024)} MiB flash')
     ota = [row for row in rows if row['type'] == 'app']
-    if len({row['size'] for row in ota}) > 1:
+    if single_main:
+        apps = {(row['name'], row['subtype']) for row in ota}
+        if apps != {('rescue', 'factory'), ('reader', 'ota_0')}:
+            fail(problems, f'{board.name}: expected one main application and a factory maintenance app')
+    elif len({row['size'] for row in ota}) > 1:
         fail(problems, f'{board.name}: OTA slots differ in size; rollback needs equal slots')
 
 

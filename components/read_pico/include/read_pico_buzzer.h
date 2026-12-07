@@ -63,6 +63,15 @@ typedef struct {
 
 esp_err_t read_pico_buzzer_tone(uint32_t frequency_hz, uint32_t duration_ms);
 
+typedef enum {
+    READ_PICO_BUZZER_BUTTON,
+    READ_PICO_BUZZER_KEYBOARD,
+    READ_PICO_BUZZER_NAVIGATION,
+} read_pico_buzzer_feedback_t;
+
+void read_pico_buzzer_feedback_play(read_pico_buzzer_feedback_t effect);
+void read_pico_buzzer_feedback_stop(void);
+
 esp_err_t read_pico_buzzer_score_play(void);
 esp_err_t read_pico_buzzer_score_stop(void);
 bool read_pico_buzzer_score_busy(void);

@@ -52,6 +52,7 @@ extern const app_desc_t app_onboarding;
 #include "usb_storage.h"
 #include "app_font_context.h"
 #include "ui_kit.h"
+#include "ui_boot_progress.h"
 #include "ui_font.h"
 #include "vcom_setup.h"
 
@@ -89,53 +90,20 @@ static bool resolve_vcom_at_boot(void) {
     return false;
 }
 
-// 极简启动画面直接借内建字形绘制，不读TF、不借阅读字体、不保存整屏位图。
-// Draw the minimal cold splash with built-in glyphs, without TF access, reader faces or a full-screen asset.
-static void draw_startup_frame(uint8_t *framebuffer) {
-    ui_clear_page(framebuffer);
-    const int cx = epd_rotated_display_width() / 2;
-    const int cy = epd_rotated_display_height() / 2;
-    static const char *const wordmark[] = {"K", "i", "i", "k", "o", "r", "e", "a", "d"};
-    static const char *const caption[] = {"准", "备", "资", "源"};
-    static const char *const caption_en[]={"P","r","e","p","a","r","i","n","g"," ","r","e","s","o","u","r","c","e","s"};
-    const struct {
-        const char *text;
-        const char *const *letters;
-        int count, px, tracking, gray, center_y;
-    } lines[] = {
-        {"Kiikoread", wordmark, 9, 72, 2, 0, cy - 50},
-        {app_setup_english()?"Preparing resources":"准备资源", app_setup_english()?caption_en:caption, app_setup_english()?19:4, 24, app_setup_english()?1:8, 7, cy + 20},
-    };
-    // 以实际字宽居中，疏朗品牌字距与浅灰提示形成层次，不引入新的字体或位图。
-    // Center measured advances; tracked branding and a muted caption add hierarchy without new fonts or bitmaps.
-    for (size_t row = 0; row < sizeof(lines) / sizeof(lines[0]); ++row) {
-        int above = 0, below = 0;
-        ui_font_measure_line_px(lines[row].px, lines[row].text, &above, &below);
-        int width = (lines[row].count - 1) * lines[row].tracking;
-        for (int i = 0; i < lines[row].count; ++i)
-            width += ui_font_text_width_px(lines[row].px, lines[row].letters[i]);
-        int x = cx - width / 2;
-        const int baseline = lines[row].center_y + (above - below) / 2;
-        for (int i = 0; i < lines[row].count; ++i) {
-            ui_font_draw_text_px(framebuffer, x, baseline, lines[row].px,
-                                lines[row].letters[i], EPD_DRAW_ALIGN_LEFT,
-                                lines[row].gray, 15, false);
-            x += ui_font_text_width_px(lines[row].px, lines[row].letters[i]) + lines[row].tracking;
-        }
-    }
-}
-
 // 深睡保持面板上原锁屏；挂卡与参考帧恢复由锁屏输入循环继续，不能用圆锁覆盖。
 // Keep the retained lock on deep boot; the locked-input loop resumes pending media/reference restoration without a badge replacement.
-static bool prepare_startup_frame(EpdiyHighlevelState *hl,uint8_t *framebuffer,bool resuming,bool vcom_ok) {
+static bool prepare_startup_frame(EpdiyHighlevelState *hl,uint8_t *framebuffer,bool resuming,bool vcom_ok,bool animate) {
     if(resuming && vcom_ok)return app_lock_resume_frame(hl);
     epd_poweron();
     if(!resuming)read_pico_i2c_census_take();
     epd_clear();
     epd_hl_set_all_white(hl);
-    if(resuming)ui_lock_fallback_draw(framebuffer);
-    else draw_startup_frame(framebuffer);
-    update_display_from_white(hl);
+    if (resuming) {
+        ui_lock_fallback_draw(framebuffer);
+        update_display_from_white(hl);
+    } else {
+        ui_boot_progress_show(hl, animate);
+    }
     return false;
 }
 
@@ -148,7 +116,13 @@ void app_main(void) {
     const esp_reset_reason_t reset = esp_reset_reason();
     ESP_LOGI(TAG, "startup reset=%d stack=%u", (int)reset, (unsigned)uxTaskGetStackHighWaterMark(NULL));
     app_settings_init();
+#if KIIKO_PICO_RESCUE_LAYOUT
+    // Prepare the font volume before the display and font workspaces consume heap.
+    // The store checks that the logical volume is blank before initializing it.
+    (void)book_store_prepare_flash();
+#else
     book_progress_prepare_at_boot();
+#endif
     // 在大缓冲和字体之前读取小型锁屏设置；读取失败不阻塞，之后的检查仍可重试。
     // Read the tiny lock setting before large buffers/fonts; keep failures nonblocking and let subsequent checks retry.
     (void)lock_pin_enabled();
@@ -171,7 +145,8 @@ void app_main(void) {
     // 深睡保留屏幕已有画面：验证缓存后同时恢复前后帧，省去清白和开机图两次推屏。
     // Deep sleep retains the panel image: validate its cache and restore both references, skipping white erase and splash output.
     const bool resuming = pico_boot_has_resume();
-    bool restored_lock=prepare_startup_frame(&hl,framebuffer,resuming,vcom_ok);
+    const bool animate_startup = !resuming && !(hw.pmu_ready && !vcom_ok) && hw.touch_ready;
+    bool restored_lock=prepare_startup_frame(&hl,framebuffer,resuming,vcom_ok,animate_startup);
     rp_boot_mark("splash");
     // 直接续读不先加载整份系统字体；密码验证仍先使用所选系统字体。
     // Direct reader resume skips loading the whole system face first; PIN authentication still uses the selected UI face.
@@ -187,10 +162,6 @@ void app_main(void) {
     if (hw.pmu_ready && !vcom_ok) {
         vcom_setup_run(&hl, framebuffer, hw.touch);
     }
-
-    // 硬件、显示、触摸与必要的出厂设置均成功后确认新槽。
-    // Confirm a new slot only after hardware, display, touch, and required setup succeed.
-    pico_ota_confirm_running();
 
     // 单击开机：开机那一次短按就算开机，直接续读；双击开机仍停在锁屏等第二次。
     // One-press boot treats the powering short press as the boot; double-click boot still waits on the lock face.

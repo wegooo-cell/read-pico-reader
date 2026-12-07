@@ -63,6 +63,16 @@ def export(build, output, board):
         expected[fields[0]] = (int(fields[3], 0), int(fields[4], 0))
     if set(entries) != set(expected) or any(tuple(entries[name][2:]) != shape for name, shape in expected.items()):
         raise ValueError('Built partition table does not match selected board')
+    if board == 'pico' and 'rescue' in entries:
+        if identity['size'] > entries['reader'][3]:
+            raise ValueError('Application does not fit the main partition')
+        result = {'board': board, 'target': info['idf_target'], **identity,
+                  'partitions': entries, 'free_app_bytes': entries['reader'][3] - identity['size'],
+                  'built': True, 'device_flashed': False, 'published': False}
+        # The SDK flash plan assigns the binary to factory. Export only after a rescue
+        # binary is built and package both with the board-specific migration tool.
+        (build / 'single-main-verification.json').write_text(json.dumps(result, indent=2) + '\n')
+        return result
     if identity['size'] > entries['ota_0'][3] or identity['size'] > entries['ota_1'][3]:
         raise ValueError('Application does not fit both OTA slots')
     output.mkdir(parents=True, exist_ok=True)

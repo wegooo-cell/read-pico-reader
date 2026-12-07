@@ -18,8 +18,11 @@
 #include "ui_locale_format.h"
 #endif
 #include "ui_kit.h"
+#include "book_cover_auto.h"
+#include <math.h>
 
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 
 #include "datamatrix.h"
@@ -41,6 +44,7 @@ bool ui_status_visible(const uint8_t *fb) { return fb && s_status_framebuffer==f
 
 void ui_text_set_system_scale(bool enabled) { s_system_text_scale = enabled; }
 void ui_text_set_system_font(bool enabled) { s_system_ttf = enabled; }
+bool ui_text_pico_system_font(void) { return s_system_ttf; }
 
 int ui_text_effective_px(int px) {
     px += 2;
@@ -57,6 +61,10 @@ uint8_t ui_contrast_gray(uint8_t gray) {
     return (uint8_t)value & 0xf0;
 }
 
+uint8_t ui_main_module_gray(void) {
+    return UI_MAIN_MODULE_GRAY;
+}
+
 uint8_t ui_read_pixel(const uint8_t *fb, int x, int y) {
     int px = x, py = y;
     switch (epd_get_rotation()) {
@@ -66,6 +74,17 @@ uint8_t ui_read_pixel(const uint8_t *fb, int x, int y) {
         default: break;
     }
     return epd_get_pixel(px, py, epd_width(), epd_height(), fb) >> 4;
+}
+
+void ui_blend_pixel(int x, int y, uint8_t ink, uint8_t coverage, uint8_t *fb) {
+    if (x < 0 || x >= UI_LOCK_WIDTH || y < 0 || y >= UI_LOCK_HEIGHT || !coverage) return;
+    if (coverage == 255) {
+        epd_draw_pixel(x, y, ink, fb);
+        return;
+    }
+    const unsigned background = ui_read_pixel(fb, x, y);
+    const unsigned level = (background * (255u - coverage) + (ink >> 4) * coverage + 127u) / 255u;
+    epd_draw_pixel(x, y, level * 17, fb);
 }
 
 void ui_image_bw_rect(uint8_t* fb, EpdRect rect) {
@@ -111,6 +130,29 @@ static int icon_nibble(const uint8_t *mask, int x, int y) {
     const int pixel = y * UI_ICON_MASK_SIZE + x;
     const uint8_t byte = mask[pixel / 2];
     return pixel & 1 ? byte & 15 : byte >> 4;
+}
+
+void ui_draw_icon_aa(uint8_t *fb, int cx, int cy, int size, ui_icon_t icon, uint8_t ink) {
+    if (!fb || size < 1 || icon < 0 || icon >= UI_ICON_COUNT) return;
+    const uint8_t *mask = ui_icon_mask(icon);
+    if (!mask) return;
+    const int32_t step = ((int32_t)UI_ICON_MASK_SIZE << 16) / size;
+    const int32_t half = step / 2 - (1 << 15);
+    const int left = cx - size / 2, top = cy - size / 2;
+    for (int y = 0; y < size; ++y) {
+        const int32_t sy = y * step + half;
+        const int y0 = sy >> 16, fy = sy & 0xffff;
+        for (int x = 0; x < size; ++x) {
+            const int32_t sx = x * step + half;
+            const int x0 = sx >> 16, fx = sx & 0xffff;
+            const int a00 = icon_nibble(mask, x0, y0), a10 = icon_nibble(mask, x0 + 1, y0);
+            const int a01 = icon_nibble(mask, x0, y0 + 1), a11 = icon_nibble(mask, x0 + 1, y0 + 1);
+            const int upper = (17 * (a00 * (65536 - fx) + a10 * fx) + 32768) >> 16;
+            const int lower = (17 * (a01 * (65536 - fx) + a11 * fx) + 32768) >> 16;
+            const uint8_t coverage = (upper * (65536 - fy) + lower * fy + 32768) >> 16;
+            ui_blend_pixel(left + x, top + y, ink, coverage, fb);
+        }
+    }
 }
 
 void ui_draw_icon(
@@ -204,6 +246,49 @@ void ui_pager_draw(uint8_t *fb,const char *label,int page,int pages,bool key_mod
     ui_pager_draw_at(fb,label,page,pages,key_mode,pressed,1006);
 }
 
+enum { NUMBER_PAGER_DIAMETER = 54, NUMBER_PAGER_PITCH = 78 };
+
+EpdRect ui_number_pager_area(int center, int top) {
+    const int width = (UI_NUMBER_PAGER_SLOTS - 1) * NUMBER_PAGER_PITCH + NUMBER_PAGER_DIAMETER;
+    return (EpdRect){center - width / 2, top, width, NUMBER_PAGER_DIAMETER};
+}
+
+EpdRect ui_number_pager_rect(EpdRect area, int slot) {
+    return (EpdRect){area.x + slot * NUMBER_PAGER_PITCH, area.y, NUMBER_PAGER_DIAMETER, area.height};
+}
+
+int ui_number_pager_hit(EpdRect area, int x, int y, int page, int pages) {
+    if (!ui_rect_hit(area, x, y)) return -1;
+    const int radius = NUMBER_PAGER_DIAMETER / 2;
+    for (int slot = 0; slot < UI_NUMBER_PAGER_SLOTS; ++slot) {
+        const int target = page + slot - 1;
+        if (target < 0 || target >= pages) continue;
+        const EpdRect circle = ui_number_pager_rect(area, slot);
+        const int dx = x - circle.x - radius, dy = y - circle.y - radius;
+        if (dx * dx + dy * dy <= radius * radius) return target;
+    }
+    return -1;
+}
+
+void ui_number_pager_draw_with_fill(uint8_t *fb, EpdRect area, int page, int pages, uint8_t inactive) {
+    for (int slot = 0; slot < UI_NUMBER_PAGER_SLOTS; ++slot) {
+        const int target = page + slot - 1;
+        const bool active = slot == 1;
+        const EpdRect circle = ui_number_pager_rect(area, slot);
+        ui_fill_round_rect(fb, circle, circle.height / 2, active ? UI_GRAY_BLACK : inactive);
+        if (target >= 0 && target < pages) {
+            char label[16];
+            snprintf(label, sizeof(label), "%d", target + 1);
+            ui_text_box(fb, ui_inset_rect(circle, 4), 26, label, EPD_DRAW_ALIGN_CENTER, active);
+        }
+    }
+}
+
+void ui_number_pager_draw(uint8_t *fb, EpdRect area, int page, int pages, int pressed_page) {
+    (void)pressed_page;
+    ui_number_pager_draw_with_fill(fb, area, page, pages, UI_MAIN_MODULE_GRAY);
+}
+
 static void draw_frosted(uint8_t *fb, EpdRect rect, bool pocket) {
     if (!fb || rect.width < 16 || rect.height < 16) return;
     size_t count = (size_t)rect.width * rect.height;
@@ -251,6 +336,60 @@ static void draw_frosted(uint8_t *fb, EpdRect rect, bool pocket) {
         epd_draw_line(cx - 2, cy, cx + 2, cy, 0x60, fb);
     }
 }
+static int cover_corner_radius(EpdRect face, bool right) {
+    const int radius = face.width / (right ? 16 : 33);
+    const int max = right ? 18 : 8;
+    return radius < max ? radius : max;
+}
+
+void ui_book_cover_begin(uint8_t *fb, EpdRect face, ui_book_cover_corners_t *corners) {
+    const int radius = cover_corner_radius(face, true);
+    const int thickness = face.width >= 240 ? 10 : 5;
+    ui_fill_round_rect(fb, (EpdRect){face.x + 2, face.y + 2, face.width + thickness - 1,
+                       face.height + 2}, radius, UI_MAIN_MODULE_GRAY);
+    const EpdRect pages = {face.x + 1, face.y + 1, face.width + thickness - 2, face.height + 1};
+    ui_fill_round_rect(fb, pages, radius, 0xf0);
+    ui_draw_round_rect(fb, pages, radius, 0x90);
+
+    // Save the backing visible through the clipped corners before painting the artwork.
+    for (int right = 0; right < 2; ++right) {
+        const int r = cover_corner_radius(face, right);
+        for (int bottom = 0; bottom < 2; ++bottom) {
+            uint8_t *saved = right ? corners->right[bottom] : corners->left[bottom];
+            for (int y = 0; y < r; ++y) for (int x = 0; x < r; ++x) {
+                const int px = face.x + (right ? face.width - 1 - x : x);
+                const int py = face.y + (bottom ? face.height - 1 - y : y);
+                saved[y * r + x] = ui_read_pixel(fb, px, py);
+            }
+        }
+    }
+}
+
+void ui_book_cover_end(uint8_t *fb, EpdRect face, const ui_book_cover_corners_t *corners) {
+    for (int right = 0; right < 2; ++right) {
+        const int r = cover_corner_radius(face, right), edge = r * 8;
+        for (int y = 0; y < r; ++y) for (int x = 0; x < r; ++x) {
+            const int dx = edge - x * 8, dy = edge - y * 8;
+            if (dx * dx + dy * dy <= edge * edge) continue;
+            int outside = 0;
+            for (int sy = 1; sy < 8; sy += 2) for (int sx = 1; sx < 8; sx += 2)
+                outside += (dx - sx) * (dx - sx) + (dy - sy) * (dy - sy) > edge * edge;
+            if (!outside) continue;
+            for (int bottom = 0; bottom < 2; ++bottom) {
+                const uint8_t *saved = right ? corners->right[bottom] : corners->left[bottom];
+                const int px = face.x + (right ? face.width - 1 - x : x);
+                const int py = face.y + (bottom ? face.height - 1 - y : y);
+                const unsigned art = ui_read_pixel(fb, px, py);
+                const unsigned gray = (art * (16 - outside) + saved[y * r + x] * outside + 8) / 16;
+                epd_draw_pixel(px, py, (uint8_t)(17 * gray), fb);
+            }
+        }
+    }
+}
+
+void ui_book_cover_placeholder(uint8_t *fb, EpdRect face, const char *path, const char *title) {
+    book_auto_cover_draw_placeholder(fb, face, path, title);
+}
 void ui_draw_acrylic_guard(uint8_t *fb, EpdRect rect) { draw_frosted(fb, rect, false); }
 void ui_draw_frosted_pocket(uint8_t *fb, EpdRect rect) { draw_frosted(fb, rect, true); }
 
@@ -260,11 +399,11 @@ void ui_draw_liquid_shelf_rail(uint8_t *fb, EpdRect rect) {
         rect.height > epd_rotated_display_height() ||
         rect.x > epd_rotated_display_width() - rect.width ||
         rect.y > epd_rotated_display_height() - rect.height) return;
-    EpdRect glass = rect; glass.height -= 8;
+    const EpdRect glass = rect;
     int radius = glass.height / 2;
     if (radius > 14) radius = 14;
-    // 复用菜单的七抽头模糊与折射，工作区最多644×41字节；分配失败保留可辨认的实色挡条。
-    // Reuse menu blur/refraction, at most644×41 workspace bytes for a full rail; OOM retains a readable solid rail.
+    // 复用菜单模糊与折射，分配失败则画实色玻璃。
+    // Reuse the menu blur and refraction, with a solid glass panel if allocation fails.
     if (!ui_glass_panel(fb, glass, radius, 30, 55)) {
         ui_fill_round_rect(fb, glass, radius, 0xd0);
     } else {
@@ -279,8 +418,7 @@ void ui_draw_liquid_shelf_rail(uint8_t *fb, EpdRect rect) {
         }
     }
     ui_draw_round_rect(fb, glass, radius, 0xa0);
-    ui_hairline(fb, glass.y + 1, glass.x + radius, glass.width - 2 * radius, UI_GRAY_WHITE);
-    ui_hairline(fb, glass.y + glass.height - 2, glass.x + radius, glass.width - 2 * radius, 0x90);
+    ui_fill_rect_fast((EpdRect){glass.x + radius, glass.y + 1, glass.width - 2 * radius, 1}, ui_contrast_gray(UI_GRAY_WHITE), fb);
     int cy = glass.y + glass.height / 2;
     for (int side = 0; side < 2; ++side) {
         int cx = side ? glass.x + glass.width - 15 : glass.x + 14;
@@ -289,12 +427,6 @@ void ui_draw_liquid_shelf_rail(uint8_t *fb, EpdRect rect) {
         epd_draw_line(cx - 2, cy + 1, cx + 1, cy + 1, 0x70, fb);
         epd_draw_pixel(cx - 1, cy - 2, UI_GRAY_WHITE, fb);
     }
-    // 层板和阴影也纳入同一缓存/快刷范围，不新增灰阶补刷或框外像素。
-    // Include the ledge/shadow in the same cache/fast conversion, with no extra presentation or pixels outside rect.
-    ui_fill_round_rect(fb, (EpdRect){rect.x + 2, rect.y + rect.height - 3, rect.width - 4, 3}, 1, 0xc0);
-    ui_fill_round_rect(fb, (EpdRect){rect.x, glass.y + glass.height, rect.width, 5}, 2, 0x90);
-    ui_hairline(fb, glass.y + glass.height, rect.x + 2, rect.width - 4, 0xb0);
-    ui_hairline(fb, glass.y + glass.height + 4, rect.x + 2, rect.width - 4, 0x50);
 }
 
 // 先用宽整数裁剪，再合并，避免异常坐标加法溢出。/ Clip using wide integers before union to avoid overflow on invalid coordinates.
@@ -499,6 +631,22 @@ void ui_text_fixed_ink_vc(uint8_t *fb, int x, int center_y, int px, const char *
     } else {
         ttf_measure_line_px(px, text, &above, &below);
         ttf_draw_text_px(fb, x, center_y + (above-below)/2, px, text, align, ink, UI_INK_WHITE);
+    }
+}
+
+void ui_text_composite_vc(uint8_t *fb, int x, int center_y, int px, const char *text,
+                          enum EpdFontFlags align, uint8_t ink) {
+#ifdef KIIKO_UI_LOCALIZATION
+    text = ui_tr(text);
+#endif
+    if (!fb || !text || !*text || px <= 0) return;
+    int above = 0, below = 0;
+    if ((!s_system_ttf || ttf_font_is_builtin()) && ui_font_has_text(text)) {
+        ui_font_measure_line_px(px, text, &above, &below);
+        ui_font_draw_ui_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4);
+    } else {
+        ttf_measure_line_px(px, text, &above, &below);
+        ttf_draw_ui_text_px(fb, x, center_y + (above - below) / 2, px, text, align, ink >> 4);
     }
 }
 
@@ -798,6 +946,38 @@ void ui_fill_round_rect(
     epd_fill_circle_helper(
         rect.x + radius, rect.y + radius, radius, 2, delta, color, framebuffer
     );
+}
+
+void ui_fill_round_rect_aa(uint8_t *fb, EpdRect rect, int radius, uint8_t ink) {
+    if (!fb || rect.width <= 0 || rect.height <= 0) return;
+    const int r = clamp_radius(rect, radius);
+    const int scaled_radius = r * 16;
+    const int right = rect.x + rect.width - 1;
+    for (int row = 0; row < r; ++row) {
+        int edge[4];
+        for (int i = 0; i < 4; ++i) {
+            const int dy = scaled_radius - (row * 16 + i * 4 + 2);
+            edge[i] = scaled_radius -
+                (int)(sqrtf((float)(scaled_radius * scaled_radius - dy * dy)) + 0.5f);
+        }
+        const int first = edge[3] / 16, last = (edge[0] + 15) / 16;
+        const int top = rect.y + row, bottom = rect.y + rect.height - 1 - row;
+        for (int x = first; x < last; ++x) {
+            int covered = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int span = (x + 1) * 16 - edge[i];
+                covered += span < 0 ? 0 : span > 16 ? 16 : span;
+            }
+            const uint8_t alpha = (covered * 255 + 32) / 64;
+            ui_blend_pixel(rect.x + x, top, ink, alpha, fb);
+            ui_blend_pixel(right - x, top, ink, alpha, fb);
+            ui_blend_pixel(rect.x + x, bottom, ink, alpha, fb);
+            ui_blend_pixel(right - x, bottom, ink, alpha, fb);
+        }
+        ui_fill_rect_fast((EpdRect){rect.x + last, top, rect.width - 2 * last, 1}, ink, fb);
+        ui_fill_rect_fast((EpdRect){rect.x + last, bottom, rect.width - 2 * last, 1}, ink, fb);
+    }
+    ui_fill_rect_fast((EpdRect){rect.x, rect.y + r, rect.width, rect.height - 2 * r}, ink, fb);
 }
 
 bool ui_rect_hit(EpdRect rect, uint16_t x, uint16_t y) {

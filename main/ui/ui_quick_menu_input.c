@@ -16,7 +16,9 @@
 static int center_x(int button) { return (button * 2 + 1) * UI_LOCK_WIDTH / 8; }
 
 #endif
+#if KIIKO_BOARD_METALIO47
 EpdRect ui_quick_menu_rect(void) { return (EpdRect){0, 0, UI_LOCK_WIDTH, UI_QUICK_HEIGHT}; }
+#endif
 
 void ui_quick_menu_reset(ui_quick_menu_t *menu) { memset(menu, 0, sizeof(*menu)); }
 
@@ -152,7 +154,7 @@ bool ui_quick_menu_feed(ui_quick_menu_t *menu, const app_ctx_t *ctx, bool allowe
 #endif
                 };
                 *action = actions[menu->hit];
-            } else if (menu->y0 >= UI_QUICK_HEIGHT && y >= UI_QUICK_HEIGHT) {
+            } else if (menu->y0 >= ui_quick_menu_rect().height && y >= ui_quick_menu_rect().height) {
                 dismiss(menu, action);
                 menu->swallow = false;
             }

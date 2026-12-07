@@ -21,6 +21,8 @@
 #define BOOK_TOC_JUMP_CONFIRM (-9)
 #define BOOK_TOC_JUMP_TRACK (-10)
 #define BOOK_TOC_SELECT_VOLUME (-11)
+#define BOOK_TOC_PREV_TWO (-12)
+#define BOOK_TOC_NEXT_TWO (-13)
 
 int book_toc_pages(size_t chapters);
 /// 进入目录时仅展开当前卷，返回当前章节所在页。/ Open only the current volume and return its selected chapter page.

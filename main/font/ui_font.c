@@ -12,6 +12,10 @@
 #include "ui_font.h"
 #include "ui_hanzi.h"
 #include "ui_hanzi_scale.h"
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#include "ui_kit.h"
+enum { UI_FONT_FRAMEBUFFER_BG = 16 };
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -213,6 +217,13 @@ static void draw_text_px(uint8_t *fb, int x, int baseline, int px,
             for (int xx = 0; xx < g->width; ++xx) {
                 uint8_t alpha = g->bitmap[y * g->width + xx];
                 if (!alpha) continue;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+                if (bg == UI_FONT_FRAMEBUFFER_BG) {
+                    ui_blend_pixel(cursor + g->x0 + xx, baseline + g->y0 + y,
+                                   fg << 4, s_cover[alpha], fb);
+                    continue;
+                }
+#endif
                 uint8_t shade = threshold ? (alpha >= threshold ? fg : bg) :
                     (uint8_t)(bg + s_cover[alpha] * ((int)fg - (int)bg) / 255);
                 if (shade != bg) epd_draw_pixel(cursor + g->x0 + xx, baseline + g->y0 + y,
@@ -227,6 +238,13 @@ void ui_font_draw_text_px(uint8_t *fb, int x, int baseline, int px,
                           uint8_t fg, uint8_t bg, bool black_white) {
     draw_text_px(fb, x, baseline, px, text, align, fg, bg, black_white ? 128 : 0);
 }
+
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+void ui_font_draw_ui_text_px(uint8_t *fb, int x, int baseline, int px,
+                             const char *text, enum EpdFontFlags align, uint8_t fg) {
+    draw_text_px(fb, x, baseline, px, text, align, fg, UI_FONT_FRAMEBUFFER_BG, 0);
+}
+#endif
 
 void ui_font_draw_title_px(uint8_t *fb, int x, int baseline, int px,
                           const char *text, enum EpdFontFlags align) {

@@ -858,9 +858,6 @@ static EpdRect progress_rect(void) { return ui_reader_footer_for(s_reader_fullsc
 // 搜索只覆盖当前显示样式，不写用户已保存的书架样式。
 // Search overrides the current presentation without changing the saved shelf preference.
 static int shelf_display_style(void) { return s_query[0]?5:app_settings_shelf_style(); }
-// 用户2026-11-23：可关闭书架封面以整体提速；关闭时书架只画书名卡，不读取、解码或预热封面，管理页与主页照常。
-// User 2026-11-23: shelf covers can be switched off for speed; the shelf then draws title cards without reading, decoding or warming covers, while management and Home are unchanged.
-static bool shelf_covers_hidden(void) { return s_view == SHELF && !app_settings_shelf_covers(); }
 static int shelf_rows(void) {
     if(s_view==BULK)return ui_book_manage_rows(s_bulk_grid);
     return s_view==SHELF&&shelf_display_style()==5?8:BOOK_GRID_ROWS;
@@ -1218,20 +1215,17 @@ static bool prepare_shelf_page(app_ctx_t *ctx) {
     const uint32_t catalog[] = {s_shelf_catalog_epoch, book_store_revision()};
     book_shelf_page_key_add(&base, catalog, sizeof(catalog));
 #endif
-    // 关闭封面的页单独成键，且不读写成品页缓存。/ Hidden-cover pages get their own key and never use the composed page cache.
-    const bool covers_hidden = shelf_covers_hidden();
-    if (covers_hidden) book_shelf_page_key_add(&base, "no-covers", 10);
     if(s_shelf_page_key_valid&&!memcmp(&base,&s_shelf_page_base,sizeof(base)))
         return s_shelf_page_cached||s_shelf_page_loading;
     invalidate_covers();s_shelf_page_base=base;s_shelf_page_key_valid=true;
 #if KIIKO_BOARD_METALIO47
-    s_shelf_page_cache_allowed = layout.count > 0 && !covers_hidden;
-    book_shelf_page_state_t state = covers_hidden ? BOOK_SHELF_PAGE_MISS : book_shelf_page_request_memory(base, layout);
+    s_shelf_page_cache_allowed = layout.count > 0;
+    book_shelf_page_state_t state = book_shelf_page_request_memory(base, layout);
 #else
     book_shelf_page_key_t key=base;
     // 只在换页/重新进入时读取文件身份；render和命中后的重画不访问TF。
     // Stat only on page changes/re-entry; rendering and repeated redraws never access SD.
-    bool valid=layout.count>0&&!covers_hidden;
+    bool valid=layout.count>0;
     for(unsigned row=0;row<layout.count;++row){
         struct stat st;const char *path=s_shelf[ctx->leaf*shelf_rows()+row].path;
         if(stat(path,&st)||!S_ISREG(st.st_mode)){valid=false;break;}
@@ -1401,7 +1395,7 @@ static unsigned shelf_cover_reveal_mask(void) {
 // TF-cached covers finish within 60 ms; 80 ms without a result means the rest need decoding, so stop.
 #define SHELF_COVER_JOIN_IDLE_MS 80
 static void shelf_join_quick_covers(app_ctx_t *ctx) {
-    if (s_view != SHELF || shelf_covers_hidden() || !s_cover_pending_mask ||
+    if (s_view != SHELF || !s_cover_pending_mask ||
         (ctx->touch && ctx->touch->touched)) return;
     const int64_t start = esp_timer_get_time() / 1000;
     int64_t last = start, now = start;
@@ -1451,7 +1445,7 @@ static void prepare_shelf_cover_slots(app_ctx_t *ctx) {
         const int index = ctx->leaf * rows + row;
         if (index >= s_visible_count) break;
         s_covers[row].index = index;
-        if (!shelf_covers_hidden() && !s_shelf[index].removed &&
+        if (!s_shelf[index].removed &&
             pico_boot_asset_allowed(s_shelf[index].path) && !shelf_cover_ram_hit(index, row, true))
             s_cover_pending_mask |= 1u << row;
     }
@@ -1600,7 +1594,6 @@ static uint64_t shelf_library_warm_key(void) {
 // warming. The request matches on-page display (the cell sets size and dither phase) but stays out
 // of the RAM cache and never renders title art.
 static bool shelf_library_warm_submit(int skip_first, int skip_count, unsigned *generation) {
-    if (!app_settings_shelf_covers()) return false; // 关闭封面时不预热。/ No warming while covers are off.
     const uint64_t key = shelf_library_warm_key();
     if (key != s_library_warm.key) {
         const int origin = skip_first + skip_count;
@@ -1668,7 +1661,7 @@ static int shelf_library_warm_take(unsigned generation) {
 // 空闲时一次预热一本相邻页封面和章节；整页命中仍预热，切页沿用代次取消。
 // Warm one neighbor cover/count at a time even after composed hits; page changes cancel by generation.
 static void shelf_prefetch_tick(app_ctx_t *ctx) {
-    if(s_view!=SHELF||shelf_covers_hidden()||s_cover_pending_mask||s_chapters_pending||ctx->consumed||ctx->request_app||ctx->request_menu||ctx->request_return||
+    if(s_view!=SHELF||s_cover_pending_mask||s_chapters_pending||ctx->consumed||ctx->request_app||ctx->request_menu||ctx->request_return||
        (ctx->touch&&ctx->touch->touched)||s_clear_confirm||s_batch_confirm)return;
 #if KIIKO_BOARD_METALIO47
     if (s_shelf_page_pending || pico_online_busy()) return;
@@ -1933,9 +1926,9 @@ static void draw_shelf_cover(uint8_t* fb, EpdRect card, int row, const char* nam
     image.y += card.y - row_rect(row).y;
 #if KIIKO_BOARD_METALIO47
     // Even incidental rerenders (menus and clock updates) use the same page-wide gate.
-    const bool artwork = !shelf_covers_hidden() && shelf_cover_frame_ready();
+    const bool artwork = shelf_cover_frame_ready();
 #else
-    const bool artwork = !shelf_covers_hidden() && (s_view != SHELF || !(s_cover_pending_mask & (1u << row)));
+    const bool artwork = (s_view != SHELF || !(s_cover_pending_mask & (1u << row)));
 #endif
     ui_root_shadow(fb,image,2);
     if (s_view == SHELF && shelf_display_style() == 6) {
@@ -7220,8 +7213,7 @@ void app_book_shelf_prefetch_first(app_ctx_t *ctx) {
     s_view = SHELF;
     const int rows = shelf_rows();
     const bool list = shelf_display_style() == 5;
-    // 关闭封面时只建目录，不预热首页封面。/ With covers off, build the catalog without warming first-page covers.
-    for (int row = 0; app_settings_shelf_covers() && row < rows && row < s_visible_count && !app_touch_input_pending(ctx); ++row) {
+    for (int row = 0; row < rows && row < s_visible_count && !app_touch_input_pending(ctx); ++row) {
         const shelf_entry_t *item = &s_shelf[row];
         if (item->removed || !pico_boot_asset_allowed(item->path)) continue;
         const bool raster_ready = shelf_cover_ram_hit(row, row, false);
@@ -7299,7 +7291,11 @@ static void scan_shelf(app_ctx_t* ctx) {
     book_store_root_t roots[BOOK_STORE_ROOT_MAX];
     int n = 0;
     esp_err_t root_err = book_store_roots(roots, &n);
-    bool truncated = false, unreadable = root_err != ESP_OK || book_store_roots_degraded(), skipped = false;
+    unsigned source_errors = book_store_root_errors();
+    const bool card_only = s_import_candidates || s_manage_books;
+    if (card_only) source_errors &= BOOK_STORE_ROOT_ERROR_CARD;
+    bool card_available = false;
+    bool truncated = false, unreadable = root_err != ESP_OK, skipped = false;
     nvs_handle_t favorites = 0;
     nvs_handle_t hidden = 0;
 #if KIIKO_BOARD_METALIO47
@@ -7311,6 +7307,7 @@ static void scan_shelf(app_ctx_t* ctx) {
     s_storage[0] = 0;
     for (int i = 0; i < n; ++i) {
         if((s_import_candidates||s_manage_books)&&(roots[i].is_flash||strcmp(roots[i].path,app_settings_books_dir())))continue;
+        if (!roots[i].is_flash) card_available = true;
         if (i == 0 || roots[i].is_flash || roots[i - 1].is_flash) {
             char capacity[64];
             snprintf(capacity, sizeof(capacity), "%s%s %.1f MB", s_storage[0] ? " · " : "",
@@ -7321,6 +7318,7 @@ static void scan_shelf(app_ctx_t* ctx) {
         scan_shelf_dir(ctx, (s_manage_books||s_import_candidates)?books_directory_current():roots[i].path, roots[i].is_flash, favorites, hidden,
                        &truncated, &unreadable, &skipped);
     }
+    if (card_only && !card_available) source_errors |= BOOK_STORE_ROOT_ERROR_CARD;
     if (ctx->request_app
 #if KIIKO_BOARD_METALIO47
         && !s_shelf_scan_yield_to_touch
@@ -7408,7 +7406,13 @@ static void scan_shelf(app_ctx_t* ctx) {
     }
     if (!n) copy_text(s_storage, sizeof(s_storage), "存储不可用，请检查 TF 卡");
     if (truncated) snprintf(s_shelf_warning, sizeof(s_shelf_warning), "内存不足，仅列 %d 本；释放后重扫", s_count);
-    else if (unreadable) copy_text(s_shelf_warning, sizeof(s_shelf_warning), "部分位置暂时无法读取，请在管理页点重新扫描");
+    else if (source_errors & BOOK_STORE_ROOT_ERROR_CARD)
+        copy_text(s_shelf_warning, sizeof(s_shelf_warning), "TF 书目录暂不可用，请检查存储卡");
+    else if (unreadable)
+        copy_text(s_shelf_warning, sizeof(s_shelf_warning), "部分图书目录读取失败，请检查存储后重试");
+    else if (source_errors & BOOK_STORE_ROOT_ERROR_FLASH)
+        copy_text(s_shelf_warning, sizeof(s_shelf_warning), card_available ?
+                  "内置存储暂不可用，TF 书籍仍可使用" : "内置存储暂不可用，原数据已保留");
     else if (skipped) copy_text(s_shelf_warning, sizeof(s_shelf_warning), "部分文件过大或名称过长，未列入");
     else if (s_pending_invalidated) copy_text(s_shelf_warning, sizeof(s_shelf_warning), "图书已更新，旧待保存进度已作废");
     if (!s_count && !unreadable && !truncated) copy_text(s_message, sizeof(s_message), "暂无图书，请传入 TXT 或 EPUB");
@@ -7419,8 +7423,11 @@ static void scan_shelf(app_ctx_t* ctx) {
     s_cache_shelf_style = app_settings_shelf_style();
     s_store_revision = book_store_revision();
     s_progress_revision = progress_revision;
-    s_shelf_cache_valid = !unreadable && !truncated;
-    if(s_shelf_cache_valid&&!s_import_candidates&&!s_manage_books&&book_library_mode()==BOOK_LIBRARY_ALL){
+    // 内置来源不可用不否定已扫描的TF目录，但不完整结果不能覆盖原书架名册或磁盘索引。
+    // Keep the usable TF catalog in RAM; an incomplete source set must not replace enrollment or the disk index.
+    s_shelf_cache_valid = !unreadable && !truncated && !(source_errors & BOOK_STORE_ROOT_ERROR_CARD);
+    const bool complete = s_shelf_cache_valid && !source_errors;
+    if(complete&&!s_import_candidates&&!s_manage_books&&book_library_mode()==BOOK_LIBRARY_ALL){
         esp_err_t error=book_library_begin_snapshot();
         for(int i=0;error==ESP_OK&&i<s_count;++i)error=book_library_add(s_shelf[i].path);
         if(error==ESP_OK)error=book_library_commit();
@@ -7432,8 +7439,9 @@ static void scan_shelf(app_ctx_t* ctx) {
 #endif
     // 扫描完成后更新位置索引，下次开机先按索引上屏。
     // Refresh the position index after a complete scan so the next boot can paint from it first.
-    if (s_shelf_cache_valid && !s_import_candidates&&!s_manage_books) shelf_cache_save();
-    ESP_LOGI(TAG, "shelf books=%d roots=%d", s_count, n);
+    if (complete && !s_import_candidates&&!s_manage_books) shelf_cache_save();
+    ESP_LOGI(TAG, "shelf books=%d roots=%d source_errors=0x%x directory_error=%d", s_count, n,
+             source_errors, (int)unreadable);
 }
 
 #if KIIKO_BOARD_METALIO47
@@ -8877,13 +8885,13 @@ static app_redraw_t bulk_action(app_ctx_t* ctx,uint16_t x,uint16_t y) {
         search_begin();
         return APP_REDRAW_PAGE;
     }
+    if(!s_import_candidates&&!s_manage_books&&ui_rect_hit(batch_rect(6),x,y))return library_restart_import(ctx);
     if(s_scan_pending)return APP_REDRAW_NONE;
     EpdRect all=s_import_candidates?ui_book_import_select():ui_book_manage_select();
     EpdRect cancel=s_import_candidates?ui_book_import_cancel():ui_book_manage_cancel();
     if(ui_rect_hit(all,x,y)){s_batch_message[0]=0;library_page_selection(ctx,true);s_bulk_selecting=true;return APP_REDRAW_PAGE;}
     if(ui_rect_hit(cancel,x,y)){s_batch_message[0]=0;library_page_selection(ctx,false);return APP_REDRAW_PAGE;}
     if(!s_import_candidates)for(int i=0;i<4;++i)if(ui_rect_hit(batch_rect(i+3),x,y)){
-        if(!s_manage_books&&i==3)return library_restart_import(ctx);
         unsigned count=selected_count();if(!count){copy_text(s_batch_message,sizeof(s_batch_message),"请先选择书籍");return APP_REDRAW_PAGE;}
         if(i==0||(s_manage_books&&i==2)){
             if(count!=1){copy_text(s_batch_message,sizeof(s_batch_message),i==0?"重命名时请选择一本书":"移动时请选择一本书");return APP_REDRAW_PAGE;}
@@ -10445,6 +10453,8 @@ static app_redraw_t shelf_cover_tick(app_ctx_t *ctx) {
 }
 
 static app_redraw_t on_tick(app_ctx_t* ctx) {
+    app_redraw_t rescan_notice=library_rescan_notice_tick();
+    if(rescan_notice!=APP_REDRAW_NONE)return rescan_notice;
     if(s_import_candidates&&book_import_running())return library_import_tick(ctx);
     if((s_view==SHELF&&s_library_setup_pending)||s_rescan_prompt)return APP_REDRAW_NONE;
     if (s_shelf_open_queued && resume_media_wait(ctx)) return APP_REDRAW_NONE;

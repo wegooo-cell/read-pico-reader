@@ -15,11 +15,21 @@
 #include "book_source.h"
 #include "book_chapter_label.h"
 #include "ui_kit.h"
+#include "ui_menu.h"
 #include "ui_nav.h"
 
 enum { TOC_LEFT = 36, TOC_RIGHT = 648, TOC_ROW_TOP = 252,
        TOC_ROW_STEP = 108, TOC_ROW_HEIGHT = 94 };
 enum { TOC_VOLUME_HIT = -1000 };
+#if KIIKO_BOARD_METALIO47
+enum { TOC_PAGE_GRAY = 0xe0, TOC_TILE_GRAY = UI_GRAY_WHITE, TOC_CURRENT_GRAY = 0xc0,
+       TOC_VOLUME_OPEN_GRAY = 0xd8, TOC_POPUP_GRAY = UI_GRAY_WHITE, TOC_TARGET_GRAY = 0xe8,
+       TOC_JUMP_HEIGHT = 74 };
+#else
+enum { TOC_TILE_GRAY = UI_GRAY_WHITE, TOC_CURRENT_GRAY = UI_GRAY_WHITE,
+       TOC_VOLUME_OPEN_GRAY = UI_GRAY_WHITE, TOC_TARGET_GRAY = UI_GRAY_WHITE,
+       TOC_JUMP_HEIGHT = 58 };
+#endif
 static size_t s_open_volume=SIZE_MAX;
 static bool s_volume_picker;
 static int s_picker_return_page;
@@ -143,11 +153,16 @@ static void toc_title(uint8_t *fb, EpdRect box, int preferred_px, const char *te
     int px = ui_text_effective_px(preferred_px);
     if (px > box.height - 2) px = box.height - 2;
     px = ui_text_title_fit(shown, px, box.width, sample);
-    ui_text_title_background_vc(fb, box.x, box.y + box.height / 2, px, shown, sample,
-                                EPD_DRAW_ALIGN_LEFT, background);
+    if (background == UI_GRAY_BLACK)
+        ui_text_fixed_context_vc(fb, box.x, box.y + box.height / 2, px, shown, sample,
+                                 EPD_DRAW_ALIGN_LEFT, true);
+    else
+        ui_text_title_background_vc(fb, box.x, box.y + box.height / 2, px, shown, sample,
+                                    EPD_DRAW_ALIGN_LEFT, background);
 }
 
 int book_toc_hit(uint16_t x, uint16_t y, int page, size_t chapters) {
+#if KIIKO_BOARD_METALIO47
     if (x < 100 && y >= 76 && y < 151) return BOOK_TOC_BACK;
     if (y >= 1018 && y < 1086) {
         if (x >= 36 && x < 136) return BOOK_TOC_SKIP_PREV;
@@ -155,7 +170,19 @@ int book_toc_hit(uint16_t x, uint16_t y, int page, size_t chapters) {
         if (x >= 426 && x < 538) return BOOK_TOC_NEXT;
         if (x >= 548 && x < 648) return BOOK_TOC_SKIP_NEXT;
     }
-    if (x >= 36 && x < 648 && y >= 1100 && y < 1174) {
+#else
+    const int pages = book_toc_pages(chapters);
+    const int key = ui_nav_page_key_hit(x, y);
+    if (key == UI_KEY_2) return BOOK_TOC_BACK;
+    const int next = ui_nav_page_key_step(key, page, pages);
+    if (next != page) return next < page ? BOOK_TOC_PREV : BOOK_TOC_NEXT;
+    const int target_page = ui_number_pager_hit(ui_number_pager_area(342, 1022), x, y, page, pages);
+    if (target_page >= 0 && target_page != page) {
+        if (target_page < page) return target_page == page - 1 ? BOOK_TOC_PREV : BOOK_TOC_PREV_TWO;
+        return target_page == page + 1 ? BOOK_TOC_NEXT : BOOK_TOC_NEXT_TWO;
+    }
+#endif
+    if (x >= 36 && x < 648 && y >= 1100 && y < 1100 + TOC_JUMP_HEIGHT) {
         if(book_navigation_volume_count()) {
             if(s_volume_picker||x<232)return BOOK_TOC_SELECT_VOLUME;
             if(x<248)return -1;
@@ -192,43 +219,59 @@ int book_toc_page_from_percent(int percent, int pages) {
 }
 
 // 双像素深色轮廓让白色卡片在墨水屏上仍有清晰边界。/ Dark two-pixel outlines keep white cards legible on e-paper.
-static void toc_border(uint8_t *fb, EpdRect rect, int radius, bool selected) {
+static void toc_card(uint8_t *fb, EpdRect rect, int radius, uint8_t fill, bool selected) {
+    ui_fill_round_rect(fb, rect, radius, fill);
+#if KIIKO_BOARD_METALIO47
     uint8_t gray = selected ? 0x38 : 0x60;
     ui_draw_round_rect(fb, rect, radius, gray);
     ui_draw_round_rect(fb, (EpdRect){rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2},
                        radius - 1, gray);
+#else
+    (void)selected;
+#endif
 }
 
 static void toc_pill(uint8_t *fb, EpdRect rect, const char *text, int px, bool selected) {
-    ui_fill_round_rect(fb, rect, 20, selected ? 0xc0 : UI_GRAY_WHITE);
-    toc_border(fb, rect, 20, selected);
+    toc_card(fb, rect, 20, selected ? TOC_CURRENT_GRAY : TOC_TILE_GRAY, selected);
     char label[160];
     one_line(label, sizeof(label), text);
     fit_line(label, px, rect.width - 16);
-    ui_text_box(fb,ui_inset_rect(rect,8),px,label,EPD_DRAW_ALIGN_CENTER,false);
+    ui_text_box(fb,ui_inset_rect(rect,8),px,label,EPD_DRAW_ALIGN_CENTER,selected && TOC_CURRENT_GRAY == UI_GRAY_BLACK);
 }
 
 static void volume_chevron(uint8_t *fb,EpdRect r,bool open) {
+#if KIIKO_BOARD_METALIO47
     for(int i=0;i<8;++i) {
         int x=r.x+24+i,y=r.y+39+i;
         ui_fill_rect_fast((EpdRect){x,y,2,2},0x30,fb);
         x=r.x+24+(open?15-i:i);y=r.y+39+(open?i:15-i);
         ui_fill_rect_fast((EpdRect){x,y,2,2},0x30,fb);
     }
+#else
+    ui_draw_icon(fb, r.x + 33, r.y + r.height / 2, 28,
+                 open ? UI_ICON_CHEVRON_DOWN : UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
+#endif
 }
 
 void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
                      size_t current, int page, const char *message) {
     ui_clear_page(fb);
-    ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, 0xe0, fb);
+#if KIIKO_BOARD_METALIO47
+    const uint8_t page_gray = TOC_PAGE_GRAY;
+    ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, page_gray, fb);
     ui_nav_status(fb);
     ui_nav_back(fb, TOC_LEFT, 79);
+#else
+    const uint8_t page_gray = ui_main_module_gray();
+    ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, ui_contrast_gray(page_gray), fb);
+    ui_nav_status(fb);
+#endif
     ui_text_box(fb,(EpdRect){120,79,444,72},34,s_volume_picker?"选择卷":"目录",EPD_DRAW_ALIGN_CENTER,false);
 
     char title[160];
     one_line(title, sizeof(title), book_title ? book_title : "");
     if (!title[0]) snprintf(title,sizeof(title),"%s","当前书籍");
-    toc_title(fb, (EpdRect){TOC_LEFT,160,420,48}, 23, title, 0xe0);
+    toc_title(fb, (EpdRect){TOC_LEFT,160,420,48}, 23, title, page_gray);
     char total[48];
     size_t volumes=book_navigation_volume_count();
     bool epub=book_kind()==BOOK_KIND_EPUB;
@@ -237,14 +280,16 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
     if(volumes)snprintf(total,sizeof(total),"%u 卷",(unsigned)(volumes-front));
     else snprintf(total, sizeof(total), "%u 节", (unsigned)chapters);
     ui_text_box(fb,(EpdRect){482,160,166,48},23,total,EPD_DRAW_ALIGN_RIGHT,false);
+#if KIIKO_BOARD_METALIO47
     ui_fill_rect_fast((EpdRect){TOC_LEFT, 213, TOC_RIGHT - TOC_LEFT, 2}, 0x68, fb);
+#endif
     if(volumes) {
         size_t group=book_navigation_volume_for(current);
         char volume[160];
         if(s_volume_picker)
-            toc_title(fb,(EpdRect){TOC_LEFT,216,TOC_RIGHT-TOC_LEFT,30},20,"点选卷名，展开该卷目录",0xe0);
+            toc_title(fb,(EpdRect){TOC_LEFT,216,TOC_RIGHT-TOC_LEFT,30},20,"点选卷名，展开该卷目录",page_gray);
         else if(book_navigation_volume_title(group,volume,sizeof(volume))==ESP_OK)
-            toc_title(fb,(EpdRect){TOC_LEFT,216,TOC_RIGHT-TOC_LEFT,30},20,volume,0xe0);
+            toc_title(fb,(EpdRect){TOC_LEFT,216,TOC_RIGHT-TOC_LEFT,30},20,volume,page_gray);
     }
 
     if (message && *message) {
@@ -259,8 +304,8 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
             EpdRect r = book_toc_row_rect(row);
             if(target<=TOC_VOLUME_HIT) {
                 size_t group=(size_t)(-(target+1000));
-                uint8_t background=group==s_open_volume?0xd8:UI_GRAY_WHITE;
-                ui_fill_round_rect(fb,r,20,background);toc_border(fb,r,20,false);
+                uint8_t background = group == s_open_volume ? TOC_VOLUME_OPEN_GRAY : TOC_TILE_GRAY;
+                toc_card(fb, r, 20, background, false);
                 volume_chevron(fb,r,group==s_open_volume);
                 char title[160],count[32];
                 if(book_navigation_volume_title(group,title,sizeof(title))!=ESP_OK)
@@ -274,8 +319,8 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
             size_t source_index = book_navigation_chapter(index);
             if (source_index == SIZE_MAX) break;
             bool selected = index == current;
-            ui_fill_round_rect(fb, r, 20, selected ? 0xc0 : UI_GRAY_WHITE);
-            toc_border(fb, r, 20, selected);
+            const uint8_t background = selected ? TOC_CURRENT_GRAY : TOC_TILE_GRAY;
+            toc_card(fb, r, 20, background, selected);
             char raw[160] = "", label[160];
             if (book_navigation_title(index, raw, sizeof(raw)) != ESP_OK || !raw[0])
                 snprintf(raw, sizeof(raw), "第 %u 节", (unsigned)index + 1);
@@ -294,50 +339,57 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
                 char number[16];
                 if (volumes) snprintf(number,sizeof(number),"·");
                 else snprintf(number,sizeof(number),"%02u",(unsigned)index+1);
-                ui_text_box(fb,(EpdRect){r.x+14,r.y+11,58,72},21,number,EPD_DRAW_ALIGN_LEFT,false);
+                ui_text_box(fb,(EpdRect){r.x+14,r.y+11,58,72},21,number,EPD_DRAW_ALIGN_LEFT,background == UI_GRAY_BLACK);
             }
             int inset=show_number?79:25;
             toc_title(fb, (EpdRect){r.x+inset,r.y+9,(selected?499:574)-inset,76}, 30, label,
-                       selected ? 0xc0 : UI_GRAY_WHITE);
+                       background);
             if (selected)
-                ui_text_box(fb,(EpdRect){r.x+r.width-93,r.y+11,71,72},24,"当前",EPD_DRAW_ALIGN_RIGHT,false);
+                ui_text_box(fb,(EpdRect){r.x+r.width-93,r.y+11,71,72},24,"当前",EPD_DRAW_ALIGN_RIGHT,background == UI_GRAY_BLACK);
         }
     }
     const int pages = book_toc_pages(chapters);
+#if KIIKO_BOARD_METALIO47
     toc_pill(fb, (EpdRect){36, 1018, 100, 68}, "« 10页", 24, false);
     toc_pill(fb, (EpdRect){146, 1018, 112, 68}, "‹ 上页", 26, false);
     char position[32]; snprintf(position, sizeof(position), "%02d / %02d", page + 1, pages);
     toc_pill(fb, (EpdRect){268, 1018, 148, 68}, position, 25, true);
     toc_pill(fb, (EpdRect){426, 1018, 112, 68}, "下页 ›", 26, false);
     toc_pill(fb, (EpdRect){548, 1018, 100, 68}, "10页 »", 24, false);
-    EpdRect jump = {36, 1100, 612, 74};
+#else
+    ui_number_pager_draw_with_fill(fb, ui_number_pager_area(342, 1022), page, pages, UI_GRAY_WHITE);
+    ui_nav_draw_page_keys(fb, page, pages);
+#endif
+    EpdRect jump = {36, 1100, 612, TOC_JUMP_HEIGHT};
     if(volumes) {
         if(s_volume_picker) {
             toc_pill(fb,jump,"返回章节",28,false);
             return;
         }
-        toc_pill(fb,(EpdRect){36,1100,196,74},"选择卷",28,false);
-        jump=(EpdRect){248,1100,400,74};
-        ui_fill_round_rect(fb,jump,21,UI_GRAY_WHITE);toc_border(fb,jump,21,false);
-        toc_title(fb,(EpdRect){266,1109,246,56},28,"百分比跳转",UI_GRAY_WHITE);
+        toc_pill(fb,(EpdRect){36,1100,196,TOC_JUMP_HEIGHT},"选择卷",28,false);
+        jump=(EpdRect){248,1100,400,TOC_JUMP_HEIGHT};
+        toc_card(fb, jump, 21, TOC_TILE_GRAY, false);
+        toc_title(fb,(EpdRect){266,1100+(TOC_JUMP_HEIGHT-56)/2,246,56},28,"百分比跳转",TOC_TILE_GRAY);
         char percent[24];snprintf(percent,sizeof(percent),"%d%% ›",(page+1)*100/pages);
-        toc_title(fb,(EpdRect){526,1109,104,56},24,percent,UI_GRAY_WHITE);
+        toc_title(fb,(EpdRect){526,1100+(TOC_JUMP_HEIGHT-56)/2,104,56},24,percent,TOC_TILE_GRAY);
         return;
     }
-    ui_fill_round_rect(fb, jump, 21, UI_GRAY_WHITE);
-    toc_border(fb, jump, 21, false);
-    ui_text_box(fb,(EpdRect){58,1109,388,56},28,"按百分比跳转",EPD_DRAW_ALIGN_LEFT,false);
+    toc_card(fb, jump, 21, TOC_TILE_GRAY, false);
+    ui_text_box(fb,(EpdRect){58,1100+(TOC_JUMP_HEIGHT-56)/2,388,56},28,"按百分比跳转",EPD_DRAW_ALIGN_LEFT,false);
     char percent[24];
     snprintf(percent, sizeof(percent), "%d%%  ›", (page + 1) * 100 / pages);
-    ui_text_box(fb,(EpdRect){468,1109,158,56},28,percent,EPD_DRAW_ALIGN_RIGHT,false);
+    ui_text_box(fb,(EpdRect){468,1100+(TOC_JUMP_HEIGHT-56)/2,158,56},28,percent,EPD_DRAW_ALIGN_RIGHT,false);
 }
 
 void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     EpdRect card = {44, 356, 596, 572};
-    ui_fill_round_rect(fb, card, 30, UI_GRAY_WHITE);
-    toc_border(fb, card, 30, true);
+#if KIIKO_BOARD_METALIO47
+    toc_card(fb, card, 30, TOC_POPUP_GRAY, true);
+#else
+    toc_card(fb, card, 30, ui_main_module_gray(), true);
+#endif
     ui_text_box(fb,(EpdRect){(342)-250,393,500,44},32,"跳到目录位置",EPD_DRAW_ALIGN_CENTER,false);
     ui_text_box(fb,(EpdRect){(342)-250,450,500,44},24,"选择百分比，先预览目标位置",
                   EPD_DRAW_ALIGN_CENTER, false);
@@ -347,14 +399,17 @@ void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     int width = 500 * percent / 100;
     if (width) ui_fill_round_rect(fb, (EpdRect){92, 637, width, 8}, 4, 0x40);
     int knob = 92 + width;
+#if KIIKO_BOARD_METALIO47
     epd_fill_circle(knob, 641, 25, UI_GRAY_WHITE, fb);
     epd_draw_circle(knob, 641, 25, 0x40, fb);
+#else
+    epd_fill_circle(knob, 641, 25, UI_GRAY_BLACK, fb);
+#endif
     static const char *ticks[] = {"0", "25", "50", "75", "100%"};
     for (int i = 0; i < 5; ++i)
         ui_text_box(fb,(EpdRect){(92 + i * 125)-250,678,500,44},24,ticks[i],EPD_DRAW_ALIGN_CENTER,false);
     EpdRect target_card = {75, 740, 534, 84};
-    ui_fill_round_rect(fb, target_card, 19, 0xe8);
-    toc_border(fb, target_card, 19, false);
+    toc_card(fb, target_card, 19, TOC_TARGET_GRAY, false);
     ui_text_box(fb,(EpdRect){99,747,486,30},23,"目标位置",EPD_DRAW_ALIGN_LEFT,false);
     int pages = book_toc_pages(chapters);
     int target = book_toc_page_from_percent(percent, pages);

@@ -14,11 +14,18 @@
 | 触摸 | CST836U | FT6336 |
 | 屏幕供电 | 原 CW32 / SY7636A 路径 | TPS65185 / TCA9555 |
 | 波形 | 原 Pico 校准序列 | 原 GC48 / GL48 / DU20 |
-| 应用分区 | 双 4 MiB | 双 5 MiB |
+| 应用分区 | 7.375 MiB 主程序 + 1.5 MiB 维护程序 | 双 5 MiB |
 | bootloader 地址 | `0x0` | `0x2000` |
 | OTA 数据地址 | `0xd10000` | `0xd000` |
 | 设置命名空间 | `read_pico` | `metalio_s31` |
 | 锁屏 / 启动记录空间 | `pico_lock` / `pico_startup` | `metalio_lock` / `metalio_start` |
+
+### Pico 公开构建 / Pico source build
+
+Pico 从 0.5.0 公测版开始使用单主程序与独立维护模式。代码仓库的 Pico 构建使用公开显示驱动，应用身份为 `Read_Pico`。官网公测版本的刷机和在线升级继续使用对应的发布包。
+
+Pico 0.5.0 Beta uses one main application and an independent maintenance app. The repository build uses the public display driver and the `Read_Pico` application identity. Use the published package for web flashing and online updates of website releases.
+
 | 联网 OTA | 沿用正式版 | 支持，GitHub Pages 优先、官网备用 |
 
 Metalio 仅适用于已适配的 **V1.5 / E0470A14-AF 34Pin** 硬件，不自动推断其他硬件修订。两种设备的原始波形、供电时序、引脚、存储地址及默认配置分别保留；共享功能更新不代表把一块板的底层参数搬到另一块板。

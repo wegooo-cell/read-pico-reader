@@ -34,7 +34,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "tools/icons/lucide"
 ANIMATE_DIR = ROOT / "tools/icons/animateicons"
 
+NAV_ICON_SOURCES = {
+    "tabler-folder-up": ROOT / "tools/icons/tabler/folder-up.svg",
+    "heroicons-adjustments-horizontal": ROOT / "tools/icons/heroicons/adjustments-horizontal.svg",
+    "nav-shelf-book": ROOT / "tools/icons/phosphor/book-page-edge.svg",
+}
+
 def icon_source(name: str) -> Path:
+    if name in NAV_ICON_SOURCES:
+        return NAV_ICON_SOURCES[name]
     return (ANIMATE_DIR if name.startswith(("pager-", "animate-")) else SOURCE_DIR) / f"{name}.svg"
 view_marker = ROOT / '.kiiko-source-view.json'
 DEFAULT_BOARD = os.environ.get('KIIKO_BOARD') or (json.loads(view_marker.read_text())['board'] if view_marker.exists() else 'pico')
@@ -106,7 +114,9 @@ def icons_for_board(board):
         raise ValueError('Unknown board: ' + board)
     split = COMMON_ICONS.index('pager-chevron-first')
     extra = ('sun', 'thermometer', 'lightbulb') if board == 'metalio47' else ('timer',)
-    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:]
+    keyboard = ('arrow-big-up', 'delete', *NAV_ICON_SOURCES) if board == 'pico' else ()
+    bottom_keys = ('corner-down-left', 'arrow-up', 'arrow-down') if board == 'pico' else ()
+    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:] + keyboard + bottom_keys
 
 ICONS = icons_for_board(DEFAULT_BOARD)
 
@@ -476,27 +486,27 @@ def element_subpaths(tag: str, attrs: dict[str, str]) -> list[tuple[list[tuple[f
     raise ValueError(f"unsupported SVG element <{tag}>")
 
 
-def parse_svg(text: str) -> tuple[float, list[tuple[str, dict[str, str]]]]:
-    """取出 stroke-width 和全部可绘制元素。"""
-    root = _attributes(text[:text.index(">") + 1])
+def parse_svg(text: str) -> tuple[float, bool, list[tuple[str, dict[str, str]]]]:
+    """Read the root paint and drawable elements."""
+    svg = text[text.index("<svg"):]
+    root = _attributes(svg[:svg.index(">") + 1])
     stroke_width = float(root.get("stroke-width", "2"))
+    solid = root.get("fill") == "currentColor" and root.get("stroke", "none") == "none"
     elements = [
         (match.group(1), _attributes(match.group(0)))
-        for match in re.finditer(
-            r"<(path|circle|ellipse|line|polyline|polygon|rect)\b[^>]*>", text
-        )
+        for match in re.finditer(r"<(path|circle|ellipse|line|polyline|polygon|rect)\b[^>]*>", svg)
     ]
     if not elements:
         raise ValueError("no drawable elements")
-    return stroke_width, elements
+    return stroke_width, solid, elements
 
 
 # ---------------------------------------------------------------- 光栅化 / Rasterizing
 
 def render_icon(name: str) -> Image.Image:
-    """把一个 Lucide 图标描边光栅化成 MASK_SIZE 见方的 8 位 alpha 图。"""
+    """Rasterize stroked icons and solid icons made of independent contours."""
     text = icon_source(name).read_text(encoding="utf-8")
-    stroke_width, elements = parse_svg(text)
+    stroke_width, solid, elements = parse_svg(text)
 
     side = MASK_SIZE * SUPERSAMPLE
     scale = side / VIEWBOX
@@ -510,6 +520,10 @@ def render_icon(name: str) -> Image.Image:
             if not points:
                 continue
             device = [(px * scale, py * scale) for px, py in points]
+            if solid:
+                if len(device) >= 3:
+                    draw.polygon(device, fill=255)
+                continue
             if len(device) == 1 or (
                 len(device) == 2
                 and math.dist(device[0], device[1]) < radius
@@ -570,8 +584,8 @@ def emit_header(masks: dict[str, list[int]]) -> None:
         "typedef enum {",
     ]
     for name in masks:
-        origin = "animateicons" if name.startswith(("pager-", "animate-")) else "lucide"
-        lines.append(f"    UI_ICON_{name.replace('-', '_').upper()},  // {origin}/{name}")
+        source = icon_source(name).relative_to(ROOT / "tools/icons").with_suffix("")
+        lines.append(f"    UI_ICON_{name.replace('-', '_').upper()},  // {source.as_posix()}")
     lines += [
         "    UI_ICON_COUNT,",
         "} ui_icon_t;",

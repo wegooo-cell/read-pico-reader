@@ -10,7 +10,7 @@ static uint8_t book_rule_format(void) {
 }
 static void book_rule_saved_load(nvs_handle_t h) {
     uint8_t value=0;
-    s_book_rule_saved=nvs_get_u8(h,NVS_KEY_BOOK_RULE_SAVED,&value)==ESP_OK && value && book_rule_saved_valid(value)
+    s_book_rule_saved=nvs_get_u8(h,NVS_KEY_BOOK_RULE_SAVED,&value)==ESP_OK && book_rule_saved_valid(value)
         ? value : book_rule_format();
 }
 bool app_settings_save_book_reading_line(void) {
@@ -19,11 +19,7 @@ bool app_settings_save_book_reading_line(void) {
     if (!shelf_preference_put(NVS_KEY_BOOK_RULE_SAVED,value)) return false;
     s_book_rule_saved=value;return true;
 }
-bool app_settings_toggle_book_reading_line(void) {
-    const uint8_t saved=s_book_rule_saved ? s_book_rule_saved : book_rule_format();
-    const uint8_t style=s_book_reading_line ? 0 : saved & 3;
-    const bool full=s_book_reading_line ? s_book_rule_full : (saved & 4)!=0;
-    const uint8_t offset=s_book_reading_line ? s_book_rule_offset : saved >> 3;
+static bool book_rule_commit(uint8_t style, bool full, uint8_t offset, uint8_t saved) {
     nvs_handle_t h;if(nvs_open(NVS_NS,NVS_READWRITE,&h)!=ESP_OK)return false;
     esp_err_t err=nvs_set_u8(h,NVS_KEY_BOOK_RULE,style);
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_RULE_FULL,full);
@@ -34,4 +30,23 @@ bool app_settings_toggle_book_reading_line(void) {
     if(err!=ESP_OK)return false;
     s_book_reading_line=style;s_book_rule_full=full;s_book_rule_offset=offset;s_book_rule_saved=saved;
     return true;
+}
+#if defined(KIIKO_BOARD_METALIO47) && !KIIKO_BOARD_METALIO47
+static bool book_rule_set_format(uint8_t style, bool full) {
+    uint8_t stored_style = style ? style : s_book_reading_line;
+    if (!stored_style) stored_style = s_book_rule_saved & 3;
+    if (!stored_style) stored_style = 1;
+    const uint8_t saved = stored_style | (full ? 4 : 0) | (s_book_rule_offset << 3);
+    return book_rule_commit(style, full, s_book_rule_offset, saved);
+}
+#endif
+bool app_settings_toggle_book_reading_line(void) {
+#if defined(KIIKO_BOARD_METALIO47) && !KIIKO_BOARD_METALIO47
+    if (s_book_reading_line) return book_rule_set_format(0, s_book_rule_full);
+#endif
+    const uint8_t saved=s_book_rule_saved ? s_book_rule_saved : book_rule_format();
+    const uint8_t style=s_book_reading_line ? 0 : saved & 3;
+    const bool full=s_book_reading_line ? s_book_rule_full : (saved & 4)!=0;
+    const uint8_t offset=s_book_reading_line ? s_book_rule_offset : saved >> 3;
+    return book_rule_commit(style, full, offset, saved);
 }

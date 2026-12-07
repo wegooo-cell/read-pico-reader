@@ -486,10 +486,14 @@ static void draw_bulk(uint8_t *fb,int leaf){
     ui_clear_page(fb);ui_nav_status(fb);
     ui_text_box(fb,(EpdRect){s_import_candidates?110:36,s_import_candidates?70:80,s_import_candidates?392:480,s_import_candidates?64:76},s_import_candidates?42:52,s_import_candidates?"选择书籍导入":"书架管理",EPD_DRAW_ALIGN_LEFT,false);
     if(s_import_candidates){
+#if KIIKO_BOARD_METALIO47
         ui_draw_icon(fb,64,102,40,UI_ICON_ANIMATE_CIRCLE_CHEVRON_LEFT,0x30);
+#else
+        ui_nav_back(fb, 42, 67);
+#endif
         ui_draw_icon(fb,552,112,36,s_bulk_grid?UI_ICON_LIST:UI_ICON_LAYOUT_GRID,0x30);
         ui_draw_icon(fb,616,112,34,UI_ICON_SEARCH,0x30);
-        ui_draw_icon(fb,66,164,28,books_directory_is_root()?UI_ICON_FOLDER_OPEN:UI_ICON_ANIMATE_CIRCLE_CHEVRON_LEFT,0x40);
+        ui_draw_icon(fb,66,164,28,UI_ICON_FOLDER_OPEN,0x40);
         char location[288];
         if(books_directory_is_root())copy_text(location,sizeof(location),"TF卡 / books");
         else snprintf(location,sizeof(location),"TF卡 / books / %s",books_directory_name());
@@ -571,9 +575,20 @@ static void draw_bulk(uint8_t *fb,int leaf){
         epd_draw_circle(mx,my,grid?9:10,ink,fb);if(selected||disabled)epd_fill_circle(mx,my,grid?4:5,disabled?0xb0:0,fb);
     }
     if(!s_visible_count)ui_text_box(fb,(EpdRect){52,450,580,100},26,s_scan_pending?"正在加载书籍…":s_shelf_warning[0]?s_shelf_warning:s_message[0]?s_message:"当前筛选没有图书",EPD_DRAW_ALIGN_CENTER,false);
+#if KIIKO_BOARD_METALIO47
     char page[64];snprintf(page,sizeof(page),"第%d页 / 共%d页",leaf+1,leaves());
     int pressed=s_pressed_control>=100&&s_pressed_control<=103?s_pressed_control-100:UI_PAGER_NONE;
     ui_pager_draw_at(fb,page,leaf,leaves(),false,pressed,s_import_candidates?1028:1006);
+#else
+    const EpdRect pager = bulk_pager_area();
+    const int slot = s_pressed_control - 100;
+    int pressed_page = -1;
+    if (slot >= 0 && slot < UI_NUMBER_PAGER_SLOTS) {
+        const EpdRect dot = ui_number_pager_rect(pager, slot);
+        pressed_page = ui_number_pager_hit(pager, dot.x + dot.width / 2, dot.y + dot.height / 2, leaf, leaves());
+    }
+    ui_number_pager_draw(fb, pager, leaf, leaves(), pressed_page);
+#endif
     if(s_batch_message[0])ui_text_box(fb,(EpdRect){36,1070,612,24},18,s_batch_message,EPD_DRAW_ALIGN_CENTER,false);
     bulk_draw_footer(fb);draw_batch_confirmation(fb);if(s_sort_menu)draw_bulk_sort(fb);
 }

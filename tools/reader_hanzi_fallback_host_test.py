@@ -3,7 +3,7 @@
 """Verify the real reader against every GB2312 Han, including cold metrics and missing imported glyphs."""
 from pathlib import Path
 import json,os,struct,subprocess,tempfile,sys,zlib,hashlib
-from font_hanzi_host_support import font_hanzi_host_sources,subset_without_xing
+from font_hanzi_host_support import font_codepoints,font_hanzi_host_sources,subset_without_xing
 ROOT=Path(__file__).resolve().parents[1]
 AA_MODE=int('#include "ui_hanzi_aa_scale.h"' in (ROOT/'main/font/ttf_font.c').read_text())
 # S31按实机标定的覆盖率gamma 0.800与补字墨量122%（1d6b4d0）有意偏离完整轮廓墨量，实测最低0.847、平均偏差6.4%；
@@ -25,6 +25,7 @@ if (ROOT/'main/font/reader_extra_hanzi.txt').exists():
   if extra.exists():extras += [int(line.split('#',1)[0].strip(),16) for line in extra.read_text().splitlines() if line.split('#',1)[0].strip()]
 extras=sorted(set(extras))
 font=(ROOT/'main/assets/builtin.ttf').read_bytes()
+native_count=len(set(chars)&font_codepoints(font))
 quality=json.loads((ROOT/'tools/fixtures/pico-reader-ink.json').read_text()) if AA_MODE else None
 with tempfile.TemporaryDirectory(prefix='reader-hanzi-') as temp:
  w=Path(temp)
@@ -122,7 +123,8 @@ int main(int argc,char**argv){
    for(int y=0;y<g->height;++y)for(int x=0;x<g->width;++x){unsigned at=y*24+x;assert(g->bitmap[y*g->width+x]==((r[5+at/2]>>((at%2)*4))&15)*17);}}
 #endif
  }
- assert(matched==1129&&supplemental==5634&&sample);ui_hanzi_cache_release(&reference);
+ assert(matched==NATIVE_COUNT&&matched+supplemental==sizeof(corpus)/sizeof(corpus[0])&&sample);
+ ui_hanzi_cache_release(&reference);
 #if TEST_AA
  static const uint32_t additional[]={EXTRA_CORPUS};
  for(unsigned i=0;i<sizeof(additional)/sizeof(additional[0]);++i){
@@ -215,6 +217,7 @@ int main(int argc,char**argv){
 }
 '''.replace('AA_MODE',str(AA_MODE)).replace('EXTRA_CORPUS',','.join(map(str,extras)) or '0').replace('CORPUS',','.join(map(str,chars)))
  unit=unit.replace('INK_LO',INK_LO).replace('INK_HI',INK_HI).replace('INK_MEAN',INK_MEAN)
+ unit=unit.replace('NATIVE_COUNT',str(native_count))
  unit=unit.replace('QUALITY_SIZES',','.join(map(str,quality['sizes'])) if quality else '0')
  unit=unit.replace('QUALITY_ROWS',','.join('{'+str(row['cp'])+',{'+','.join(map(str,row['ink']))+'}}' for row in quality['glyphs']) if quality else '{0,{0}}')
  (w/'test.c').write_text(unit)

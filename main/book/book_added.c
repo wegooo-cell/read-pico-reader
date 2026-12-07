@@ -54,7 +54,8 @@ static int compare_items(const void *left, const void *right) {
 }
 // 长度、根目录和校验全部通过才使用记录；重复路径以最后一次记录为准。
 // Accept records only after length/root/checksum checks; the latest record wins for repeated paths.
-static bool load_root(const char *root, book_added_item_t *items, size_t count, unsigned *remaining) {
+static bool load_root(const char *root, book_added_item_t *items, size_t count, unsigned *remaining,
+                      book_added_cancel_fn cancelled, void *context, bool *interrupted) {
     if(remaining)*remaining=0;
     char path[ADDED_PATH_MAX];
     if (!journal_path(root, path)) return false;
@@ -73,6 +74,11 @@ static bool load_root(const char *root, book_added_item_t *items, size_t count, 
     bool valid = true;
     unsigned records = 0;
     for (;;) {
+        if (cancelled && !(records % 16) && cancelled(context)) {
+            *interrupted = true;
+            valid = false;
+            break;
+        }
         uint8_t header[20] = {0};
         size_t n = fread(header, 1, sizeof(header), file);
         if (!n && feof(file) && !ferror(file)) break;
@@ -111,13 +117,18 @@ static bool close_written(FILE *file) {
     if (fclose(file)) ok = false;
     return ok;
 }
-void book_added_load(book_added_item_t *items, size_t count) {
+void book_added_load_interruptible(book_added_item_t *items, size_t count,
+                                   book_added_cancel_fn cancelled, void *context) {
     if (!items || !count || count > ADDED_RECORD_MAX) return;
     for (size_t i = 0; i < count; ++i) if (!items[i].path || !items[i].order) return;
     qsort(items, count, sizeof(*items), compare_items);
     static const char *roots[] = {BOOK_ADDED_SD_ROOT, BOOK_ADDED_FLASH_ROOT};
     bool writable[2];unsigned remaining[2]={0};
-    for (unsigned r = 0; r < 2; ++r) writable[r] = load_root(roots[r], items, count,&remaining[r]);
+    bool interrupted = false;
+    for (unsigned r = 0; r < 2; ++r) {
+        writable[r] = load_root(roots[r], items, count, &remaining[r], cancelled, context, &interrupted);
+        if (interrupted) return;
+    }
     time_t now = time(NULL);
     uint64_t clock_order = now >= 1577836800 ? (uint64_t)now << 16 : 0;
     if (clock_order > s_last_order) s_last_order = clock_order;
@@ -125,6 +136,7 @@ void book_added_load(book_added_item_t *items, size_t count) {
         if (!writable[r]) continue;
         FILE *file = NULL;
         for (size_t i = 0; i < count; ++i) {
+            if (cancelled && !(i % 16) && cancelled(context)) { interrupted = true; break; }
             if (!remaining[r])break;
             if (!items[i].order || *items[i].order || (!medium(items[i].path) || strcmp(medium(items[i].path), roots[r]))) continue;
             if (!file) {
@@ -136,8 +148,14 @@ void book_added_load(book_added_item_t *items, size_t count) {
             *items[i].order = ++s_last_order;--remaining[r];
         }
         if (file) (void)close_written(file);
+        if (interrupted) return;
     }
 }
+
+void book_added_load(book_added_item_t *items, size_t count) {
+    book_added_load_interruptible(items, count, NULL, NULL);
+}
+
 static bool write_identity(const char *path, uint64_t order) {
     const char *root = medium(path);
     char journal[ADDED_PATH_MAX];
@@ -145,7 +163,7 @@ static bool write_identity(const char *path, uint64_t order) {
     uint64_t existing = 0;
     book_added_item_t item = {.path=path,.order=&existing};
     unsigned remaining=0;
-    if (!load_root(root, &item, 1,&remaining)||!remaining) return false;
+    if (!load_root(root, &item, 1, &remaining, NULL, NULL, NULL)||!remaining) return false;
     FILE *file = fopen(journal, "ab");
     if (!file) return false;
     bool appended=append(file,path,order),closed=close_written(file);
@@ -156,8 +174,8 @@ bool book_added_migrate(const char *old_path, const char *new_path) {
     if (!root || !medium(new_path)) return false;
     uint64_t order = 0;
     book_added_item_t item = {.path=old_path,.order=&order};
-    if (!load_root(root,&item,1,NULL)||!order||!write_identity(new_path,order))return false;
+    if (!load_root(root, &item, 1, NULL, NULL, NULL, NULL)||!order||!write_identity(new_path,order))return false;
     uint64_t verified=0;book_added_item_t target={.path=new_path,.order=&verified};
-    return load_root(medium(new_path),&target,1,NULL)&&verified==order;
+    return load_root(medium(new_path), &target, 1, NULL, NULL, NULL, NULL)&&verified==order;
 }
 void book_added_forget(const char *path) { write_identity(path, 0); }

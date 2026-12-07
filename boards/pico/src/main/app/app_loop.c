@@ -46,6 +46,7 @@
 #include "ui_locale_format.h"
 #endif
 #include "app_loop.h"
+#include "storage_repair.h"
 #include "auto_lock.h"
 #include "crash_note.h"
 
@@ -84,12 +85,20 @@
 #include "setup_state.h"
 #include "ui_nav.h"
 #include "ui_gesture.h"
+#include "../ui/ui_root_raw.h"
 #include "ui_power_dialog.h"
+#include "ui_boot_progress.h"
 #include "ui_quick_menu.h"
 #include "ui_click_feedback.h"
+#include "ui_keyboard.h"
+#include "read_pico_buzzer.h"
 #include "usb_storage.h"
 #include "local_latency_probe.h"
 #include "app_network_idle.inc"
+
+bool app_home_weather_busy(void);
+void app_home_weather_poll(int64_t now, const app_desc_t *current, bool allow_start);
+void app_home_prepare_shelf_return(void);
 
 #define TAG "app_loop"
 
@@ -104,6 +113,9 @@
 static int64_t s_lock_ignore_until_ms;
 extern const app_desc_t app_transfer;
 extern const app_desc_t app_book;
+extern const app_desc_t app_device_settings;
+extern const app_desc_t app_files;
+extern const app_desc_t app_cloud_sync;
 
 static const app_desc_t* s_presented_main;
 static const app_desc_t* s_presented_root;
@@ -138,11 +150,11 @@ static unsigned quick_status(void) {
 // Complete presentation before accepting another contact, with no stale replay; close and full-refresh the current page on error.
 static void quick_present(app_ctx_t *ctx, const app_desc_t *current, bool full) {
     const int64_t started=esp_timer_get_time();
-    EpdRect motion_area={0};
-    bool motion=ui_click_feedback_nav_finish(ctx->fb,&motion_area);
     ui_click_feedback_begin(ctx->fb);
     display_main_transition_cancel();
     unsigned status=quick_status();
+    EpdRect layer = ui_quick_menu_rect();
+    bool restored = true;
     if(full&&s_quick.open){
         // 复用合成帧，只还原按压键；不重排底页或重算玻璃。/ Reuse the composed frame, restoring pressed keys without re-rendering or reblurring.
         static const unsigned bits[]={1u,2u,0u,0u};
@@ -152,24 +164,27 @@ static void quick_present(app_ctx_t *ctx, const app_desc_t *current, bool full) 
                 EpdRect dirty;(void)ui_quick_menu_draw_button(ctx->fb,i,active,false,&dirty);
             }
         }
-        if((status^s_quick_status)&6u)ui_quick_menu_draw_status(ctx->fb);
+        if((status^s_quick_status)&3u)ui_quick_menu_draw_status(ctx->fb);
     }else{
-        if(s_quick.open)ui_quick_menu_draw(ctx->fb,status&1u,status&2u,current==&app_book&&app_book_reader_body_visible());
-        else{
-            bool restored=ui_quick_menu_restore(ctx->fb);ui_quick_menu_end();
+        if (s_quick.open) {
+            const bool reading = current == &app_book && app_book_reader_body_visible();
+            char chapter[128], page[48];
+            if (reading) app_book_quick_status(chapter, sizeof(chapter), page, sizeof(page));
+            ui_quick_menu_draw(ctx->fb, status & 1u, status & 2u,
+                               reading ? chapter : NULL, reading ? page : NULL);
+            layer = ui_quick_menu_rect();
+        } else {
+            restored=ui_quick_menu_restore(ctx->fb);ui_quick_menu_end();
             if(!restored&&current->render)current->render(ctx,ctx->fb);
         }
     }
     s_quick_status=status;s_quick_pressed=-1;
     const int64_t composed=esp_timer_get_time();
     (void)started;(void)composed;
-    enum EpdDrawError error=full?update_display_full(ctx->hl)
-        :update_display_area_full_with(ctx->hl,&E0470_WAVEFORM,MODE_GL16,ui_quick_menu_rect());
+    layer.height = (layer.height + 15) & ~15;
+    enum EpdDrawError error = full || !restored ? update_display_full(ctx->hl) :
+        update_display_main_turn(ctx->hl, layer, s_quick.open ? E0470_TURN_TTB : E0470_TURN_BTT);
     guard_draw_result(ctx->hl,error);
-    if(motion&&!full&&error==EPD_DRAW_SUCCESS){
-        error=update_display_area_diff_with(ctx->hl,&E0470_FOLLOW_WAVEFORM,MODE_DU,motion_area);
-        guard_draw_result(ctx->hl,error);
-    }
     ESP_LOGI(TAG,"quick %s compose=%lldms display=%lldms",
         s_quick.open?"open":"close",(long long)((composed-started)/1000),
         (long long)((esp_timer_get_time()-composed)/1000));
@@ -194,8 +209,8 @@ static void local_probe_quick(app_ctx_t *ctx,const app_desc_t *current,bool open
 }
 #endif
 
-// 菜单打开期间只改圆键和必要的状态栏；按下不排字、不重画页面或重算玻璃。
-// While open, update only keys and the necessary status strip; pressing never shapes text, renders a page or regenerates glass.
+// 圆键与底板之间包含灰阶像素，局部使用 GL16 保持黑白端点和抗锯齿边缘。
+// Use local GL16 for the keys' black/white endpoints and their grayscale edges.
 static void quick_buttons_present(app_ctx_t *ctx,const app_desc_t *current) {
     if(!s_quick.open)return;
     unsigned status=quick_status();
@@ -207,14 +222,16 @@ static void quick_buttons_present(app_ctx_t *ctx,const app_desc_t *current) {
         if(active==was_active&&(pressed==i)==(s_quick_pressed==i))continue;
         EpdRect dirty;
         if(ui_quick_menu_draw_button(ctx->fb,i,active,pressed==i,&dirty)){
-            error=update_display_area_diff_with(ctx->hl,&E0470_FOLLOW_WAVEFORM,MODE_DU,dirty);
+            error = pressed == i
+                ? update_display_area_diff_with(ctx->hl, display_main_ui_waveform(), MODE_GL16, dirty)
+                : update_display_ui_control(ctx->hl, dirty);
             guard_draw_result(ctx->hl,error);
             if(error!=EPD_DRAW_SUCCESS)break;
         }
     }
     if(error==EPD_DRAW_SUCCESS&&((status^s_quick_status)&3u)){
         ui_quick_menu_draw_status(ctx->fb);
-        error=update_display_area_diff_with(ctx->hl,&E0470_WAVEFORM,MODE_GL16,(EpdRect){0,0,UI_LOCK_WIDTH,76});
+        error=update_display_area_diff_with(ctx->hl,display_main_gray_waveform(),MODE_GL16,ui_nav_status_area());
         guard_draw_result(ctx->hl,error);
     }
     if(error!=EPD_DRAW_SUCCESS){
@@ -247,7 +264,7 @@ static bool navigation_page_ready(app_ctx_t* ctx,const app_desc_t* app) {
     return app->persistent_navigation || main_page_ready(ctx,app);
 }
 static bool navigation_input_ready(app_ctx_t* ctx,const app_desc_t* app) {
-    return navigation_page_ready(ctx,app) && (!app->navigation_enabled || app->navigation_enabled(ctx));
+    return !ui_keyboard_visible() && navigation_page_ready(ctx,app) && (!app->navigation_enabled || app->navigation_enabled(ctx));
 }
 
 static void main_present_finished(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
@@ -255,6 +272,22 @@ static void main_present_finished(app_ctx_t* ctx, const app_desc_t* app, app_red
     if (redraw == APP_REDRAW_DONE || !navigation_page_ready(ctx, app)) s_presented_main = NULL;
     else if (redraw != APP_REDRAW_NONE) s_presented_main = app;
     display_main_transition_disarm();
+}
+
+static int64_t refresh_idle_status(app_ctx_t *ctx, bool track_clock, int64_t shown_minute) {
+    const int64_t minute = track_clock ? ui_nav_clock_minute() : shown_minute;
+    const bool minute_changed = minute != shown_minute;
+    if (!ui_nav_refresh_status(ctx->fb, minute_changed)) return shown_minute;
+
+    const bool fast = app_settings_main_refresh_mode() == APP_MAIN_REFRESH_FAST;
+    const EpdRect area = ui_nav_status_area();
+    const enum EpdDrawError result = minute_changed
+        ? update_display_reader_area(ctx->hl, display_main_gray_waveform(), MODE_GL16, area, false)
+        : update_display_area_diff_with(ctx->hl,
+            fast ? &E0470_FOLLOW_WAVEFORM : display_main_gray_waveform(),
+            fast ? MODE_DU : MODE_GL16, area);
+    guard_draw_result(ctx->hl, result);
+    return result == EPD_DRAW_SUCCESS ? minute : shown_minute;
 }
 
 void app_lock_ignore_for(int64_t ms) {
@@ -279,12 +312,15 @@ static void setup_navigation_guard(app_ctx_t *ctx,const app_desc_t *current){
     ctx->request_return=false;ctx->request_menu=false;
     if(ctx->request_app&&!ctx->request_app->setup_flow&&app_setup_pending())ctx->request_app=NULL;
 }
+static bool s_power_dismiss_ripple;
+
 static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
-    // 文件根页/目录沿用主页擦白，其他结构变化保持原有底栏清理。
-    // File hub/directory transitions reuse root white maintenance; other structural changes retain footer cleanup.
+    // 设置子页自行提交普通灰阶，文件根页/目录沿用主页擦白。
+    // Settings owns its ordinary child presentation; file roots and directories share white maintenance.
     const bool child_transition=redraw==APP_REDRAW_PAGE && s_presented_main==app &&
         (s_presented_root==app)!=main_page_ready(ctx,app);
-    if(child_transition&&!app->white_child_transition)redraw=APP_REDRAW_FULL;
+    if (child_transition && !app->white_child_transition && app != &app_device_settings)
+        redraw = APP_REDRAW_FULL;
 #ifdef KIIKO_LOCAL_LATENCY
     const int64_t probe_start=esp_timer_get_time();
     extern int64_t local_display_elapsed_us;
@@ -298,39 +334,65 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
 #define LATENCY_PRESENT_DONE() do {} while(0)
 #endif
     enum EpdDrawError result = EPD_DRAW_SUCCESS;
+    if (s_power_dismiss_ripple) {
+        s_power_dismiss_ripple = false;
+        ui_click_feedback_reset();
+        ui_click_feedback_begin(ctx->fb);
+        ui_nav_frame_begin();
+        display_main_transition_cancel();
+        ui_text_set_system_scale(true);
+        if (app->render) app->render(ctx, ctx->fb);
+        result = update_display_main_turn(ctx->hl, ui_power_dialog_rect(), E0470_TURN_TTB);
+        guard_draw_result(ctx->hl, result);
+        main_present_finished(ctx, app, redraw);
+        LATENCY_PRESENT_DONE();
+        return;
+    }
+    const bool root_switch = display_main_root_switch_active();
+    if (root_switch) ctx->request_back_ripple = false;
     if(ctx->request_back_ripple && (redraw==APP_REDRAW_PAGE || redraw==APP_REDRAW_FULL)) {
         // 返回目标只合成一次，跳过旧控件复位扫描；显式全刷优先，水波纹沿用Pico原有入口。
         // Compose the destination once without an old-control restore scan; explicit full refresh wins, otherwise reuse Pico water.
         ctx->request_back_ripple=false;
         ui_click_feedback_reset();ui_click_feedback_begin(ctx->fb);
+        ui_nav_frame_begin();
         display_main_transition_cancel();ui_text_set_system_scale(true);
         if(app->render)app->render(ctx,ctx->fb);
         result=redraw==APP_REDRAW_FULL?update_display_full(ctx->hl):
             update_display_main_turn(ctx->hl,(EpdRect){0,0,epd_rotated_display_width(),
-                navigation_page_ready(ctx,app)?UI_NAV_MARKER_SCAN_END:epd_rotated_display_height()},E0470_TURN_LTR);
+                epd_rotated_display_height()},E0470_TURN_LTR);
         guard_draw_result(ctx->hl,result);main_present_finished(ctx,app,redraw);
         LATENCY_PRESENT_DONE();return;
     }
-    if (redraw == APP_REDRAW_PAGE && ui_click_feedback_active() && !ui_click_feedback_nav_pending()) {
+    if (redraw == APP_REDRAW_PAGE && !root_switch && ui_click_feedback_active() &&
+        !ui_click_feedback_nav_pending()) {
         // 切页固定底栏之前先复位真实按压像素，避免把放大的图标当作长期基准。
         // Restore physical pressed pixels before freezing navigation, so an enlarged icon never becomes its baseline.
         EpdRect area;
         if (ui_click_feedback_release(ctx->fb, &area)) {
             display_main_transition_cancel();
-            result = update_display_area_diff_with(ctx->hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, area);
+            result = update_display_ui_control(ctx->hl, area);
             guard_draw_result(ctx->hl, result);
             if (result != EPD_DRAW_SUCCESS) redraw = APP_REDRAW_FULL;
         }
     }
     if(redraw==APP_REDRAW_FULL || (redraw==APP_REDRAW_PAGE && !navigation_page_ready(ctx,app)))
         ui_click_feedback_reset();
-    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) ui_click_feedback_begin(ctx->fb);
+    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) {
+        ui_click_feedback_begin(ctx->fb);
+        ui_nav_frame_begin();
+    }
     ui_text_set_system_scale(true);
     // 后台目录/封面完成及滚动仍属于当前主页面，不能借普通整页出口闪到底栏。
     // Background directory/cover completion and scrolling remain on this main page and must not flash navigation via ordinary page output.
-    if ((redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_AREA) &&
-        s_presented_main == app && navigation_page_ready(ctx, app)
-        ) display_main_transition_arm(app, false, child_transition&&app->white_child_transition);
+    if (root_switch) {
+        if (s_presented_root == &app_book && app == app_home_page())
+            app_home_prepare_shelf_return();
+        display_main_transition_arm(app, app_index_of(s_presented_root) == 1, true);
+    } else if ((redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_AREA) &&
+               s_presented_main == app && navigation_page_ready(ctx, app)) {
+        display_main_transition_arm(app, false, child_transition && app->white_child_transition);
+    }
     if (app->present != NULL && app->present(ctx, redraw)) {
         main_present_finished(ctx, app, redraw);
         LATENCY_PRESENT_DONE();
@@ -347,9 +409,10 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
             EpdRect area = app->area_hint != NULL
                 ? app->area_hint(ctx)
                 : ui_content_refresh_area();
-            result = update_display_area_with(
-                ctx->hl, &E0470_WAVEFORM, APP_DYNAMIC_REFRESH_MODE, area
-            );
+            const bool contact = ctx->touch && ctx->touch->touched;
+            result = app->binary_ui || contact
+                ? update_display_area_with(ctx->hl, &E0470_WAVEFORM, APP_DYNAMIC_REFRESH_MODE, area)
+                : update_display_ui_control(ctx->hl, area);
             break;
         }
         case APP_REDRAW_FULL:
@@ -373,31 +436,27 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
 // 将系统页策略限制在实际推屏作用域；下拉玻璃、锁屏及阅读不继承它。
 // Scope system policy to presentation so quick-menu glass, lock and reader do not inherit it.
 void app_present(app_ctx_t* ctx,const app_desc_t* app,app_redraw_t redraw) {
-    const bool root_switch=redraw==APP_REDRAW_PAGE &&
-        s_presented_root && s_presented_root!=app && main_page_ready(ctx,app);
-    const bool child_white=redraw==APP_REDRAW_PAGE && app->white_child_transition &&
-        s_presented_main==app && (s_presented_root==app)!=main_page_ready(ctx,app);
-    const bool white_switch=root_switch||child_white;
-    const bool shelf_switch=root_switch &&
-        (app_index_of(s_presented_root)==1 || app_index_of(app)==1);
-    unsigned white_phases = 0;
-    if (white_switch)
-        white_phases = app_settings_main_fast_refresh() ? PICO_MAIN_FAST_WHITE_PHASES : shelf_switch ? 8u : 6u;
-    unsigned previous = display_main_quality_set(white_phases);
+    display_main_switch_t transition = DISPLAY_MAIN_SWITCH_NONE;
+    if (redraw == APP_REDRAW_PAGE && s_presented_root && s_presented_root != app && main_page_ready(ctx, app)) {
+        transition = s_presented_root == &app_files && app == &app_device_settings
+            ? DISPLAY_MAIN_SWITCH_FILES_TO_SETTINGS : DISPLAY_MAIN_SWITCH_ROOT;
+    }
+    const display_main_switch_t previous = display_main_root_switch_set(transition);
     app_present_impl(ctx,app,redraw);
-    display_main_quality_set(previous);
+    display_main_root_switch_set(previous);
 }
 
 // 反馈只推控件附近，失败后重新绘制当前页面；不占用底栏切页许可。
 // Push feedback only near its control, repainting the current page on failure without consuming navigation permission.
 static void click_present(app_ctx_t *ctx, const app_desc_t *current, EpdRect area) {
-    enum EpdDrawError error = update_display_click_feedback(ctx->hl,area);
+    enum EpdDrawError error = ui_click_feedback_active() ? update_display_click_feedback(ctx->hl, area)
+                                                         : update_display_ui_control(ctx->hl, area);
     guard_draw_result(ctx->hl, error);
     if (error != EPD_DRAW_SUCCESS) app_present(ctx, current, APP_REDRAW_FULL);
 }
 
 // 中断边界先清页面装饰再清识别器。/ Clear decoration before resetting recognition.
-static void cancel_gesture(app_ctx_t* ctx, const app_desc_t* app, ui_gesture_t* gesture) {
+static void cancel_gesture_with_redraw(app_ctx_t* ctx, const app_desc_t* app, ui_gesture_t* gesture, bool present) {
     if (gesture->active && app->on_gesture) {
         ui_gesture_event_t event = { .type = UI_GESTURE_CANCEL,
             .x0 = gesture->x0, .y0 = gesture->y0, .x = gesture->x, .y = gesture->y };
@@ -409,9 +468,13 @@ static void cancel_gesture(app_ctx_t* ctx, const app_desc_t* app, ui_gesture_t* 
         ctx->request_menu = menu_requested;
         ctx->request_return = return_requested;
         ui_gesture_reset(gesture);
-        app_present(ctx, app, redraw);
+        if (present) app_present(ctx, app, redraw);
     }
     ui_gesture_reset(gesture);
+}
+
+static void cancel_gesture(app_ctx_t* ctx, const app_desc_t* app, ui_gesture_t* gesture) {
+    cancel_gesture_with_redraw(ctx, app, gesture, true);
 }
 
 static void present_page(app_ctx_t* ctx, const app_desc_t* app,
@@ -429,10 +492,26 @@ static bool edge_back_contact(app_ctx_t *ctx,const app_desc_t *app,const ui_gest
         event->y0 < (navigation_page_ready(ctx,app)?UI_NAV_TOUCH_TOP:UI_LOCK_HEIGHT) &&
         (!app->back_swipe_area || app->back_swipe_area(ctx,event));
 }
-static app_redraw_t dispatch_page_gesture(app_ctx_t *ctx,const app_desc_t *app,const ui_gesture_event_t *event) {
-    if (event->type == UI_GESTURE_SWIPE_R && edge_back_contact(ctx,app,event)) {
+static app_redraw_t dispatch_page_gesture(app_ctx_t *ctx, const app_desc_t *app,
+                                        const app_desc_t *parent, const ui_gesture_event_t *event) {
+    if (!ui_keyboard_visible() && ui_nav_back_hint_contains(event->x0, event->y0)) {
+        const bool inside = ui_nav_back_hint_contains(event->x, event->y);
+        ui_gesture_event_t back = *event;
+        if (ui_nav_back_target(&back.x0, &back.y0)) {
+            back.x = back.x0;
+            back.y = back.y0;
+            if (!inside) back.type = UI_GESTURE_CANCEL;
+            return app->on_gesture(ctx, &back);
+        }
+        return inside && event->type == UI_GESTURE_TAP && app->on_key
+            ? app->on_key(ctx, UI_KEY_3) : APP_REDRAW_NONE;
+    }
+    if (!ui_keyboard_visible() && ui_nav_old_back_contains(event->x0, event->y0)) return APP_REDRAW_NONE;
+    const bool transfer_child = (app == &app_transfer || app == &app_cloud_sync) &&
+        (parent == &app_files || parent == &app_device_settings);
+    if (event->type == UI_GESTURE_SWIPE_R && !transfer_child && edge_back_contact(ctx,app,event)) {
         ui_click_feedback_reset();
-        ctx->request_back_ripple=true;
+        ctx->request_back_ripple = true;
         app_redraw_t redraw=app->on_key(ctx,UI_KEY_1);
         if(redraw!=APP_REDRAW_PAGE && redraw!=APP_REDRAW_FULL && !ctx->request_return && !ctx->request_app)
             ctx->request_back_ripple=false;
@@ -466,8 +545,7 @@ static void menu_feedback(app_ctx_t* ctx, const app_desc_t* current,
     guard_draw_result(ctx->hl, update_display_area_with(
         ctx->hl, &E0470_WAVEFORM, APP_DYNAMIC_REFRESH_MODE, area));
     if (feedback->updates >= UI_SETTLE_DU_MAX) {
-        guard_draw_result(ctx->hl, update_display_area_with(
-            ctx->hl, &E0470_WAVEFORM, MODE_GL16, feedback->area));
+        guard_draw_result(ctx->hl, update_display_ui_control(ctx->hl, feedback->area));
         feedback->updates = 0;
     }
 }
@@ -492,18 +570,42 @@ static app_redraw_t main_key_action(app_ctx_t *ctx,const app_desc_t *current,int
     return APP_REDRAW_NONE;
 }
 
+static bool page_needs_clean_switch(const app_desc_t *app) {
+    const int index = app_index_of(app);
+    return index == 2 || index == 3 || app == &app_transfer;
+}
+
+static void present_reader_home(app_ctx_t *ctx, const app_desc_t *home) {
+    ctx->request_back_ripple = false;
+    display_main_transition_cancel();
+    ui_click_feedback_reset();
+    ui_click_feedback_begin(ctx->fb);
+    ui_nav_frame_begin();
+    ui_text_set_system_scale(true);
+    app_home_prepare_shelf_return();
+    home->render(ctx, ctx->fb);
+    // 用真实阅读帧直接完成一次 GC16，省去独立擦白。
+    // Settle the home frame once with GC16 directly from the actual reader pixels.
+    const EpdRect frame = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
+    guard_draw_result(ctx->hl, update_display_area_full_with(ctx->hl, &E0470_FULL_WAVEFORM, MODE_GC16, frame));
+    main_present_finished(ctx, home, APP_REDRAW_FULL);
+}
+
 static void switch_to(
     app_ctx_t* ctx, const app_desc_t** current, const app_desc_t* next
 ) {
     if (!next || (next==*current && (!next->persistent_navigation || main_page_ready(ctx,next)))) return;
-    const bool reader_to_home = *current==&app_book && next==app_at(0) && app_book_reading_active();
+    const bool reader_to_home = *current==&app_book && next==app_home_page() && app_book_reading_active();
 #if defined(KIIKO_LOCAL_LATENCY) || KIIKO_BOARD_METALIO47
     const int64_t probe_start=esp_timer_get_time();
     const int probe_from=app_index_of(*current);
 #endif
+    const bool clean_switch = page_needs_clean_switch(*current) || page_needs_clean_switch(next);
     bool main_source = navigation_page_ready(ctx, *current);
     bool shelf_source = main_source && app_index_of(*current) == 1;
     app_book_shelf_prefetch_cancel();
+    if (next == &app_transfer) ui_root_raw_release();
+    else ui_root_raw_stop();
     display_main_transition_cancel();
     if ((*current)->on_exit != NULL) (*current)->on_exit(ctx);
 #if defined(KIIKO_LOCAL_LATENCY) || KIIKO_BOARD_METALIO47
@@ -518,8 +620,12 @@ static void switch_to(
 #if defined(KIIKO_LOCAL_LATENCY) || KIIKO_BOARD_METALIO47
     const int64_t probe_enter=esp_timer_get_time();
 #endif
-    if (main_source && navigation_page_ready(ctx, next)) display_main_transition_arm(next, shelf_source, true);
-    app_present(ctx, next, (reader_to_home || next->enter_full) ? APP_REDRAW_FULL : APP_REDRAW_PAGE);
+    if (main_source && navigation_page_ready(ctx, next)) {
+        display_main_transition_arm(next, shelf_source, true);
+        if (clean_switch) display_main_transition_clean_next();
+    }
+    if (reader_to_home) present_reader_home(ctx, next);
+    else app_present(ctx, next, next->enter_full ? APP_REDRAW_FULL : APP_REDRAW_PAGE);
     display_main_transition_disarm();
 #ifdef KIIKO_LOCAL_LATENCY
     if(local_probe_contact_start_us){
@@ -620,12 +726,23 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (err == ESP_ERR_NOT_FINISHED) return false;
     if ((err != ESP_OK || !info.mounted) && app_sleep_media_settling()) return false;
     bool ready = err == ESP_OK && info.mounted;
+#ifdef ESP_PLATFORM
+    static bool restore_checked;static int64_t restore_retry_at;
+    if(!ready){restore_checked=false;restore_retry_at=0;}
+    if(ready&&!restore_checked&&ctx->now_ms>=restore_retry_at){
+        restore_retry_at=ctx->now_ms+10000;
+        esp_err_t recovery=app_settings_restore_recover();
+        restore_checked=recovery==ESP_OK||recovery==ESP_ERR_NOT_FOUND;
+        if(recovery==ESP_OK){app_settings_init();book_store_notify_changed();}
+    }
+#endif
     bool lost = *mounted && !ready;
     bool gained = !*mounted && ready;
     *mounted = ready;
     if (ready) *invalidated = false;
     if (ready) { s_media_recovery_attempts = 0; s_media_recovery_after_ms = 0; }
     if (gained || lost) {
+        ui_root_raw_release();
         app_book_shelf_prefetch_reset();
         ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate();
     }
@@ -636,8 +753,7 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     }
     *invalidated = true;
     if (current->on_media_lost) current->on_media_lost(ctx);
-    if (ttf_font_ready() && !ttf_font_is_builtin()) ttf_font_open_builtin();
-    ui_text_set_system_font(false);
+    app_font_activate_system();
     return true;
 }
 
@@ -667,8 +783,12 @@ static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool res
         app_present(ctx, current, APP_REDRAW_PAGE);
         return;
     }
-    ui_power_final_draw(ctx->fb, restart);
-    guard_draw_result(ctx->hl, update_display_full(ctx->hl));
+    if (restart) {
+        (void)ui_loading_centered_show(ctx->hl);
+    } else {
+        ui_power_final_draw(ctx->fb, false);
+        guard_draw_result(ctx->hl, update_display_full(ctx->hl));
+    }
     app_lock_wait_key_idle(800);
     epd_poweroff();
     // 电源动作前清掉恢复记录：重启/关机应从主页冷启动，而不是恢复成锁屏或上次页面。
@@ -690,8 +810,34 @@ bool app_touch_input_pending(app_ctx_t *ctx) {
     return ctx->tp && cst836u_read(ctx->tp, &touch) == ESP_OK && touch.touched;
 }
 
+static void play_touch_navigation_feedback(app_ctx_t *ctx, int tab) {
+    if (app_settings_sound_feedback())
+        read_pico_buzzer_feedback_play(READ_PICO_BUZZER_NAVIGATION);
+    EpdRect icon;
+    const int64_t start = esp_timer_get_time();
+    ui_click_feedback_nav_request(tab);
+    if (!ui_click_feedback_nav_tick(ctx->fb, start / 1000, &icon)) {
+        (void)ui_click_feedback_nav_finish(ctx->fb, &icon);
+        return;
+    }
+    enum EpdDrawError result = update_display_nav_feedback(ctx->hl, icon);
+    const int64_t expanded = esp_timer_get_time();
+    // 还原单独出一帧，点当前图标和长按时也完成同一段反馈。
+    // Present a separate settle frame even on the current tab or a held contact.
+    const bool restore = ui_click_feedback_nav_finish(ctx->fb, &icon);
+    if (result == EPD_DRAW_SUCCESS && restore)
+        result = update_display_nav_feedback(ctx->hl, icon);
+    ESP_LOGI(TAG, "nav contact: tab=%d ms=%lld err=%d expand=%lldms", tab,
+             (long long)((esp_timer_get_time() - start) / 1000), result,
+             (long long)((expanded - start) / 1000));
+    if (result != EPD_DRAW_SUCCESS) {
+        guard_draw_result(ctx->hl, result);
+        if (!(result & EPD_DRAW_EMPTY_LINE_QUEUE)) display_request_full_refresh();
+    }
+}
+
 bool app_poll_main_navigation(app_ctx_t *ctx) {
-    if(!ctx||!ctx->tp)return false;
+    if(!ctx||!ctx->tp||ui_keyboard_visible())return false;
     if(ctx->request_app)return true;
     cst836u_touch_t touch={0};
     if(cst836u_read(ctx->tp,&touch)!=ESP_OK||!touch.touched||touch.count!=1) {
@@ -701,13 +847,10 @@ bool app_poll_main_navigation(app_ctx_t *ctx) {
     if(index<0)return false;
     if(!s_nav_contact_down) {
         s_nav_contact_down=s_nav_polled=true;
+        if (s_presented_main) play_touch_navigation_feedback(ctx, index);
+        else if (app_settings_sound_feedback()) read_pico_buzzer_feedback_play(READ_PICO_BUZZER_NAVIGATION);
         if(index!=1)ui_nav_request(ctx,index);
         ctx->user_activity=true;
-        if(ctx->fb&&ctx->hl) {
-            EpdRect area;ui_click_feedback_nav_request(index);
-            if(ui_click_feedback_nav_tick(ctx->fb,esp_timer_get_time()/1000,&area))
-                click_present(ctx,&app_book,area);
-        }
     }
     return ctx->request_app!=NULL;
 }
@@ -740,7 +883,7 @@ void app_loop_run(const app_loop_config_t* config) {
 
     bool was_touched = false;
     quick_reset();
-    bool menu_open = false;
+    const bool menu_open = false;
     ui_gesture_t gesture = {0};
     bool pinching = false, pinch_input_owned = false, pinch_drain = false;
     ui_power_dialog_t power_dialog = {0};
@@ -749,8 +892,7 @@ void app_loop_run(const app_loop_config_t* config) {
     menu_feedback_t feedback = {0};
     int menu_leaf = 0;
     const app_desc_t* return_app = NULL;
-    int return_leaf = 0, return_menu_leaf = 0;
-    bool return_to_menu = false;
+    int return_leaf = 0;
     int held_key = -1;
     bool held_main_key=false;
     int64_t held_since_ms = 0;
@@ -758,6 +900,7 @@ void app_loop_run(const app_loop_config_t* config) {
     int64_t last_font_retry_ms = 0;
     int64_t last_media_poll_ms = 0;
     int64_t last_network_poll_ms = 0;
+    int64_t status_minute = -1;
     int64_t last_input_ms = esp_timer_get_time() / 1000;
     uint32_t last_ble_input = ble_pt_input_serial();
     unsigned idle_minutes = app_settings_auto_lock_minutes();
@@ -775,8 +918,8 @@ void app_loop_run(const app_loop_config_t* config) {
     if (current->on_enter != NULL) current->on_enter(&ctx);
     rp_boot_mark("enter");
     poll_media(&ctx, current, &media_mounted, &media_invalidated);
-    // 首帧必须整屏 GC16：fb 里还是 app_main 画的开机图，DU 盖不掉。
-    // First frame must be full GC16: fb still holds the splash; DU cannot cover it.
+    ui_boot_progress_finish(ctx.hl);
+    // 首帧用整屏 GC16 清除开机或恢复画面。/ The first frame clears the startup or retained screen with GC16.
     app_present(&ctx, current, APP_REDRAW_FULL);
     rp_boot_mark("frame");
     pico_boot_ready();
@@ -799,9 +942,9 @@ void app_loop_run(const app_loop_config_t* config) {
         // 一轮补采两次：主循环被渲染/存储拖长时，短促点击不会落在两次采样之间。
         // Two extra reads per loop: a short tap cannot fall between samples when rendering or
         // storage work stretches the iteration.
-        for (int extra = 0; extra < 2; ++extra) {
+        for (int extra = 0; extra < 2 && !touch.touched; ++extra) {
             cst836u_touch_t again = { 0 };
-            if (cst836u_read(config->tp, &again) == ESP_OK && again.touched && !touch.touched) {
+            if (cst836u_read(config->tp, &again) == ESP_OK && again.touched) {
                 touch = again;
                 err = ESP_OK;
             }
@@ -817,10 +960,15 @@ void app_loop_run(const app_loop_config_t* config) {
         debounce_touch(&latest, &touch, released);
         ctx.now_ms = esp_timer_get_time() / 1000;
         if (err == ESP_OK && (touch.touched || released)) last_input_ms = ctx.now_ms;
-        if (ctx.now_ms - last_network_poll_ms >= 500) {
+        if (!pressed && ctx.now_ms - last_network_poll_ms >= 500) {
             last_network_poll_ms = ctx.now_ms;
             read_pico_transfer_service_poll();
-            poll_wifi_idle();
+            app_home_weather_poll(ctx.now_ms, current, !touch.touched &&
+                !s_quick.open && !power_dialog_open &&
+                !current->holds_pmu && !usb_storage_active() && !pico_online_busy() &&
+                !app_storage_repair_busy() && !ble_pt_connected());
+            if (app_home_weather_busy()) read_pico_transfer_idle_poll(true);
+            else poll_wifi_idle();
             app_time_service_poll(!touch.touched &&
                 (ctx.now_ms-last_input_ms>=10000||(current->setup_flow&&app_time_service_online_sync_pending())) &&
                 !current->holds_pmu && !usb_storage_active() && !pico_online_busy() && !ble_pt_connected());
@@ -833,10 +981,22 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.request_menu = false;
         ctx.request_return = false;
         ctx.request_back_ripple = false;
-        bool selected_from_menu = false;
         const bool power_input_owned = power_dialog_open;
         bool quick_lock_requested = false;
         bool quick_input_owned = false;
+
+        // 存储维护独占文件与闪存；暂停重挂、字体重试、导航和休眠，保留本页进度显示。
+        // Maintenance owns file/flash lifecycle: pause remounts, font retry, navigation and sleep, retaining its progress page.
+        if (app_storage_repair_busy()) {
+            held_key = -1; held_main_key = false;
+            ui_click_feedback_reset(); cancel_gesture(&ctx, current, &gesture);
+            read_pico_pmu_drain_events();
+            last_input_ms = last_font_retry_ms = last_media_poll_ms = ctx.now_ms;
+            if (current->on_tick) app_present(&ctx, current, current->on_tick(&ctx));
+            was_touched = touch.touched;
+            vTaskDelay(pdMS_TO_TICKS(LOOP_TICK_MS));
+            continue;
+        }
 
         if (ctx.now_ms - last_media_poll_ms >= MEDIA_POLL_INTERVAL_MS) {
             last_media_poll_ms = ctx.now_ms;
@@ -905,6 +1065,8 @@ void app_loop_run(const app_loop_config_t* config) {
                     cancel_gesture(&ctx, current, &gesture);
                     ctx.consumed = true;
                 }
+                if (action >= UI_QUICK_WIFI && action <= UI_QUICK_LOCK && app_settings_sound_feedback())
+                    read_pico_buzzer_feedback_play(READ_PICO_BUZZER_BUTTON);
                 if (action == UI_QUICK_OPEN) app_book_pause_auto();
                 if (action == UI_QUICK_OPEN || action == UI_QUICK_CLOSE) quick_present(&ctx, current, false);
                 else if (action == UI_QUICK_WIFI) {
@@ -926,8 +1088,9 @@ void app_loop_run(const app_loop_config_t* config) {
             ui_power_action_t action = ui_power_dialog_feed(&power_dialog, &ctx, &dirty);
             if (action == UI_POWER_ACTION_NONE && dirty.height > 0) {
                 ui_power_dialog_draw_controls(ctx.fb, &power_dialog, dirty);
-                enum EpdDrawError result = update_display_area_diff_with(
-                    ctx.hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, dirty);
+                enum EpdDrawError result = touch.touched
+                    ? update_display_area_diff_with(ctx.hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, dirty)
+                    : update_display_ui_control(ctx.hl, dirty);
                 guard_draw_result(ctx.hl, result);
                 if (result != EPD_DRAW_SUCCESS) {
                     power_dialog_open = false;
@@ -941,7 +1104,10 @@ void app_loop_run(const app_loop_config_t* config) {
                     ui_power_dialog_end();
                     ui_power_dialog_reset(&power_dialog, false);
                     if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                    else app_present(&ctx, current, APP_REDRAW_PAGE);
+                    else {
+                        s_power_dismiss_ripple = current->render != NULL;
+                        app_present(&ctx, current, APP_REDRAW_PAGE);
+                    }
                 } else if (action == UI_POWER_ACTION_SHUTDOWN) {
                     if (!app_settings_staged_shutdown()) {
                         power_dialog_open = false;
@@ -978,30 +1144,31 @@ void app_loop_run(const app_loop_config_t* config) {
         }
 
         if (err != ESP_OK) {
-            EpdRect motion_area;
-            if(ui_click_feedback_nav_finish(ctx.fb,&motion_area))click_present(&ctx,current,motion_area);
             held_key = -1;
             cancel_gesture(&ctx, current, &gesture);
             EpdRect dirty;
             ui_power_dialog_cancel_input(&power_dialog, &dirty);
             if (power_dialog_open && dirty.height > 0) {
                 ui_power_dialog_draw_controls(ctx.fb, &power_dialog, dirty);
-                guard_draw_result(ctx.hl, update_display_area_diff_with(
-                    ctx.hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, dirty));
+                guard_draw_result(ctx.hl, update_display_ui_control(ctx.hl, dirty));
             }
             ctx.consumed = true;
             if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
             menu_pressed = UI_MENU_HIT_NONE;
         }
         EpdRect click_area;
-        if (ui_click_feedback_active() && (err != ESP_OK || touch.count > 1 ||
-            quick_input_owned || power_input_owned || menu_open ||
-            (!ui_click_feedback_nav_pending() && (released || touch.count != 1 ||
-            ui_click_feedback_cancel_at(touch.x, touch.y))))) {
+        if (ui_click_feedback_active() &&
+            (err != ESP_OK || touch.count > 1 ||
+            quick_input_owned || power_input_owned || menu_open || released || touch.count != 1 ||
+            ui_click_feedback_cancel_at(touch.x, touch.y))) {
             if (ui_click_feedback_release(ctx.fb, &click_area)) click_present(&ctx, current, click_area);
         }
         // 主页面底栏在首次单指报点就确认；抬手、轻滑和停留不再重复切页。
         // Commit root navigation on the first single contact; lift, small motion and holds never repeat it.
+        // 键盘接管屏幕内的按键区，屏幕外的三个触屏键仍交给页面。
+        // The keyboard owns on-screen contacts; the three touch keys below the panel stay page-owned.
+        const bool keyboard_owns_contact = ui_keyboard_visible() &&
+            touch.y >= UI_SYSTEM_KEYBOARD_TOP && touch.y < UI_LOCK_HEIGHT;
         bool nav_press_owned=s_nav_polled&&touch.touched&&touch.count==1&&navigation_input_ready(&ctx,current)&&ui_nav_hit(touch.x,touch.y)>=0;
         if(nav_press_owned)ctx.consumed=true;
         if (err == ESP_OK && pressed && !nav_press_owned && touch.count == 1 && !power_input_owned &&
@@ -1011,27 +1178,25 @@ void app_loop_run(const app_loop_config_t* config) {
             if (tab >= 0) {
                 held_key = -1;
                 cancel_gesture(&ctx, current, &gesture);
+                play_touch_navigation_feedback(&ctx, tab);
                 ctx.consumed = true;
                 ctx.user_activity = true;
                 nav_press_owned = true;
                 s_nav_contact_down=true;
                 if(tab!=app_index_of(current)||!main_page_ready(&ctx,current)||ctx.request_app)ui_nav_request(&ctx,tab);
-                ui_click_feedback_nav_request(tab);
-                if(ui_click_feedback_nav_tick(ctx.fb,esp_timer_get_time()/1000,&click_area))
-                    click_present(&ctx,current,click_area);
             }
         }
-        if (err == ESP_OK && pressed && touch.count == 1 && !nav_press_owned && !power_input_owned &&
-            !quick_input_owned && !menu_open && !usb_storage_active() &&
+        if (err == ESP_OK && pressed && touch.count == 1 && !keyboard_owns_contact &&
+            !nav_press_owned && !power_input_owned && !quick_input_owned && !menu_open && !usb_storage_active() &&
             ui_click_feedback_press(ctx.fb, touch.x, touch.y, &click_area))
             click_present(&ctx, current, click_area);
         if (!power_input_owned && !quick_input_owned && !nav_press_owned && pressed && err == ESP_OK) {
             held_key = -1;
-            const int key = ui_key_hit_test(touch.x, touch.y);
-            const bool handle_hit = ui_menu_handle_hit_test(touch.x, touch.y) &&
-                (!current->menu_handle_enabled || current->menu_handle_enabled(&ctx));
+            const int key = keyboard_owns_contact ? -1 : ui_key_hit_test(touch.x, touch.y);
+            if (key >= 0 && touch.count == 1 && app_settings_sound_feedback())
+                read_pico_buzzer_feedback_play(READ_PICO_BUZZER_BUTTON);
             ctx.consumed = true;
-            if (key >= 0 || handle_hit) {
+            if (key >= 0) {
                 cancel_gesture(&ctx, current, &gesture);
                 if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
                 menu_pressed = UI_MENU_HIT_NONE;
@@ -1055,18 +1220,6 @@ void app_loop_run(const app_loop_config_t* config) {
                 } else if (current->render != NULL) {
                     current->render(&ctx, ctx.fb);
                     guard_draw_result(ctx.hl, update_display_full(ctx.hl));
-                }
-            } else if ((key == UI_KEY_3 || handle_hit) && !usb_storage_active()) {
-                menu_open = !menu_open;
-                if (menu_open) {
-                    menu_leaf = ui_menu_leaf_for_app(current);
-                    present_menu(&ctx, current, menu_leaf, &feedback);
-                } else app_present(&ctx, current, APP_REDRAW_PAGE);
-            } else if (key >= 0 && menu_open) {
-                int next = menu_leaf + (key == UI_KEY_1 ? -1 : 1);
-                if (next >= 0 && next < ui_menu_leaf_count()) {
-                    menu_leaf = next;
-                    present_menu(&ctx, current, menu_leaf, &feedback);
                 }
             } else if (key >= 0) {
                 app_redraw_t redraw = current->on_key ? current->on_key(&ctx, key) : APP_REDRAW_NONE;
@@ -1101,9 +1254,7 @@ void app_loop_run(const app_loop_config_t* config) {
                 menu_feedback(&ctx, current, menu_leaf, chosen, false, &feedback);
                 menu_pressed = UI_MENU_HIT_NONE;
                 if (released && err == ESP_OK && hit == chosen) {
-                    menu_open = false;
                     ctx.request_app = app_at(chosen);
-                    selected_from_menu = true;
                     if (ctx.request_app == current) app_present(&ctx, current, APP_REDRAW_PAGE);
                 }
             }
@@ -1112,7 +1263,7 @@ void app_loop_run(const app_loop_config_t* config) {
             ui_gesture_event_t event;
             if (ui_gesture_feed(&gesture, &ctx, &event)) {
                 app_redraw_t redraw =
-                    dispatch_page_gesture(&ctx,current,&event);
+                    dispatch_page_gesture(&ctx, current, return_app, &event);
                 present_page(&ctx, current, &gesture, redraw);
                 if (redraw != APP_REDRAW_NONE) ctx.consumed = true;
             }
@@ -1130,13 +1281,12 @@ void app_loop_run(const app_loop_config_t* config) {
             if (key_action != READ_PICO_PMU_KEY_NONE) {
                 last_input_ms = ctx.now_ms;
                 bool quick_was_open = s_quick.open;
-                if (quick_was_open) quick_dismiss(&ctx,current,false);
+                if (quick_was_open && key_action != READ_PICO_PMU_KEY_LONG) quick_dismiss(&ctx,current,false);
                 if (!quick_lock_requested && ctx.now_ms < s_lock_ignore_until_ms) {
                     ESP_LOGI(TAG, "ignore boot power-key action %d", (int)key_action);
-                } else if (key_action == READ_PICO_PMU_KEY_LONG) {
+                } else if (key_action == READ_PICO_PMU_KEY_LONG && !power_dialog_open) {
                     held_key = -1;
-                    cancel_gesture(&ctx, current, &gesture);
-                    if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
+                    cancel_gesture_with_redraw(&ctx, current, &gesture, false);
                     menu_pressed = UI_MENU_HIT_NONE;
                     extern const app_desc_t app_book;
                     bool reader_power_lock = !menu_open && current == &app_book &&
@@ -1163,10 +1313,9 @@ void app_loop_run(const app_loop_config_t* config) {
                         main_lock_boundary();
                         ui_text_set_system_scale(true);
                         ui_power_dialog_draw(ctx.fb, &power_dialog);
-                        enum EpdDrawError result = update_display_area_with(
-                            ctx.hl, &E0470_WAVEFORM, MODE_GL16, ui_power_dialog_rect());
+                        enum EpdDrawError result = update_display_ui_surface(ctx.hl, ui_power_dialog_rect());
                         guard_draw_result(ctx.hl, result);
-                        if (result != EPD_DRAW_SUCCESS) {
+                        if (result != EPD_DRAW_SUCCESS && !(result & EPD_DRAW_EMPTY_LINE_QUEUE)) {
                             power_dialog_open = false;
                             ui_power_dialog_end();
                             ui_power_dialog_reset(&power_dialog, touch.touched);
@@ -1287,18 +1436,14 @@ void app_loop_run(const app_loop_config_t* config) {
             present_page(&ctx, current, &gesture, redraw);
         }
         if (ctx.user_activity) { last_input_ms = ctx.now_ms; ctx.user_activity = false; }
-        // 充电插拔不属于用户输入，不打断锁屏/触摸或覆盖层，只更新已显示的状态栏。
-        // Cable changes are not user input; update the drawn header alone without disturbing locks/touch/overlays.
-        if (!power_dialog_open && !s_quick.open && !quick_input_owned && !menu_open &&
+        // Keep the base header current after overlays close. The reader owns its own clock.
+        if (page_exposed &&
             !current->holds_pmu && !usb_storage_active() && !touch.touched &&
             !ui_click_feedback_active() && !ctx.request_app && !ctx.request_menu && !ctx.request_return &&
-            (current!=&app_book||app_book_status_bar_visible())&&ui_nav_refresh_power(ctx.fb)) {
-            // 普通/水波纹保留状态栏灰阶边缘，快刷保持原黑白局刷。
-            // Retain gray header edges in ordinary/water modes and short binary updates in fast mode.
-            bool fast=app_settings_main_refresh_mode()==APP_MAIN_REFRESH_FAST;
-            guard_draw_result(ctx.hl,update_display_area_diff_with(ctx.hl,
-                fast?&E0470_FOLLOW_WAVEFORM:display_main_gray_waveform(),fast?MODE_DU:MODE_GL16,
-                ui_nav_status_area()));
+            (current != &app_book || app_book_status_bar_visible())) {
+            const bool track_clock = !ui_keyboard_visible() &&
+                (current != &app_book || !app_book_reading_active());
+            status_minute = refresh_idle_status(&ctx, track_clock, status_minute);
         }
         uint32_t ble_input = ble_pt_input_serial();
         if (ble_input != last_ble_input) { last_ble_input = ble_input; last_input_ms = ctx.now_ms; }
@@ -1308,6 +1453,11 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.request_app || ctx.request_menu || ctx.request_return;
         if (idle_blocked || requested_idle != idle_minutes) last_input_ms = ctx.now_ms;
         idle_minutes = requested_idle;
+#if KIIKO_PICO_RESCUE_LAYOUT
+        if (!idle_blocked && !s_quick.open && !menu_open && !ui_click_feedback_active() &&
+            ctx.now_ms - last_input_ms >= 350)
+            ttf_font_flush_glyph_cache();
+#endif
         // Recognized standby uses the existing lock/resume path, with normal lock safety gates.
         extern const app_desc_t app_book;
         bool remote_lock=remote_standby && !menu_open && !s_quick.open && !quick_input_owned &&
@@ -1349,12 +1499,23 @@ void app_loop_run(const app_loop_config_t* config) {
         }
 #endif
         if (!idle_blocked && !menu_open && !s_quick.open && !quick_input_owned &&
-            !ui_click_feedback_active() && !ui_click_feedback_nav_pending() && !ctx.consumed &&
+            !ui_click_feedback_active() && !ctx.consumed &&
+            !ctx.request_app && !ctx.request_return && !ctx.request_menu &&
             current != &app_book && main_page_ready(&ctx, current) &&
             ctx.now_ms - last_input_ms >= 300 && ctx.now_ms >= s_lock_ignore_until_ms) {
             app_book_shelf_prefetch_first(&ctx);
         } else {
             app_book_shelf_prefetch_cancel();
+        }
+        static int64_t root_raw_poll_after_ms;
+        if (current == app_home_page() && s_presented_root == current && page_exposed &&
+            ctx.now_ms >= root_raw_poll_after_ms && !idle_blocked && !ctx.consumed && !ui_click_feedback_active() &&
+            !ui_keyboard_visible() && !ctx.request_app && !ctx.request_menu && !ctx.request_return &&
+            ctx.now_ms - last_input_ms >= 700 && ctx.now_ms >= s_lock_ignore_until_ms &&
+            !app_touch_input_pending(&ctx)) {
+            // Render one slice on a private canvas and yield before polling input again.
+            if (!app_home_prime_root() && !app_settings_prime_root() && !app_files_prime_root())
+                root_raw_poll_after_ms = ctx.now_ms + 1000;
         }
         // 返回来源优先；普通请求仍按切页优先处理。
         // Return requests win; ordinary requests still prioritize page switches.
@@ -1369,7 +1530,7 @@ void app_loop_run(const app_loop_config_t* config) {
         // Only a successfully persisted Finish/Skip may leave setup for the Home page.
         setup_navigation_guard(&ctx,current);
         if (!power_dialog_open && (ctx.request_return || ctx.request_app || ctx.request_menu)) {
-            if (!ui_click_feedback_nav_pending() && ui_click_feedback_release(ctx.fb, &click_area))
+            if (ui_click_feedback_release(ctx.fb, &click_area))
                 click_present(&ctx, current, click_area);
             quick_reset();
             held_key = -1;
@@ -1382,50 +1543,40 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.request_return = false;
             ctx.consumed = true;
             if (go_back) {
-                bool main_source = navigation_page_ready(&ctx, current);
-                bool shelf_source = main_source && app_index_of(current) == 1;
-                display_main_transition_cancel();
-                menu_open = return_app ? return_to_menu : true;
-                menu_leaf = return_app ? return_menu_leaf : ui_menu_leaf_for_app(current);
-                if (return_app) {
-                    if (current->on_exit) current->on_exit(&ctx);
-                    current = return_app;
+                const app_desc_t *home = app_home_page();
+                if (current == home) {
                     return_app = NULL;
-                    app_font_activate_system();
-                    if (current->on_enter) current->on_enter(&ctx);
-                    // 初始化后恢复通用页码，避免 on_enter 的默认页码覆盖来源。
-                    // Restore the shared leaf after initialization overrides its default.
-                    ctx.leaf = return_leaf;
+                    continue;
                 }
-                if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                else {
-                    if (main_source && navigation_page_ready(&ctx, current)) display_main_transition_arm(current, shelf_source, true);
-                    app_present(&ctx, current, APP_REDRAW_PAGE);
-                    display_main_transition_disarm();
+                if (!return_app) {
+                    switch_to(&ctx, &current, home);
+                    continue;
                 }
+                const bool main_source = navigation_page_ready(&ctx, current);
+                const bool shelf_source = main_source && app_index_of(current) == 1;
+                const bool clean_source = page_needs_clean_switch(current);
+                const bool reader_to_home = current == &app_book && return_app == home && app_book_reading_active();
+                display_main_transition_cancel();
+                if (current->on_exit) current->on_exit(&ctx);
+                current = return_app;
+                return_app = NULL;
+                app_font_activate_system();
+                if (current->on_enter) current->on_enter(&ctx);
+                ctx.leaf = return_leaf;
+                if (main_source && navigation_page_ready(&ctx, current)) {
+                    display_main_transition_arm(current, shelf_source, true);
+                    if (clean_source || page_needs_clean_switch(current)) display_main_transition_clean_next();
+                }
+                if (reader_to_home) present_reader_home(&ctx, current);
+                else app_present(&ctx, current, APP_REDRAW_PAGE);
+                display_main_transition_disarm();
             } else if (next) {
                 if (next != current) {
                     return_app = current;
                     return_leaf = ctx.leaf;
-                    return_to_menu = selected_from_menu;
-                    return_menu_leaf = menu_leaf;
                 }
-                menu_open = false;
                 switch_to(&ctx, &current, next);
-
-            } else {
-                menu_open = true;
-                menu_leaf = ui_menu_leaf_for_app(current);
-                present_menu(&ctx, current, menu_leaf, &feedback);
             }
-        }
-        // 按下效果已经显示，只定时复位；不把是否切页当作反馈触发条件。
-        // The pressed pose is already visible; settle by timer independently of navigation.
-        if(ui_click_feedback_nav_pending()) {
-            if(err!=ESP_OK || touch.count>1 || menu_open || power_dialog_open || s_quick.open ||
-                usb_storage_active() || !navigation_page_ready(&ctx,current))ui_click_feedback_reset();
-            else if(ui_click_feedback_nav_tick(ctx.fb,esp_timer_get_time()/1000,&click_area))
-                click_present(&ctx,current,click_area);
         }
         // 连续列表相位期间缩短等待；每次仍读触摸，并给其他任务让出一个调度周期。
         // Reduce waits during continuous list phases; poll touch each time and yield one scheduling tick.

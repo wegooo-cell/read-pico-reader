@@ -50,6 +50,9 @@ tools/buzzer_score_wav
 *.bin
 !main/assets/*.bin
 !/boards/pico/src/main/assets/ui-hanzi.bin
+!/boards/pico/src/main/assets/home_clock_digits.bin
+!/boards/pico/src/main/assets/home_weather_icons_packed.bin
+!/boards/pico/src/main/assets/weather_city_codes_packed.bin
 !/flash/bootloader.bin
 !/flash/partitions.bin
 !/flash/firmware.bin

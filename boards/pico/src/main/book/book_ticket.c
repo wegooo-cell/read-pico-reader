@@ -10,6 +10,8 @@
  * User revision: lock entry selects the system face; truncation must measure the actual UI face and size.
  */
 #include "book_ticket.h"
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,8 @@
 #include <sys/time.h>
 #include <time.h>
 #include "book_cover.h"
+#include "book_cover_auto.h"
+#include "book_excerpt.h"
 #include "book_weread_cover.h"
 #include "book_epub.h"
 #include "book_progress.h"
@@ -28,33 +32,41 @@
 #include "read_pico_pmu.h"
 #include "ttf_font.h"
 #include "ui_kit.h"
+#include "ui_image_dither.h"
 
 #include "book/book_ticket_data.inc"
 
-static void text_fit(char *text, int px, int width) {
-    while (*text && ui_text_fixed_width_px(ui_text_effective_px(px), text) > width) {
-        size_t n = strlen(text) - 1;
-        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) --n;
-        text[n] = 0;
-    }
-}
 static uint8_t *cover_load(const char *path, const char *title, const char *author) {
     uint8_t *gray = heap_caps_malloc(BOOK_COVER_W * BOOK_COVER_H,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!gray) return NULL;
-    if (book_weread_cover_is_txt(path)) {
-        if (book_weread_cover_read(path, gray, BOOK_COVER_W, BOOK_COVER_H)) {
-            return gray;
-        }
-        free(gray);
-        return NULL;
-    }
-    // Locks only reuse available EPUB thumbnails to avoid decoding on the power-key path.
-    if (book_cover_load_gray(path, title, author, gray, false, NULL)) return gray;
+    const bool have_cover = book_weread_cover_is_txt(path)
+        ? book_weread_cover_read(path, gray, BOOK_COVER_W, BOOK_COVER_H)
+        : book_cover_load_gray(path, title, author, gray, false, NULL);
+    if (have_cover || book_auto_cover_render_for_path(path, title, BOOK_COVER_W, BOOK_COVER_H, gray)) return gray;
     free(gray);
     return NULL;
 }
-static void cover_background_draw(uint8_t *fb, const uint8_t *gray) {
+
+// 保留参考样式的封面裁切和亮度，增加采样点以保留更多封面轮廓。
+// Keep the reference crop and tone while sampling more finely to retain cover contours.
+enum { BACKDROP_WIDTH = 64, BACKDROP_HEIGHT = 112, BACKDROP_BLUR_RADIUS = 3 };
+
+static uint8_t cover_blur_sample(const uint8_t *gray, int x, int y) {
+    unsigned sum = 0, count = 0;
+    for (int sy = y - BACKDROP_BLUR_RADIUS; sy <= y + BACKDROP_BLUR_RADIUS; sy += 2) {
+        if (sy < 0 || sy >= BOOK_COVER_H) continue;
+        for (int sx = x - BACKDROP_BLUR_RADIUS; sx <= x + BACKDROP_BLUR_RADIUS; sx += 2) {
+            if (sx < 0 || sx >= BOOK_COVER_W) continue;
+            sum += gray[sy * BOOK_COVER_W + sx];
+            ++count;
+        }
+    }
+    return (sum + count / 2) / count;
+}
+
+static void cover_background_draw(uint8_t *fb, const uint8_t *gray,
+                                  uint8_t blurred[BACKDROP_HEIGHT][BACKDROP_WIDTH]) {
     if (!gray) {
         ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, 0xb0, fb);
         return;
@@ -67,94 +79,272 @@ static void cover_background_draw(uint8_t *fb, const uint8_t *gray) {
         crop_h = BOOK_COVER_W * UI_LOCK_HEIGHT / UI_LOCK_WIDTH;
         crop_y = (BOOK_COVER_H - crop_h) / 2;
     }
+    unsigned sum = 0, bright = 0;
+    for (unsigned y = 0; y < BACKDROP_HEIGHT; ++y) {
+        const int sy = crop_y + y * (crop_h - 1) / (BACKDROP_HEIGHT - 1);
+        for (unsigned x = 0; x < BACKDROP_WIDTH; ++x) {
+            const int sx = crop_x + x * (crop_w - 1) / (BACKDROP_WIDTH - 1);
+            const uint8_t value = cover_blur_sample(gray, sx, sy);
+            blurred[y][x] = value;
+            sum += value;
+            bright += value >= 192;
+        }
+    }
+    const unsigned samples = BACKDROP_WIDTH * BACKDROP_HEIGHT;
+    if (sum >= 180 * samples || bright * 100 >= 55 * samples) {
+        for (unsigned y = 0; y < BACKDROP_HEIGHT; ++y)
+            for (unsigned x = 0; x < BACKDROP_WIDTH; ++x)
+                blurred[y][x] = (blurred[y][x] * 3 + 2) / 4;
+    }
     for (int y = 0; y < UI_LOCK_HEIGHT; ++y) {
-        const int sy = crop_y + y * crop_h / UI_LOCK_HEIGHT;
+        const unsigned fy = y * (BACKDROP_HEIGHT - 1) * 256 / UI_LOCK_HEIGHT;
+        const uint8_t *upper = blurred[fy >> 8], *lower = blurred[(fy >> 8) + 1];
+        const unsigned dy = fy & 255;
         for (int x = 0; x < UI_LOCK_WIDTH; ++x) {
-            const int sx = crop_x + x * crop_w / UI_LOCK_WIDTH;
-            const uint8_t tone = ui_contrast_gray(gray[sy * BOOK_COVER_W + sx]);
-            // 对比度输出已经是面板4bit灰阶；再次按255/15量化会把纯白变成灰点。
-            // Contrast already yields panel 4-bit levels; quantizing again by 255/15 would dither solid white into gray.
-            epd_draw_pixel(x, y, tone, fb);
+            const unsigned fx = x * (BACKDROP_WIDTH - 1) * 256 / UI_LOCK_WIDTH;
+            const unsigned sx = fx >> 8, dx = fx & 255;
+            const unsigned a = upper[sx] * (256 - dx) + upper[sx + 1] * dx;
+            const unsigned b = lower[sx] * (256 - dx) + lower[sx + 1] * dx;
+            const uint8_t value = (a * (256 - dy) + b * dy + 32768u) >> 16;
+            epd_draw_pixel(x, y, ui_contrast_gray(value), fb);
         }
     }
 }
-static int notch_depth(int x) {
-    const int radius = 18, first = 80, step = 64;
-    int dx = (x - first) % step;
-    if (dx < 0) dx += step;
-    if (dx > step / 2) dx -= step;
-    if (dx < -radius || dx > radius) return 0;
-    return radius - dx * dx / radius;
+enum {
+    TICKET_LEFT = 86, TICKET_RIGHT = 598,
+    TICKET_TOP = 115, TICKET_BOTTOM = 1093,
+    TICKET_STUB_Y = 904,
+    TICKET_WIDTH = TICKET_RIGHT - TICKET_LEFT,
+    TICKET_CONTENT_LEFT = TICKET_LEFT + 30, TICKET_CONTENT_RIGHT = TICKET_RIGHT - 30,
+    TICKET_CONTENT_WIDTH = TICKET_CONTENT_RIGHT - TICKET_CONTENT_LEFT,
+    TICKET_STROKE_WIDTH = 2, TICKET_STROKE_GRAY = 0x90,
+    TICKET_TOP_CORNER = 34, TICKET_BOTTOM_CORNER = 27,
+    TICKET_BOTTOM_HOLE_RADIUS = 20, TICKET_BOTTOM_HOLE_STEP = TICKET_WIDTH / 7,
+    TICKET_SHADOW_RADIUS = 26, TICKET_SHADOW_Y = 9,
+    TICKET_CONTACT_RADIUS = 11, TICKET_CONTACT_X = 4, TICKET_CONTACT_Y = 12,
+};
+
+typedef struct { uint8_t top, bottom, side; } ticket_cut_t;
+typedef struct {
+    ticket_cut_t cuts[TICKET_WIDTH];
+    uint16_t wide[TICKET_WIDTH + 1], near[TICKET_WIDTH + 1];
+} ticket_paper_work_t;
+
+static int ticket_notch(int distance, int radius) {
+    return distance < radius ? (int)(sqrtf((float)(radius * radius - distance * distance)) + 0.5f) : 0;
 }
-static void ticket_paper_draw(uint8_t *fb) {
-    const int left = 48, right = 636, top = 58, bottom = 1158;
-    for (int x = left; x < right; ++x) {
-        int cut = notch_depth(x);
-        int y0 = top + cut, y1 = bottom - cut;
-        ui_fill_rect_fast((EpdRect){x, y0, 1, y1 - y0}, UI_GRAY_WHITE, fb);
-        epd_draw_pixel(x, y0, UI_GRAY_BLACK, fb);
-        epd_draw_pixel(x, y1 - 1, UI_GRAY_BLACK, fb);
+
+static void ticket_shape(ticket_cut_t cuts[TICKET_WIDTH]) {
+    for (int x = 0; x < TICKET_WIDTH; ++x) {
+        const int opposite = TICKET_WIDTH - 1 - x;
+        const int edge = x < opposite ? x : opposite;
+        const int hole = (edge + TICKET_BOTTOM_HOLE_STEP / 2) / TICKET_BOTTOM_HOLE_STEP;
+        const int bottom = hole ? ticket_notch(abs(edge - hole * TICKET_BOTTOM_HOLE_STEP),
+                                                TICKET_BOTTOM_HOLE_RADIUS)
+                                : ticket_notch(edge, TICKET_BOTTOM_CORNER);
+        cuts[x] = (ticket_cut_t){ticket_notch(edge, TICKET_TOP_CORNER), bottom, ticket_notch(edge, 17)};
     }
-    ui_fill_rect_fast((EpdRect){left, top + 20, 1, bottom - top - 40}, UI_GRAY_BLACK, fb);
-    ui_fill_rect_fast((EpdRect){right - 1, top + 20, 1, bottom - top - 40}, UI_GRAY_BLACK, fb);
 }
-static void ticket_shadow_draw(uint8_t *fb) {
-    const int left = 48, right = 636, top = 58, bottom = 1158;
-    for (int x = left; x < right; ++x) {
-        int cut = notch_depth(x);
-        int y0 = top + cut + 8, y1 = bottom - cut + 8;
-        ui_fill_rect_fast((EpdRect){x + 5, y0, 1, y1 - y0}, 0x80, fb);
+
+static int shadow_overlap(int from, int to, int lo, int hi) {
+    if (lo > from) from = lo;
+    if (hi < to) to = hi;
+    return to > from ? to - from : 0;
+}
+
+// A horizontal prefix sum of vertical coverage gives a box blur of the actual perforated silhouette.
+static void shadow_row(uint16_t sum[TICKET_WIDTH + 1], const ticket_cut_t cuts[TICKET_WIDTH],
+                       int y, int radius) {
+    const int from = y - radius, to = y + radius + 1;
+    sum[0] = 0;
+    for (int x = 0; x < TICKET_WIDTH; ++x)
+        sum[x + 1] = sum[x] +
+            shadow_overlap(from, to, TICKET_TOP + cuts[x].top, TICKET_STUB_Y - cuts[x].side) +
+            shadow_overlap(from, to, TICKET_STUB_Y + cuts[x].side, TICKET_BOTTOM - cuts[x].bottom);
+}
+
+static unsigned shadow_alpha(const uint16_t sum[TICKET_WIDTH + 1], int x, int radius, unsigned strength) {
+    int left = x - radius, right = x + radius + 1;
+    if (left < 0) left = 0;
+    if (right > TICKET_WIDTH) right = TICKET_WIDTH;
+    if (left >= right) return 0;
+    const unsigned size = radius * 2 + 1;
+    return (sum[right] - sum[left]) * strength / (size * size);
+}
+
+static void ticket_paper_column(uint8_t *fb, int x, ticket_cut_t cut, uint8_t ink) {
+    const int top = TICKET_TOP + cut.top, bottom = TICKET_BOTTOM - cut.bottom;
+    const int upper_end = TICKET_STUB_Y - cut.side, lower_start = TICKET_STUB_Y + cut.side;
+    ui_fill_rect_fast((EpdRect){TICKET_LEFT + x, top, 1, upper_end - top}, ink, fb);
+    ui_fill_rect_fast((EpdRect){TICKET_LEFT + x, lower_start, 1, bottom - lower_start}, ink, fb);
+}
+
+static void ticket_paper(uint8_t *fb, ticket_paper_work_t *work, bool reader_shadow) {
+    ticket_cut_t *cuts = work->cuts;
+    uint16_t *wide = work->wide, *near = work->near;
+    const int shadow_radius = reader_shadow ? 34 : TICKET_SHADOW_RADIUS;
+    const int shadow_y = reader_shadow ? 4 : TICKET_SHADOW_Y;
+    const int contact_radius = reader_shadow ? 16 : TICKET_CONTACT_RADIUS;
+    const int contact_x = reader_shadow ? 0 : TICKET_CONTACT_X;
+    const int contact_y = reader_shadow ? 7 : TICKET_CONTACT_Y;
+    const unsigned shadow_strength = reader_shadow ? 115 : 72;
+    const unsigned contact_strength = reader_shadow ? 156 : 73;
+    ticket_shape(cuts);
+    for (int y = TICKET_TOP + shadow_y - shadow_radius;
+             y < TICKET_BOTTOM + shadow_y + shadow_radius; ++y) {
+        shadow_row(wide, cuts, y - shadow_y, shadow_radius);
+        shadow_row(near, cuts, y - contact_y, contact_radius);
+        for (int x = -shadow_radius; x < TICKET_WIDTH + shadow_radius; ++x) {
+            if (x >= 0 && x < TICKET_WIDTH &&
+                y >= TICKET_TOP + cuts[x].top && y < TICKET_BOTTOM - cuts[x].bottom &&
+                (y < TICKET_STUB_Y - cuts[x].side || y >= TICKET_STUB_Y + cuts[x].side)) continue;
+            const unsigned ambient = shadow_alpha(wide, x, shadow_radius, shadow_strength);
+            const unsigned contact = shadow_alpha(near, x - contact_x, contact_radius, contact_strength);
+            if (!ambient && !contact) continue;
+            const int px = TICKET_LEFT + x;
+            const unsigned bg = ui_read_pixel(fb, px, y) * 17u;
+            const unsigned gray = (bg * (255u - ambient) * (255u - contact) + 32512u) / 65025u;
+            epd_draw_pixel(px, y, ui_image_dither_gray(gray, px, y), fb);
+        }
+    }
+    for (int x = 0; x < TICKET_WIDTH; ++x) {
+        ticket_paper_column(fb, x, cuts[x], TICKET_STROKE_GRAY);
+        if (x < TICKET_STROKE_WIDTH || x >= TICKET_WIDTH - TICKET_STROKE_WIDTH) continue;
+        // Inset the paper fill from the silhouette, including the teeth and side notches.
+        ticket_cut_t inside = {0};
+        for (int dx = -TICKET_STROKE_WIDTH; dx <= TICKET_STROKE_WIDTH; ++dx) {
+            const ticket_cut_t neighbor = cuts[x + dx];
+            const int inset = TICKET_STROKE_WIDTH - abs(dx);
+            if (inside.top < neighbor.top + inset) inside.top = neighbor.top + inset;
+            if (inside.bottom < neighbor.bottom + inset) inside.bottom = neighbor.bottom + inset;
+            if (neighbor.side && inside.side < neighbor.side + inset) inside.side = neighbor.side + inset;
+        }
+        ticket_paper_column(fb, x, inside, UI_MAIN_MODULE_GRAY);
     }
 }
-static void cover_draw(uint8_t *fb, const uint8_t *gray, const char *title) {
-    EpdRect box = {216, 378, 252, 344};
-    ui_fill_rect_fast(box, UI_GRAY_LIGHT, fb);
-    if (gray) {
-        for (int y = 0; y < box.height; ++y)
-            for (int x = 0; x < box.width; ++x) {
-                int sx = x * BOOK_COVER_W / box.width;
-                int sy = y * BOOK_COVER_H / box.height;
-                const uint8_t tone = ui_contrast_gray(gray[sy * BOOK_COVER_W + sx]);
-                epd_draw_pixel(box.x + x, box.y + y,
-                               tone, fb);
+
+static void ticket_text(uint8_t *fb, int x, int y, int px, int min_px, int width,
+                        const char *text, enum EpdFontFlags align) {
+    if (!text[0]) return;
+    char shown[256];
+    snprintf(shown, sizeof(shown), "%s", text);
+    px = ui_text_title_fit(NULL, px, width, text);
+    while (px > min_px && ui_text_title_width_px(px, shown, text) > width) --px;
+    if (ui_text_title_width_px(px, shown, text) > width) {
+        const int dots = ui_text_title_width_px(px, "...", text);
+        px = ui_text_title_fit(shown, px, width - dots, text);
+        const size_t used = strlen(shown);
+        snprintf(shown + used, sizeof(shown) - used, "...");
+    }
+    ui_text_title_vc(fb, x, y, px, shown, text, align);
+}
+
+static EpdRect ticket_cover_rect(void) {
+    const int height = 482;
+    const int width = height * BOOK_COVER_W / BOOK_COVER_H;
+    return (EpdRect){(UI_LOCK_WIDTH - width) / 2, 159, width, height};
+}
+
+static void ticket_cover(uint8_t *fb, const uint8_t *gray) {
+    if (!gray) return;
+    const EpdRect cover = ticket_cover_rect();
+    for (int y = 0; y < cover.height; ++y) {
+        const int sy = y * BOOK_COVER_H / cover.height;
+        for (int x = 0; x < cover.width; ++x) {
+            const int sx = x * BOOK_COVER_W / cover.width;
+            epd_draw_pixel(cover.x + x, cover.y + y,
+                           ui_contrast_gray(gray[sy * BOOK_COVER_W + sx]), fb);
+        }
+    }
+}
+
+enum { QUOTE_LINES = 4, QUOTE_PX = 30, QUOTE_STEP = 42 };
+typedef struct {
+    char quoted[BOOK_EXCERPT_CAP + 8];
+    char lines[QUOTE_LINES][BOOK_EXCERPT_CAP + 8];
+} ticket_quote_work_t;
+
+static void ticket_stub(uint8_t *fb, const char *excerpt, ticket_quote_work_t *work) {
+    for (int x = TICKET_CONTENT_LEFT; x + 6 <= TICKET_CONTENT_RIGHT; x += 13)
+        ui_fill_rect_fast((EpdRect){x, TICKET_STUB_Y, 6, 2}, 0xc0, fb);
+    if (!excerpt[0]) return;
+
+    char *quoted = work->quoted;
+    snprintf(quoted, sizeof(work->quoted), "“%s”", excerpt);
+    int count = 0;
+    int px = QUOTE_PX;
+    const char *rest = quoted;
+    while (*rest && count < QUOTE_LINES) {
+        char *line = work->lines[count];
+        snprintf(line, sizeof(work->lines[count]), "%.*s",
+                 (int)sizeof(work->lines[count]) - 1, rest);
+        px = ui_text_title_fit(line, QUOTE_PX, TICKET_CONTENT_WIDTH - 10, quoted);
+        if (!line[0]) break;
+        size_t consumed = strlen(line);
+        if ((unsigned char)rest[consumed] > ' ' && (unsigned char)rest[consumed] < 0x80 &&
+            (unsigned char)line[consumed - 1] > ' ' && (unsigned char)line[consumed - 1] < 0x80) {
+            char *space = strrchr(line, ' ');
+            if (space && space - line >= (ptrdiff_t)consumed / 2) {
+                consumed = space - line;
+                *space = 0;
             }
-    } else {
-        char short_title[96]; snprintf(short_title, sizeof(short_title), "%.*s", (int)sizeof(short_title)-1, title);
-        text_fit(short_title, 32, box.width - 20);
-        ui_text_vc(fb, box.x + box.width / 2, box.y + box.height / 2, 32,
-                   short_title, EPD_DRAW_ALIGN_CENTER, false);
+        }
+        rest += consumed;
+        while (*rest == ' ') ++rest;
+        ++count;
     }
-    ui_draw_round_rect(fb, box, 0, UI_GRAY_BLACK);
+    const int center_y = (TICKET_STUB_Y + TICKET_BOTTOM - 18) / 2;
+    const int start_y = center_y - (count - 1) * QUOTE_STEP / 2;
+    for (int i = 0; i < count; ++i)
+        ui_text_title_vc(fb, UI_LOCK_WIDTH / 2, start_y + i * QUOTE_STEP, px,
+                         work->lines[i], quoted, EPD_DRAW_ALIGN_CENTER);
 }
-// Preserve exact counters, shrinking only when needed. Two lines fit long statistics.
-static void ticket_stat(uint8_t *fb, int y, int height, int px, const char *text) {
-    px = ui_text_effective_px(px);
-    if (px > height) px = height;
-    char line[128]; snprintf(line, sizeof(line), "%s", text);
-    while (px > 18 && ui_text_fixed_width_px(px, line) > 520) --px;
-    if (ui_text_fixed_width_px(px, line) <= 520) {
-        ui_text_fixed(fb, 82, y, px, line, EPD_DRAW_ALIGN_LEFT, false);
-        return;
+
+// The backdrop, paper and text are drawn in sequence. Share one transient PSRAM
+// allocation so previews and sleep entry leave room on the main task stack.
+typedef union {
+    uint8_t blurred[BACKDROP_HEIGHT][BACKDROP_WIDTH];
+    ticket_paper_work_t paper;
+    ticket_quote_work_t quote;
+} ticket_draw_work_t;
+
+typedef struct {
+    const char *title, *author, *chapter, *percent, *elapsed, *excerpt;
+    unsigned read;
+} ticket_details_t;
+
+static void ticket_details_draw(uint8_t *fb, const ticket_details_t *details, ticket_quote_work_t *work) {
+    ui_fill_rect_fast((EpdRect){TICKET_CONTENT_LEFT, 666, TICKET_CONTENT_WIDTH, 2}, 0xc0, fb);
+    enum { TITLE_Y = 710, AUTHOR_Y = 752, TODAY_PX = 22, TODAY_MAX_WIDTH = 252, COLUMN_GAP = 18 };
+    const char *today = "今日阅读";
+    const int today_width = ui_text_title_width_px(TODAY_PX, today, today);
+    const int elapsed_width = ui_text_title_width_px(TODAY_PX, details->elapsed, details->elapsed);
+    const int elapsed_reserved = elapsed_width < TODAY_MAX_WIDTH ? elapsed_width : TODAY_MAX_WIDTH;
+    ticket_text(fb, TICKET_CONTENT_LEFT, TITLE_Y, 36, 24, TICKET_CONTENT_WIDTH - today_width - COLUMN_GAP,
+                details->title, EPD_DRAW_ALIGN_LEFT);
+    ticket_text(fb, TICKET_CONTENT_RIGHT, TITLE_Y, TODAY_PX, 18, TODAY_MAX_WIDTH, today, EPD_DRAW_ALIGN_RIGHT);
+    ticket_text(fb, TICKET_CONTENT_LEFT, AUTHOR_Y, 25, 18, TICKET_CONTENT_WIDTH - elapsed_reserved - COLUMN_GAP,
+                details->author, EPD_DRAW_ALIGN_LEFT);
+    ticket_text(fb, TICKET_CONTENT_RIGHT, AUTHOR_Y, TODAY_PX, 18, TODAY_MAX_WIDTH,
+                details->elapsed, EPD_DRAW_ALIGN_RIGHT);
+    ticket_text(fb, TICKET_CONTENT_LEFT, 817, 26, 20, TICKET_CONTENT_WIDTH - 114,
+                details->chapter, EPD_DRAW_ALIGN_LEFT);
+    ticket_text(fb, TICKET_CONTENT_RIGHT, 817, 30, 24, 96, details->percent, EPD_DRAW_ALIGN_RIGHT);
+
+    const EpdRect bar = {TICKET_CONTENT_LEFT, 851, TICKET_CONTENT_WIDTH, 12};
+    ui_fill_round_rect(fb, bar, bar.height / 2, 0xc0);
+    EpdRect filled = bar;
+    filled.width = (bar.width * details->read + 50) / 100;
+    if (filled.width < filled.height) {
+        filled.y += (filled.height - filled.width) / 2;
+        filled.height = filled.width;
     }
-    char *sep = strstr(line, "  ·  ");
-    if (sep && height >= 44) {
-        *sep = 0; char *tail = sep + strlen("  ·  ");
-        text_fit(line, 18, 520); text_fit(tail, 18, 520);
-        ui_text_fixed(fb, 82, y, 18, line, EPD_DRAW_ALIGN_LEFT, false);
-        ui_text_fixed(fb, 82, y + height / 2, 18, tail, EPD_DRAW_ALIGN_LEFT, false);
-    } else {
-        text_fit(line, px, 520);
-        ui_text_fixed(fb, 82, y, px, line, EPD_DRAW_ALIGN_LEFT, false);
-    }
+    if (filled.width) ui_fill_round_rect(fb, filled, filled.height / 2, UI_GRAY_BLACK);
+    ticket_stub(fb, details->excerpt, work);
 }
-static void ticket_heading(uint8_t *fb,int top,int height,int px,char *text) {
-    // 锁屏入口已切系统字体；标题按原生轮廓输出，独立强制AA，测量与绘制用同一字库。
-    // Lock entry selects the system face; rasterize native outlines with explicit AA and measure using the same face.
-    px=ui_text_effective_px(px);if(px>height-2)px=height-2;
-    px=ui_text_title_fit(text,px,520,text);
-    ui_text_title_vc(fb,82,top+height/2,px,text,text,EPD_DRAW_ALIGN_LEFT);
-}
+
 bool book_ticket_draw(uint8_t *fb, bool reader_background) {
+    if (!fb) return false;
     char path[288];
     if (reader_background && s_position.magic == TICKET_POSITION_MAGIC) strcpy(path, s_position.path);
     else if (!book_progress_last_path(path, sizeof(path))) return false;
@@ -179,43 +369,86 @@ bool book_ticket_draw(uint8_t *fb, bool reader_background) {
         }
     }
     ticket_stats_t stats; stats_load(&stats);
-    uint32_t day = local_day();
+    const uint32_t day = local_day();
+    ticket_draw_work_t *work = heap_caps_malloc(sizeof(*work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!work) return false;
     uint8_t *gray = cover_load(path, title, author);
-    cover_background_draw(fb, gray);
-    ticket_shadow_draw(fb);
-    ticket_paper_draw(fb);
-    ui_text(fb, 82, 98, 28, "kiikoread  /  阅读票根", EPD_DRAW_ALIGN_LEFT, false);
-    ui_hairline(fb, 156, 82, 520, UI_GRAY_BLACK);
-    ticket_heading(fb,202,64,50,title);
-    if (author[0]) ticket_heading(fb,274,44,28,author);
-    cover_draw(fb, gray, title);
+    if (!reader_background) cover_background_draw(fb, gray, work->blurred);
+    ticket_paper(fb, &work->paper, reader_background);
+    ticket_cover(fb, gray);
     free(gray);
-    ui_hairline(fb, 768, 82, 520, UI_GRAY_BLACK);
-    char line[200];
-    if (progress_valid && chapter[0])
-        snprintf(line, sizeof(line), "已读 %u%%  ·  %s", progress.pct, chapter);
-    else if (progress_valid)
-        snprintf(line, sizeof(line), "已读 %u%%", progress.pct);
-    else
-        snprintf(line, sizeof(line), "已读 —");
-    ticket_stat(fb, 802, 54, 34, line);
-    EpdRect track = {82, 868, 520, 10};
-    ui_fill_rect_fast(track, UI_GRAY_LIGHT, fb);
-    track.width = progress_valid ? track.width * progress.pct / 100 : 0;
-    if (track.width) ui_fill_rect_fast(track, UI_GRAY_BLACK, fb);
-    char elapsed[64];
-    if (day) {
-        const ticket_day_t today = stats_day(&stats, day);
-        book_ticket_format_time(elapsed, sizeof(elapsed), today.milliseconds);
-        snprintf(line, sizeof(line), "今日阅读 %s  ·  翻页 %u 次", elapsed, (unsigned)today.turns);
-    } else {
-        snprintf(line, sizeof(line), "今日阅读 —  ·  日期未同步");
+
+    const unsigned read = progress_valid ? (progress.pct > 100 ? 100 : progress.pct) : 0;
+    char percent[16] = "—", elapsed[64] = "—";
+    if (progress_valid) snprintf(percent, sizeof(percent), "%u%%", read);
+    if (day) book_ticket_format_time(elapsed, sizeof(elapsed), stats_day(&stats, day).milliseconds);
+    char excerpt[BOOK_EXCERPT_CAP] = {0};
+    if (progress_valid) {
+        const bool live = reader_background && s_position.magic == TICKET_POSITION_MAGIC &&
+            s_position.size == (uint32_t)st.st_size && !strcmp(s_position.path, path);
+        if (live) {
+            progress.file_size = s_position.size;
+            progress.chapter = s_position.block;
+            progress.byte_off = s_position.offset;
+        }
+        (void)book_excerpt_load_position(path, &progress, excerpt);
     }
-    ticket_stat(fb, 914, 48, 28, line);
-    book_ticket_format_time(elapsed, sizeof(elapsed), stats.total_ms);
-    snprintf(line, sizeof(line), "累计阅读 %s  ·  翻页 %u 次", elapsed, (unsigned)stats.total_turns);
-    ticket_stat(fb, 969, 74, 28, line);
-    ui_hairline(fb, 1050, 82, 520, UI_GRAY_BLACK);
-    ui_text(fb, 82, 1080, 26, "在每一页里，留下时间的凭证", EPD_DRAW_ALIGN_LEFT, false);
+
+    const ticket_details_t details = {title, author, chapter, percent, elapsed, excerpt, read};
+    ticket_details_draw(fb, &details, &work->quote);
+    free(work);
+    return true;
+}
+
+// 原创测试书《河边记事》第一章，来源见 tools/gen_book_fixtures.py。
+// An original fixture page gives the reader preview a consistent backdrop even on an empty device.
+static void ticket_preview_page(uint8_t *fb, const char *title, const char *chapter) {
+    static const char *const lines[] = {
+        "清晨的河水映着天光，小舟从石桥下面慢慢经过。",
+        "我们带上纸笔，沿着岸边的小路记录今天看到的景色。",
+        "树叶上的水珠落在石阶上，远处的屋顶升起一缕白烟。",
+        "走到书屋门前，大家停下来读了一页书，",
+        "又把心里的问题写在纸上。每一次出发都有新的发现，",
+        "每一次归来都有值得保存的记忆。",
+    };
+    const int margin = 32, right = UI_LOCK_WIDTH - margin;
+    ui_clear_page(fb);
+    ui_text_fixed_ink_vc(fb, margin, 53, 25, title, EPD_DRAW_ALIGN_LEFT, 0x40);
+    ui_text_fixed_ink_vc(fb, right, 53, 21, chapter, EPD_DRAW_ALIGN_RIGHT, 0x60);
+    ui_fill_rect_fast((EpdRect){margin, 76, right - margin, 1}, 0xc0, fb);
+
+    int y = 101;
+    for (int paragraph = 0; paragraph < 4; ++paragraph) {
+        for (unsigned row = 0; row < sizeof(lines) / sizeof(*lines); ++row) {
+            const int x = margin + (row ? 0 : 42);
+            const char *line = lines[row];
+            int px = 26;
+            while (px > 12 && ui_text_fixed_context_width_px(px, line, line) > right - x) --px;
+            ui_text_fixed_context_aa_vc(fb, x, y, px, line, line, EPD_DRAW_ALIGN_LEFT,
+                                       0x40, UI_GRAY_WHITE);
+            y += 43;
+        }
+        y += 9;
+    }
+    ui_fill_rect_fast((EpdRect){margin, 1144, right - margin, 1}, 0xc0, fb);
+    ui_text_fixed_ink_vc(fb, UI_LOCK_WIDTH / 2, 1173, 21, "1", EPD_DRAW_ALIGN_CENTER, 0x60);
+}
+
+bool book_ticket_draw_preview(uint8_t *fb, bool reader_style) {
+    if (!reader_style) return book_ticket_draw(fb, false);
+    if (!fb) return false;
+    ticket_draw_work_t *work = heap_caps_malloc(sizeof(*work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!work) return false;
+
+    const ticket_details_t sample = {
+        .title = "河边记事", .author = "Read Pico fixtures", .chapter = "第一章 河边清晨",
+        .percent = "0%", .elapsed = "—",
+        .excerpt = "清晨的河水映着天光，小舟从石桥下面慢慢经过。",
+    };
+    ticket_preview_page(fb, sample.title, sample.chapter);
+    ticket_paper(fb, &work->paper, true);
+    book_auto_cover_draw_placeholder(fb, ticket_cover_rect(), "河边记事.epub", sample.title);
+    ticket_details_draw(fb, &sample, &work->quote);
+    free(work);
     return true;
 }

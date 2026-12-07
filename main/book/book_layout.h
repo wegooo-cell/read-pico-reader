@@ -30,6 +30,8 @@ void book_layout_set_runs(const html_run_t* runs, size_t count);
 /// 阅读器尾行省去多余行后间距，纯文字续页将不足一行余量上下均分；默认关闭。
 /// Reader policy: omit unused tail leading and balance sub-line slack on full text continuations; default off.
 void book_layout_set_vertical_balance(bool enabled);
+/// Stretch full plain-text pages between their first and last ink bounds.
+void book_layout_set_vertical_justify(bool enabled);
 /// 阅读段距代替无书内样式的原文空白段，默认关闭；保留明确样式和原始偏移。
 /// Reader gaps replace unstyled source blank paragraphs; default off,preserving authored spacing and offsets.
 void book_layout_set_reader_spacing(bool enabled);
@@ -145,8 +147,12 @@ size_t book_layout_page_start_offset(size_t page);
 /// Idle drawing cursor: borrows no text/font pointers and expires on layout generation changes.
 typedef struct {
     uint32_t generation, image_at;
+    unsigned text_rows;
     size_t page, offset;
     int64_t used;
+#if !KIIKO_BOARD_METALIO47
+    EpdRect previous_guide_band;
+#endif
     bool started, complete, failed;
 } book_layout_draw_cursor_t;
 /// 每次只画一行或一列，不推屏；返回-1失败、0待续、1完成。只在UI空闲线程调用。

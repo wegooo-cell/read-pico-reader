@@ -19,7 +19,8 @@ typedef int esp_err_t;
 typedef struct {void *user_ctx;} httpd_req_t;
 typedef struct {esp_err_t (*handler)(httpd_req_t *);void *user_ctx;} httpd_uri_t;
 typedef int httpd_handle_t;
-typedef struct {bool wifi_enabled,network_ready;int mode;} status_t;
+enum {READ_PICO_TRANSFER_STARTING=1,READ_PICO_TRANSFER_READY=2};
+typedef struct {bool wifi_enabled,network_ready,weather_only;int mode,state;} status_t;
 static status_t s_status;
 static int64_t now,s_wifi_last_use_us;
 static bool s_stopping,s_upload_active,s_time_active,s_config_busy,s_http_active;
@@ -43,6 +44,7 @@ static esp_err_t httpd_register_uri_handler(httpd_handle_t http,const httpd_uri_
 }
 '''
 unit += next(line for line in source.read_text().splitlines() if line.startswith("#define WIFI_IDLE_US")) + "\n"
+unit += next(line for line in source.read_text().splitlines() if line.startswith("#define WEATHER_WIFI_IDLE_US")) + "\n"
 for name in ("transfer_http_dispatch", "transfer_register_routes", "read_pico_transfer_idle_poll"):
     unit += function(name, source) + "\n"
 unit += r'''
@@ -78,6 +80,14 @@ int main(void){
     enable(1);s_config_busy=true;now+=WIFI_IDLE_US;
     read_pico_transfer_idle_poll(false);assert(s_status.wifi_enabled);
     s_config_busy=false;read_pico_transfer_idle_poll(false);assert(!s_status.wifi_enabled);
+    enable(1);s_status.weather_only=true;s_status.state=READ_PICO_TRANSFER_STARTING;
+    now+=2*WEATHER_WIFI_IDLE_US;
+    read_pico_transfer_idle_poll(false);assert(s_status.wifi_enabled);
+    s_status.state=READ_PICO_TRANSFER_READY;
+    read_pico_transfer_idle_poll(true);assert(s_status.wifi_enabled);
+    now+=WEATHER_WIFI_IDLE_US-1;
+    read_pico_transfer_idle_poll(false);assert(s_status.wifi_enabled);
+    ++now;read_pico_transfer_idle_poll(false);assert(!s_status.wifi_enabled);
     puts("PASS: Wi-Fi idle threshold, AP/STA, disconnected/connected, active jobs and HTTP, background status polling, configuration and stop admission");
 }
 '''

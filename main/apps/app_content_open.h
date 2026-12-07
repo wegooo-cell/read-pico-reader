@@ -29,6 +29,7 @@ void app_book_return_from_cover_wifi(bool connected);
 void app_device_settings_request_shelf_style(void);
 void app_book_return_from_shelf_style(void);
 bool app_book_reader_body_visible(void);
+void app_book_quick_status(char *chapter, size_t chapter_cap, char *page, size_t page_cap);
 bool app_book_reading_active(void);
 void app_book_ticket_sample(int64_t now_ms, bool exposed);
 /// 系统覆盖层延后计时，不关闭用户自动翻页开关。/ Defer timed turns during overlays without disabling the user switch.
@@ -55,6 +56,10 @@ void app_book_wake_file_failed(app_ctx_t *ctx);
 /// 模式/对比度变化时释放旧格式封面；绘制前由主循环一次调用。/ Drop obsolete cover formats once on mode/contrast changes, before drawing.
 void app_book_cover_mode_changed(void);
 void app_home_cover_mode_changed(void);
+#if !KIIKO_BOARD_METALIO47
+/// 首次阅读画面呈现后通知首页。/ Let Home know when the book's first reading frame is presented.
+void app_home_note_book_opened(const char *path, uint32_t size, uint8_t percent);
+#endif
 /// 开书前释放可重建的表盘底图，让解析器使用这部分 PSRAM。/ Release rebuildable clock bases before opening a book so parsing can use that PSRAM.
 void app_home_release_clock_cache(void);
 
@@ -62,5 +67,8 @@ void app_home_release_clock_cache(void);
 /// 书架外的主界面空闲时只预热第一页；导航和前台任务可直接取消。
 /// Warm only the first shelf page while another root is idle; navigation and foreground work can cancel.
 void app_book_shelf_prefetch_first(app_ctx_t *ctx);
+#if !KIIKO_BOARD_METALIO47
+void app_book_shelf_prefetch_after_setup(app_ctx_t *ctx);
+#endif
 void app_book_shelf_prefetch_cancel(void);
 void app_book_shelf_prefetch_reset(void);

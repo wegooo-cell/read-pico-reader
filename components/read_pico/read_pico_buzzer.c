@@ -33,6 +33,7 @@
 #include "driver/rmt_tx.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -133,6 +134,7 @@ bool read_pico_buzzer_score_busy(void) {
 
 static esp_err_t write_hw(const int16_t *pcm, int n, bool allow_stop);
 static esp_err_t ledc_tone_init(void);
+static void feedback_stop_locked(void);
 
 typedef int (*pcm_fill_fn)(int16_t *dst, int n, void *ctx);
 
@@ -272,7 +274,7 @@ static void log_out_stats(const char *tag) {
     );
 }
 
-static void score_teardown(void) {
+static void pwm_output_stop(void) {
     if (s_pwm_up) {
         pwm_audio_status_t st;
         if (pwm_audio_get_status(&st) == ESP_OK && st == PWM_AUDIO_STATUS_BUSY) {
@@ -285,7 +287,7 @@ static void score_teardown(void) {
     s_ledc_ready = false;
 }
 
-static esp_err_t score_setup(void) {
+static esp_err_t pwm_output_start(int sample_rate) {
     if (s_ledc_ready) {
         ledc_stop(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, 0);
         s_ledc_ready = false;
@@ -309,7 +311,7 @@ static esp_err_t score_setup(void) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, 0);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL);
 
-    err = pwm_audio_set_param(BUZZER_SCORE_SR, 16, 1);
+    err = pwm_audio_set_param(sample_rate, 16, 1);
     if (err != ESP_OK) {
         pwm_audio_deinit();
         gpio_idle();
@@ -337,7 +339,7 @@ static void note_pcm(int16_t s) {
 }
 
 static esp_err_t play_hf_pcm_loop(pcm_fill_fn fill, void *ctx, bool count_pcm) {
-    esp_err_t err = score_setup();
+    esp_err_t err = pwm_output_start(BUZZER_SCORE_SR);
     if (err != ESP_OK || s_score_stop) {
         return err != ESP_OK ? err : ESP_ERR_INVALID_STATE;
     }
@@ -444,7 +446,7 @@ static void play_score_job(void) {
         vTaskDelay(pdMS_TO_TICKS(DRAIN_MS));
     }
     uint32_t carrier = s_carrier_hz;
-    score_teardown();
+    pwm_output_stop();
     finish_out_stats(READ_PICO_BUZZER_PATH_HF, carrier);
     s_out.pcm_peak = s_stats.peak;
     s_out.pcm_rms = buzzer_score_pcm_rms(&s_stats);
@@ -462,7 +464,7 @@ static void play_pen_b(void) {
     s_underrun = 0;
     memset(&s_stats, 0, sizeof(s_stats));
 
-    esp_err_t err = score_setup();
+    esp_err_t err = pwm_output_start(BUZZER_SCORE_SR);
     uint32_t carrier = s_carrier_hz;
     ESP_LOGI(
         TAG,
@@ -492,7 +494,7 @@ static void play_pen_b(void) {
         left -= (uint32_t)n;
     }
 
-    score_teardown();
+    pwm_output_stop();
     finish_out_stats(READ_PICO_BUZZER_PATH_HF, carrier);
     s_out.tone_hz = PROBE_15K_HZ;
     s_out.tone_hz_actual = PROBE_15K_HZ;
@@ -734,6 +736,7 @@ static esp_err_t start_job(uint8_t job) {
         xSemaphoreGive(s_lock);
         return ESP_OK;
     }
+    feedback_stop_locked();
     s_job = job;
     s_score_stop = false;
     s_score_playing = true;
@@ -826,6 +829,93 @@ static esp_err_t ledc_tone_init(void) {
     return ESP_OK;
 }
 
+enum { FEEDBACK_SAMPLE_RATE = 32000 };
+
+// Keep the output level limits used by the previous feedback sounds.
+static const uint8_t s_feedback_peak_duty[] = {
+    [READ_PICO_BUZZER_BUTTON] = 123,
+    [READ_PICO_BUZZER_KEYBOARD] = 76,
+    [READ_PICO_BUZZER_NAVIGATION] = 96,
+};
+
+static esp_timer_handle_t s_feedback_timer;
+static uint8_t s_feedback_duty;
+static int64_t s_feedback_end_us;
+
+static void feedback_stop_locked(void) {
+    if (!s_feedback_duty) return;
+    (void)esp_timer_stop(s_feedback_timer);
+    s_feedback_duty = 0;
+    if (s_pwm_up) pwm_output_stop();
+}
+
+static bool feedback_submit(void) {
+    const size_t sample_count = FEEDBACK_SAMPLE_RATE / 40;
+    if (pwm_output_start(FEEDBACK_SAMPLE_RATE) != ESP_OK) return false;
+
+    for (size_t offset = 0; offset < sample_count;) {
+        size_t count = sample_count - offset;
+        if (count > CHUNK) count = CHUNK;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t sample = offset + i;
+            const size_t period = FEEDBACK_SAMPLE_RATE / 2200;
+            const uint16_t duty = sample % period < period / 2
+                ? (uint16_t)(s_feedback_duty * (sample_count - sample) / sample_count) : 0;
+            s_hw[i] = buzzer_duty_to_pwm_audio_pcm(duty);
+        }
+
+        const size_t bytes = count * sizeof(*s_hw);
+        size_t written = 0;
+        const esp_err_t err = pwm_audio_write((uint8_t *)s_hw, bytes, &written, pdMS_TO_TICKS(3));
+        if (err != ESP_OK || written != bytes) return false;
+        offset += count;
+    }
+
+    // Let the 32 kHz consumer drain the queued samples and their zero-duty tail.
+    s_feedback_end_us = esp_timer_get_time() + sample_count * 1000000LL / FEEDBACK_SAMPLE_RATE;
+    return true;
+}
+
+static void feedback_tick(void *arg) {
+    (void)arg;
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    if (s_feedback_duty) {
+        const bool finished = s_feedback_end_us
+            ? esp_timer_get_time() >= s_feedback_end_us
+            : !feedback_submit();
+        if (finished) feedback_stop_locked();
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void read_pico_buzzer_feedback_play(read_pico_buzzer_feedback_t effect) {
+    if ((unsigned)effect >= sizeof(s_feedback_peak_duty) / sizeof(s_feedback_peak_duty[0])) return;
+    lock_once();
+    if (!s_lock || xSemaphoreTake(s_lock, 0) != pdTRUE) return;
+    // Drop overlapping feedback instead of queuing a sound that trails the input.
+    if (!s_score_playing && !s_feedback_duty) {
+        if (!s_feedback_timer) {
+            const esp_timer_create_args_t timer = {
+                .callback = feedback_tick,
+                .name = "buzz_feedback",
+                .skip_unhandled_events = true,
+            };
+            (void)esp_timer_create(&timer, &s_feedback_timer);
+        }
+        if (s_feedback_timer && esp_timer_start_periodic(s_feedback_timer, 1000) == ESP_OK) {
+            s_feedback_duty = s_feedback_peak_duty[effect];
+            s_feedback_end_us = 0;
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void read_pico_buzzer_feedback_stop(void) {
+    if (!s_feedback_timer || xSemaphoreTake(s_lock, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    feedback_stop_locked();
+    xSemaphoreGive(s_lock);
+}
+
 esp_err_t read_pico_buzzer_tone(uint32_t frequency_hz, uint32_t duration_ms) {
     if (frequency_hz == 0 || duration_ms == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -840,6 +930,7 @@ esp_err_t read_pico_buzzer_tone(uint32_t frequency_hz, uint32_t duration_ms) {
     if (xSemaphoreTake(s_lock, 0) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
+    feedback_stop_locked();
     esp_err_t err = ledc_tone_init();
     if (err != ESP_OK) {
         xSemaphoreGive(s_lock);

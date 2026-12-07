@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * 两页有界PSRAM与有界TF成品缓存；后台RLE，不使用PNG或修改刷新波形。
- * Two bounded PSRAM pages and bounded SD artwork; background RLE, no PNG or waveform changes.
+ * Bounded PSRAM shelf pages and compressed SD artwork.
  */
 #include "book_shelf_page_cache.h"
 #include "book_cover_auto.h"
@@ -26,7 +25,13 @@
 #ifndef BOOK_SHELF_PAGE_PARENT
 #define BOOK_SHELF_PAGE_PARENT BOOK_SHELF_PAGE_ROOT
 #endif
-#define PAGE_BUDGET (1024u*1024u)
+#if KIIKO_BOARD_METALIO47
+enum { PAGE_SLOTS = 2 };
+#define PAGE_BUDGET (1024u * 1024u)
+#else
+enum { PAGE_SLOTS = 5 };
+#define PAGE_BUDGET (2560u * 1024u)
+#endif
 #define PAGE_RESERVE (1536u*1024u)
 #define DISK_BUDGET (8u*1024u*1024u)
 #define DISK_FILES 32u
@@ -44,9 +49,10 @@ typedef struct {
     bool valid,dirty,staged;
     uint64_t due;
 } page_slot_t;
-static page_slot_t s_slots[2];
+static page_slot_t s_slots[PAGE_SLOTS];
 static page_header_t s_wanted;
-static int s_active=-1,s_work=-1;
+static int s_active=-1,s_work=-1,s_prime=-1;
+static unsigned s_prime_mask;
 static uint32_t s_stamp;
 static bool s_lookup_done, s_memory_only;
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
@@ -219,39 +225,114 @@ static bool start(int slot,bool write) {
     if(xTaskCreate(worker,"shelf-page",6144,NULL,1,NULL)==pdPASS)return true;
     portENTER_CRITICAL(&s_lock);s_running=false;portEXIT_CRITICAL(&s_lock);return false;
 }
-static int reserve(void) {
-    int slot=s_work>=0&&!s_slots[s_work].valid?s_work:(!s_slots[0].valid?0:!s_slots[1].valid?1:s_slots[0].stamp<=s_slots[1].stamp?0:1);
-    page_slot_t *p=&s_slots[slot];
-    size_t need=s_wanted.bytes;
-    if(p->pixels&&p->header.bytes!=need){free(p->pixels);p->pixels=NULL;}
-    p->valid=p->dirty=p->staged=false;
-    if(!p->pixels){
-        int other=1-slot;
-        size_t held=s_slots[other].pixels?s_slots[other].header.bytes:0;
-        if(held+need>PAGE_BUDGET||heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<need+PAGE_RESERVE){
-            free(s_slots[other].pixels);memset(&s_slots[other],0,sizeof(s_slots[other]));
-        }
-        if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<need+PAGE_RESERVE)return -1;
-        p->pixels=heap_caps_malloc(need,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-        if(!p->pixels)return -1;
+static int oldest_page(int except) {
+    int oldest = -1;
+    for (int i = 0; i < PAGE_SLOTS; ++i) {
+        if (i != except && s_slots[i].pixels &&
+            (oldest < 0 || s_slots[i].stamp < s_slots[oldest].stamp)) oldest = i;
     }
-    p->header=s_wanted;p->stamp=++s_stamp;return slot;
+    return oldest;
 }
-static book_shelf_page_state_t request_page(book_shelf_page_key_t key,book_shelf_page_layout_t layout,bool memory_only) {
-    if (memory_only && running()) return BOOK_SHELF_PAGE_MISS;
-    if (!memory_only) join();
-    s_memory_only = memory_only;
-    s_active=-1;s_work=-1;s_lookup_done=true;memset(&s_wanted,0,sizeof(s_wanted));
+
+static void drop_page(page_slot_t *page) {
+    free(page->pixels);
+    memset(page, 0, sizeof(*page));
+}
+
+static int reserve_page(const page_header_t *wanted, int except, int preferred) {
+    int slot = preferred >= 0 && preferred != except && !s_slots[preferred].valid ? preferred : -1;
+    size_t held = 0;
+    for (int i = 0; i < PAGE_SLOTS; ++i) {
+        if (slot < 0 && i != except && !s_slots[i].valid) slot = i;
+        if (s_slots[i].pixels) held += s_slots[i].header.bytes;
+    }
+    if (slot < 0) slot = oldest_page(except);
+    if (slot < 0) return -1;
+    page_slot_t *page = &s_slots[slot];
+    const size_t need = wanted->bytes;
+    if (page->pixels && page->header.bytes != need) {
+        held -= page->header.bytes;
+        drop_page(page);
+    }
+    page->valid = page->dirty = page->staged = false;
+    const size_t needed = page->pixels ? 0 : need;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    while (held + needed > PAGE_BUDGET || heap_caps_get_free_size(caps) < needed + PAGE_RESERVE) {
+        int oldest = -1;
+        for (int i = 0; i < PAGE_SLOTS; ++i)
+            if (i != slot && i != except && s_slots[i].pixels &&
+                (oldest < 0 || s_slots[i].stamp < s_slots[oldest].stamp)) oldest = i;
+        if (oldest < 0) {
+            drop_page(page);
+            return -1;
+        }
+        held -= s_slots[oldest].header.bytes;
+        drop_page(&s_slots[oldest]);
+    }
+    if (!page->pixels) {
+        page->pixels = heap_caps_malloc(need, caps);
+        if (!page->pixels) return -1;
+    }
+    page->header = *wanted;
+    page->stamp = ++s_stamp;
+    return slot;
+}
+static int reserve(void) {
+    return reserve_page(&s_wanted, -1, s_work);
+}
+
+static page_header_t make_header(book_shelf_page_key_t key, book_shelf_page_layout_t layout) {
     if(!layout.width||!layout.height||layout.width>2048||layout.height>2048||(layout.width&1)||
-       !layout.count||layout.count>BOOK_SHELF_PAGE_COVERS||!fits(layout.area,layout.width,layout.height))return BOOK_SHELF_PAGE_MISS;
+       !layout.count||layout.count>BOOK_SHELF_PAGE_COVERS||!fits(layout.area,layout.width,layout.height))return (page_header_t){0};
     size_t bytes=plane_bytes(layout.area);
-    for(unsigned i=0;i<layout.count;++i){if(!fits(layout.covers[i],layout.width,layout.height))return BOOK_SHELF_PAGE_MISS;bytes+=plane_bytes(layout.covers[i]);}
-    if(bytes>PAGE_BUDGET)return BOOK_SHELF_PAGE_MISS;
+    for(unsigned i=0;i<layout.count;++i){if(!fits(layout.covers[i],layout.width,layout.height))return (page_header_t){0};bytes+=plane_bytes(layout.covers[i]);}
+    if(bytes>PAGE_BUDGET)return (page_header_t){0};
     const uint32_t artwork_version[]={BOOK_SHELF_ARTWORK_VERSION,BOOK_AUTO_COVER_VERSION};
     book_shelf_page_key_add(&key,artwork_version,sizeof(artwork_version));
     book_shelf_page_key_add(&key,&layout,sizeof(layout));
-    s_wanted=(page_header_t){.magic=PAGE_MAGIC,.version=PAGE_VERSION,.header_bytes=sizeof(page_header_t),.bytes=(uint32_t)bytes,.key=key,.layout=layout};
-    for(int i=0;i<2;++i)if(s_slots[i].valid&&!memcmp(&s_slots[i].header.key,&key,sizeof(key))){s_active=i;s_slots[i].stamp=++s_stamp;return BOOK_SHELF_PAGE_HIT;}
+    return (page_header_t){.magic=PAGE_MAGIC,.version=PAGE_VERSION,.header_bytes=sizeof(page_header_t),
+                           .bytes=(uint32_t)bytes,.key=key,.layout=layout};
+}
+static int find_page(const page_header_t *wanted) {
+    for (int i = 0; i < PAGE_SLOTS; ++i)
+        if (s_slots[i].valid && !memcmp(&s_slots[i].header.key,&wanted->key,sizeof(wanted->key))) return i;
+    return -1;
+}
+
+size_t book_shelf_page_prime_required_free(book_shelf_page_layout_t layout, size_t scratch_bytes) {
+    const page_header_t wanted = make_header((book_shelf_page_key_t){0}, layout);
+    return wanted.bytes ? PAGE_RESERVE + scratch_bytes + wanted.bytes : 0;
+}
+
+bool book_shelf_page_trim_inactive(size_t min_free) {
+    if (running() || s_prime >= 0) return false;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    while (heap_caps_get_free_size(caps) < min_free) {
+        const int oldest = oldest_page(s_active);
+        if (oldest < 0) return false;
+        drop_page(&s_slots[oldest]);
+    }
+    return true;
+}
+
+bool book_shelf_page_memory_ready(book_shelf_page_key_t key, book_shelf_page_layout_t layout) {
+    const page_header_t wanted = make_header(key, layout);
+    return wanted.bytes && !running() && find_page(&wanted) >= 0;
+}
+
+static book_shelf_page_state_t request_page(book_shelf_page_key_t key,book_shelf_page_layout_t layout,bool memory_only) {
+    if (memory_only && running()) return BOOK_SHELF_PAGE_MISS;
+    if (!memory_only) join();
+    book_shelf_page_prime_cancel();
+    s_memory_only = memory_only;
+    s_active=-1;s_work=-1;s_lookup_done=true;memset(&s_wanted,0,sizeof(s_wanted));
+    s_wanted=make_header(key, layout);
+    if (!s_wanted.bytes) return BOOK_SHELF_PAGE_MISS;
+    s_active=find_page(&s_wanted);
+    if (s_active >= 0) {
+        s_slots[s_active].stamp=++s_stamp;
+        return BOOK_SHELF_PAGE_HIT;
+    }
     if(memory_only||!read_pico_sd_io_ready())return BOOK_SHELF_PAGE_MISS;
     int slot=reserve();if(slot<0)return BOOK_SHELF_PAGE_MISS;
     s_lookup_done=!start(slot,false);return s_lookup_done?BOOK_SHELF_PAGE_MISS:BOOK_SHELF_PAGE_WAIT;
@@ -283,6 +364,45 @@ static void rows(uint8_t *fb,uint8_t *pixels,EpdRect r,unsigned width,bool out) 
         if((r.x+r.width)&1)f[n-1]=(f[n-1]&0x0f)|(last&0xf0);
     }
 }
+void book_shelf_page_prime_cancel(void) {
+    if (s_prime >= 0) drop_page(&s_slots[s_prime]);
+    s_prime = -1;
+    s_prime_mask = 0;
+}
+
+bool book_shelf_page_prime_begin(book_shelf_page_key_t key, book_shelf_page_layout_t layout) {
+    if (running() || s_prime >= 0) return false;
+    const page_header_t wanted = make_header(key, layout);
+    if (!wanted.bytes || find_page(&wanted) >= 0) return false;
+    s_prime = reserve_page(&wanted, s_active, -1);
+    return s_prime >= 0;
+}
+
+void book_shelf_page_prime_cover(const uint8_t *fb, unsigned row) {
+    if (!fb || s_prime < 0) return;
+    page_slot_t *page = &s_slots[s_prime];
+    const book_shelf_page_layout_t *layout = &page->header.layout;
+    if (row >= layout->count) return;
+    size_t offset = plane_bytes(layout->area);
+    for (unsigned i = 0; i < row; ++i) offset += plane_bytes(layout->covers[i]);
+    rows((uint8_t *)fb,page->pixels+offset,layout->covers[row],layout->width,false);
+    s_prime_mask |= 1u << row;
+}
+
+bool book_shelf_page_prime_finish(const uint8_t *fb, unsigned favorite_edges) {
+    if (!fb || s_prime < 0) return false;
+    page_slot_t *page = &s_slots[s_prime];
+    const unsigned complete = (1u << page->header.layout.count) - 1;
+    if (s_prime_mask != complete) return false;
+    rows((uint8_t *)fb,page->pixels,page->header.layout.area,page->header.layout.width,false);
+    page->header.edges = favorite_edges & complete;
+    page->valid = true;
+    page->stamp = ++s_stamp;
+    s_prime = -1;
+    s_prime_mask = 0;
+    return true;
+}
+
 bool book_shelf_page_restore(uint8_t *fb) {
     if(!fb||s_active<0||!s_slots[s_active].valid)return false;
     page_slot_t *s=&s_slots[s_active];rows(fb,s->pixels,s->header.layout.area,s->header.layout.width,true);return true;
@@ -315,8 +435,8 @@ void book_shelf_page_idle(uint64_t now_ms) {
     if(running()||s_active<0||!read_pico_sd_io_ready())return;
     page_slot_t *s=&s_slots[s_active];if(s->dirty&&now_ms>=s->due&&!start(s_active,true))s->dirty=false;
 }
-void book_shelf_page_pause(void){join();}
+void book_shelf_page_pause(void){join();book_shelf_page_prime_cancel();}
 void book_shelf_page_release(void) {
-    join();for(int i=0;i<2;++i){free(s_slots[i].pixels);memset(&s_slots[i],0,sizeof(s_slots[i]));}
+    book_shelf_page_pause();for(int i=0;i<PAGE_SLOTS;++i)drop_page(&s_slots[i]);
     memset(&s_wanted,0,sizeof(s_wanted));s_active=s_work=-1;s_lookup_done=true;
 }

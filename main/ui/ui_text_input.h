@@ -19,3 +19,8 @@ bool ui_text_input_tap(ui_text_edit_t *edit, EpdRect field, int px, bool masked,
                        const char *suffix, int x, int y);
 /// 拼音组字行同样显示常亮光标。/ Show a steady caret on the Pinyin composition line too.
 void ui_text_input_composition(uint8_t *fb, const char *text, EpdRect line, int px);
+
+#ifdef KIIKO_PICO_KEYBOARD
+void ui_text_input_draw_focused(uint8_t *fb, const ui_text_edit_t *edit, EpdRect field,
+                                int px, bool masked, const char *suffix, bool focused);
+#endif

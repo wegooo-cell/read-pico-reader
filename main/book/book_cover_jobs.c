@@ -10,6 +10,11 @@
 #include "read_pico_sd.h"
 #if KIIKO_BOARD_METALIO47
 #include "metalio_jpeg.h"
+#else
+#ifdef ESP_PLATFORM
+#include "pico_cover_cache.h"
+#include "book_weread_cover.h"
+#endif
 #endif
 
 #include <stdlib.h>
@@ -27,7 +32,7 @@
 #include "freertos/semphr.h"
 #endif
 
-enum { EMPTY,QUEUED,RUNNING,AUTO,READY,FAILED,TAKEN,NO_ARTWORK };
+enum { EMPTY,QUEUED,RUNNING,AUTO,READY,FAILED,TAKEN,NO_ARTWORK,COLD };
 typedef struct { book_cover_job_t request;book_cover_result_t result;int state;bool auto_cache;uint64_t automatic_font_key;uint8_t *automatic; } cover_job_slot_t;
 static cover_job_slot_t *s_jobs;
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
@@ -108,11 +113,32 @@ static void worker_register(bool live) {(void)live;}
 static bool current(unsigned generation) {
     portENTER_CRITICAL(&s_lock);bool ok=!s_paused&&generation==s_generation;portEXIT_CRITICAL(&s_lock);return ok;
 }
-static void prepare(cover_job_slot_t *job,unsigned generation) {
+static void prepare(cover_job_slot_t *job,unsigned generation,bool probe_only) {
+#if !defined(ESP_PLATFORM) || KIIKO_BOARD_METALIO47
+    (void)probe_only;
+#endif
     book_cover_job_t *q=&job->request;unsigned sw=BOOK_COVER_W,sh=BOOK_COVER_H;
     job->result.generated=false;
     const bool compact=q->list&&!q->natural&&q->width&&q->height&&q->width<=BOOK_COVER_W&&q->height<=BOOK_COVER_H;
-    struct stat st;if(!current(generation)||stat(q->path,&st)||!S_ISREG(st.st_mode))return;
+    struct stat st;
+    bool native_cache = false, cached = false, from_auto = job->automatic != NULL;
+    uint8_t *gray = NULL;
+    if (!current(generation)) return;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47 && !KIIKO_PICO_RESCUE_LAYOUT
+    native_cache = q->internal_cover && !q->metadata_only && pico_cover_cache_available();
+    if (native_cache && !from_auto && heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >=
+            1536u * 1024u + BOOK_COVER_W * BOOK_COVER_H) {
+        gray = heap_caps_malloc(BOOK_COVER_W * BOOK_COVER_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        // TF 成品和内存命中优先，内部缓存仍用于冷读。/ Prefer RAM and TF thumbnails, then internal storage on a cold lookup.
+        if (gray && !strncmp(q->path, "/sdcard/", 8) &&
+            !stat(q->path, &st) && S_ISREG(st.st_mode))
+            cached = book_cover_load_pico_thumb_io(q->path, q->title, q->author, gray,
+                false, &sw, &sh, NULL, !q->natural && !q->list ? &(bool){false} : NULL) > 0;
+        if (gray && !cached) cached = pico_cover_cache_read(q->path, q->natural, gray, &sw, &sh, &st);
+        if (!cached) { free(gray); gray = NULL; }
+    }
+#endif
+    if (!cached && (stat(q->path, &st) || !S_ISREG(st.st_mode))) return;
     if (job->automatic &&
         (job->result.size != st.st_size || job->result.modified != st.st_mtime ||
          job->automatic_font_key != book_auto_cover_font_key())) return;
@@ -121,7 +147,8 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
         job->result.chapters=st.st_size>=0&&(uint64_t)st.st_size<=UINT32_MAX?book_cached_chapter_count(q->path,(uint32_t)st.st_size,(int64_t)st.st_mtime):0;
         job->result.metadata=true;if(q->metadata_only)goto ready;
     }
-    if(!job->automatic&&q->fast&&(!q->natural||book_cover_list_cache_dimensions(q->path,q->title,q->author,&sw,&sh))){
+    if((!native_cache||q->disk_only)&&!cached&&!job->automatic&&q->fast&&
+       (!q->natural||book_cover_list_cache_dimensions(q->path,q->title,q->author,&sw,&sh))){
         if(q->natural){q->width=sw;q->height=sh;q->stride=(sw+7)/8;}
         size_t bytes=(size_t)q->stride*q->height;
         uint8_t *bits=heap_caps_malloc(bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);bool edge=false;
@@ -130,12 +157,11 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
             job->result.pixels=bits;job->result.fast=true;job->result.white_edge=edge;goto ready;
         }free(bits);
     }
-    if(!current(generation))return;
-    bool from_auto=job->automatic!=NULL;
+    if(!current(generation)){free(gray);return;}
     // TXT 模板可按字体复用；其他生成图保留真实封面的重试机会。/ Cache TXT templates by face; leave other generated art eligible for later artwork retries.
     job->result.generated=from_auto;
-    uint8_t *gray=job->automatic;job->automatic=NULL;
-    if(gray&&compact){
+    if (from_auto) { gray = job->automatic; job->automatic = NULL; }
+    if(from_auto&&compact){
         uint8_t *small=heap_caps_malloc((size_t)q->width*q->height,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         if(!small){free(gray);return;}
         book_crop_t crop=book_cover_crop(BOOK_COVER_W,BOOK_COVER_H,q->width,q->height);
@@ -145,16 +171,34 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
         // 生成封面只用于本帧绘制，不写回精简列表缓存（否则失败会被当成真封面固化）。
         // Generated art is painted for this frame only and never persisted into the sized list
         // cache, which would otherwise freeze a decode failure as a real cover.
-    }else if(gray&&job->auto_cache){book_cover_store_generated(q->path,q->title,q->author,gray,q->list,st.st_size,st.st_mtime);}
+    }else if(from_auto&&job->auto_cache){book_cover_store_generated(q->path,q->title,q->author,gray,q->list,st.st_size,st.st_mtime);}
     if(!gray) {
-        const size_t need=compact?(size_t)q->width*q->height:BOOK_COVER_W*BOOK_COVER_H;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        const bool shared_thumb = q->internal_cover;
+        const bool decode = !probe_only && (!native_cache || pico_cover_cache_can_fill());
+        const unsigned art_revision = book_weread_cover_revision();
+        bool grid_hit = false;
+#else
+
+#endif
+        const bool sized = compact;
+        const size_t need=sized?(size_t)q->width*q->height:BOOK_COVER_W*BOOK_COVER_H;
         if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<need+1536u*1024u)return;
         gray=heap_caps_malloc(need,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!gray)return;
         int result;
-        if (compact) { sw = q->width; sh = q->height; }
-        if(compact)result=book_cover_load_sized_io(q->path,q->title,q->author,gray,sw,sh,&job->auto_cache);
+        if (sized) { sw = q->width; sh = q->height; }
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        if (shared_thumb)
+            result = book_cover_load_pico_thumb_io(q->path, q->title, q->author, gray, decode, &sw, &sh,
+                &job->auto_cache, !q->natural && !q->list ? &grid_hit : NULL);
+        else
+#endif
+        if(sized)result=book_cover_load_sized_io(q->path,q->title,q->author,gray,sw,sh,&job->auto_cache);
         else result=book_cover_load_io(q->path,q->title,q->author,gray,q->list,&sw,&sh,&job->auto_cache);
-        if(result<0){free(gray);return;}
+        if(result<0){
+            if (probe_only) job->state = COLD;
+            free(gray);return;
+        }
         if(!current(generation)){free(gray);return;}
         if(!result){
             if(q->artwork_only) {
@@ -172,8 +216,17 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
             if(compact){free(gray);gray=heap_caps_malloc(BOOK_COVER_W*BOOK_COVER_H,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!gray)return;}
             job->result.pixels=gray;job->state=AUTO;return;
         }
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47 && !KIIKO_PICO_RESCUE_LAYOUT
+        struct stat after;
+        if (shared_thumb && native_cache && !q->disk_only && decode && !sized && !grid_hit &&
+            !stat(q->path, &after) && after.st_size == st.st_size && after.st_mtime == st.st_mtime) {
+            const uint64_t stamp = book_weread_cover_stamp(q->path);
+            if (art_revision == book_weread_cover_revision())
+                pico_cover_cache_stage(q->path, q->natural, &st, gray, sw, sh, stamp);
+        }
+#endif
     }
-    if(!q->fast){job->result.pixels=gray;q->width=sw;q->height=sh;goto ready;}
+    if(!q->fast || (cached && q->disk_only)){job->result.pixels=gray;q->width=sw;q->height=sh;goto ready;}
     if(q->natural){q->width=sw;q->height=sh;q->stride=(sw+7)/8;}
     uint8_t *bits=heap_caps_calloc(q->height,q->stride,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!bits){free(gray);return;}
@@ -207,13 +260,14 @@ static void prepare(cover_job_slot_t *job,unsigned generation) {
     book_fast_cover_key_t key={q->width,q->height,q->stride,q->contrast,q->phase};
     // 只有真封面才落盘快刷缓存；默认封面留在内存，避免把失败固化。
     // Persist fast rasters only for real covers; generated defaults stay in RAM.
-    if(!from_auto)defer_fast_cache_write(q,bits,(size_t)q->stride*q->height,key,job->result.white_edge,st.st_size,st.st_mtime);
+    if(!from_auto&&!cached&&(!native_cache||q->disk_only))
+        defer_fast_cache_write(q,bits,(size_t)q->stride*q->height,key,job->result.white_edge,st.st_size,st.st_mtime);
     job->result.pixels=bits;job->result.fast=true;
 ready:
     job->result.width=q->width;job->result.height=q->height;
     struct stat after;
-    if (!current(generation) || stat(q->path, &after) || after.st_size != st.st_size ||
-        after.st_mtime != st.st_mtime) {
+    if (!current(generation) || (!cached && (stat(q->path, &after) || after.st_size != st.st_size ||
+        after.st_mtime != st.st_mtime))) {
         free(job->result.pixels);
         job->result.pixels = NULL;
         job->result.metadata = false;
@@ -232,7 +286,12 @@ static void worker(void *unused) {
     for(;;){
         cover_job_slot_t job={0};int slot=-1;unsigned generation;
         portENTER_CRITICAL(&s_lock);
-        if(!s_paused&&s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)if(s_jobs[i].state==QUEUED){slot=(int)i;break;}
+        if (!s_paused && s_jobs) {
+            for (unsigned i = 0; i < BOOK_COVER_JOB_SLOTS; ++i) {
+                if (s_jobs[i].state == QUEUED) { slot = (int)i; break; }
+                if (s_jobs[i].state == COLD && slot < 0) slot = (int)i;
+            }
+        }
         if(slot<0&&s_fast_write_count){
             // 队列空了再逐个写卡，每写一个就回头看是否有新封面要先做；暂停时（拔卡、睡眠）直接丢弃，之后可重建。
             // Write one raster at a time once the queue is empty, checking for new covers in between; while
@@ -256,26 +315,46 @@ static void worker(void *unused) {
         // 只写卡的预热不收录到内存缓存，当前页的封面不会被远处书目挤掉。
         // Card-only warming skips RAM admission so distant books never evict the visible page.
         if(job.request.disk_only)metalio_cover_cache_hold_admission(true);
-        prepare(&job,generation);
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        // 先收齐已缩放的成品，冷书的原图解码排在同页缓存查询之后。
+        // Probe all ready thumbnails before opening a cold book for its original artwork.
+        const bool probe_only = job.state == QUEUED && job.request.internal_cover &&
+            !job.request.disk_only && !job.request.metadata_only && !job.automatic;
+#else
+        const bool probe_only = false;
+#endif
+        job.state = RUNNING;
+        prepare(&job,generation,probe_only);
         if(job.request.disk_only)metalio_cover_cache_hold_admission(false);
         portENTER_CRITICAL(&s_lock);
         if(!s_paused&&generation==s_generation){
             s_jobs[slot].auto_cache = job.auto_cache;
             s_jobs[slot].result = job.result;
             if (job.result.pixels) s_jobs[slot].state = job.state == AUTO ? AUTO : READY;
-            else if (job.state == NO_ARTWORK) s_jobs[slot].state = NO_ARTWORK;
+            else if (job.state == NO_ARTWORK || job.state == COLD) s_jobs[slot].state = job.state;
             else s_jobs[slot].state = job.result.metadata ? READY : FAILED;
             job.result.pixels=NULL;
         }
         portEXIT_CRITICAL(&s_lock);
         free(job.result.pixels);free(job.automatic);vTaskDelay(1);
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+        // Publish the visible thumbnail before erasing any cache sector.
+        portENTER_CRITICAL(&s_lock);
+        const bool keep_thumbnail = !s_paused;
+        portEXIT_CRITICAL(&s_lock);
+#if !KIIKO_PICO_RESCUE_LAYOUT
+        pico_cover_cache_flush(keep_thumbnail);
+#else
+        (void)keep_thumbnail;
+#endif
+#endif
     }
     worker_register(false);
     vTaskDelete(NULL);
 }
 static void start_worker(void) {
     portENTER_CRITICAL(&s_lock);bool queued=false;
-    if(s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)queued|=s_jobs[i].state==QUEUED;
+    if(s_jobs)for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)queued|=s_jobs[i].state==QUEUED||s_jobs[i].state==COLD;
     bool start=(queued||s_sweep_requested)&&!s_running&&!s_paused;if(start)s_running=true;portEXIT_CRITICAL(&s_lock);
 #ifdef ESP_PLATFORM
     // 建锁失败时后台照常工作，只是扫屏不挂起它。/ Without the lock the worker still runs; scans just do not suspend it.
@@ -284,7 +363,7 @@ static void start_worker(void) {
     if(start&&xTaskCreate(worker,"covers",12288,NULL,1,NULL)!=pdPASS){
         uint8_t *old[BOOK_COVER_JOB_SLOTS]={0};
         portENTER_CRITICAL(&s_lock);s_running=false;
-        for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)if(s_jobs[i].state==QUEUED){
+        for(unsigned i=0;i<BOOK_COVER_JOB_SLOTS;++i)if(s_jobs[i].state==QUEUED||s_jobs[i].state==COLD){
             old[i]=s_jobs[i].automatic;s_jobs[i].automatic=NULL;s_jobs[i].state=FAILED;
         }
         portEXIT_CRITICAL(&s_lock);
@@ -343,7 +422,11 @@ static int take_result(unsigned generation, unsigned slot, book_cover_result_t *
         char canonical[256];const char *title=automatic.request.title;
         if(book_title_from_path(automatic.request.path,canonical,sizeof(canonical)))title=canonical;
         const uint64_t font_key = book_auto_cover_font_key();
+#if KIIKO_BOARD_METALIO47
         bool ok=book_auto_cover_render(title,automatic.request.author,BOOK_COVER_W,BOOK_COVER_H,automatic.result.pixels);
+#else
+        bool ok=book_auto_cover_render_for_path(automatic.request.path,title,BOOK_COVER_W,BOOK_COVER_H,automatic.result.pixels);
+#endif
         portENTER_CRITICAL(&s_lock);
         if(generation==s_generation&&!s_paused){
             s_jobs[slot].state=ok?QUEUED:FAILED;
