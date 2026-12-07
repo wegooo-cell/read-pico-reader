@@ -30,6 +30,9 @@ on:
       - flash/metalio-native-stub.js
       - tools/metalio_release_assets.py
       - flash/update.json
+      - flash/pico-lumi-update.json
+      - flash/pico-lumi-alpha-update.json
+      - flash/Pico-Lumi-update-*.bin
       - flash/Pico-update*.bin
       - flash/firmware.bin
       - flash/ota_data_initial.bin
