@@ -44,6 +44,8 @@ typedef struct {
 #ifdef KIIKO_PICO_KEYBOARD
     EpdRect opening;    ///< First focus reveals the keyboard from below.
     EpdRect fast_field; ///< 快刷后需要定稿的输入框区域 / Field region to settle after fast output
+    EpdRect regions[2]; ///< Input and candidates or keyboard layout.
+    unsigned region_count;
 #endif
     bool layout;        ///< 布局切换用局部灰阶，其余为快速输入反馈 / Local grayscale for layout switches, fast input otherwise
     bool field;         ///< 已重绘输入值或光标 / Input value or caret was repainted

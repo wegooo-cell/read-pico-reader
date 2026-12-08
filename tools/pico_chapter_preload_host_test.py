@@ -250,8 +250,7 @@ typedef struct { bool touched; } touch_t;
 typedef struct { void *hl; uint8_t *fb; bool consumed, request_app, request_menu, request_return; touch_t *touch; } app_ctx_t;
 typedef enum { APP_REDRAW_NONE, APP_REDRAW_DONE, APP_REDRAW_AREA, APP_REDRAW_PAGE, APP_REDRAW_FULL } app_redraw_t;
 enum { READING, SHELF, TOC, MANAGE, BULK, EDIT, SEARCH, READER_PANEL_NONE = 0, READER_PANEL_FONT = 1,
-       READER_PANEL_TOUCH_SETTINGS = 80, READER_PANEL_TOUCH_MORE = 81, READER_PANEL_BACKGROUND_PREVIEW = 98,
-       READER_PANEL_FONT_SETTINGS, READER_PANEL_MARGINS, READER_PANEL_TOOLS, SHELF_JUMP };
+       READER_PANEL_TOUCH_SETTINGS = 80, READER_PANEL_TOUCH_MORE = 81, READER_PANEL_BACKGROUND_PREVIEW = 98 };
 enum { BOOK_KIND_TXT = 0, BOOK_KIND_EPUB = 1 };
 enum EpdDrawMode { MODE_GL16, MODE_DU, MODE_GC16 };
 enum EpdDrawError { EPD_DRAW_SUCCESS, EPD_DRAW_ERROR };
@@ -295,7 +294,7 @@ typedef struct book_layout_stage {
     bool done, fail_step, fail_draw, page0_img;
 } book_layout_stage_t;
 typedef struct { uint32_t file_size; uint16_t chapter; uint32_t byte_off; uint8_t px, pct; uint32_t last_open_s; } book_progress_t;
-typedef struct pending_progress { char path[BOOK_STORE_PATH_MAX]; book_progress_t value; bool dirty, progress_saved; struct pending_progress *next; } pending_progress_t;
+typedef struct pending_progress { char path[BOOK_STORE_PATH_MAX]; book_progress_t value; bool dirty, progress_saved, internally_saved; struct pending_progress *next; } pending_progress_t;
 typedef struct { size_t chapter; char **images; size_t count; const html_note_t *notes; size_t note_count; } reader_dims_ctx_t;
 typedef struct { uint8_t *fb; int page; uint32_t generation; } reader_keep_t;
 static struct { bool valid; size_t chapter, offset; int64_t until_ms; } s_chapter_jump_undo;
@@ -315,6 +314,7 @@ static EpdRect s_area, s_du_area;
 static enum EpdDrawMode s_mode = MODE_GL16;
 static uint8_t s_back_turns;
 static bool s_chapter_display_pending;
+static int64_t s_size_save_after_ms;
 static size_t s_chapter = 0, s_page = 4, s_chapter_total = 4, s_layout_pages = 5;
 static size_t s_text_len = 100, s_block_count, s_run_count, s_note_count, s_image_count;
 static size_t s_part_base, s_part_begin, s_part_end, s_selected_toc = 0, s_jump_offset, s_jump_page;
@@ -324,7 +324,6 @@ static int s_footnote_note = -1, s_px = 48, s_unsaved = 0;
 static uint32_t s_file_size = 1000, s_turns = 0;
 static uint8_t s_save_due_turns = 0;
 static bool s_save_due = false, s_save_failed = false;
-static int64_t s_size_save_after_ms, s_size_present_start_us;
 static char s_path[BOOK_STORE_PATH_MAX] = "/sdcard/book.epub";
 static char s_font_path[192] = "/sdcard/font.ttf";
 static char s_cur_font[192] = "/sdcard/font.ttf";
@@ -471,6 +470,8 @@ static size_t uxTaskGetStackHighWaterMark(void *t) { (void)t; return 4096; }
 static void invalidate_covers(void) { ++test_cover_invalidates; }
 static int ttf_font_cache_clear_all(void) { ++test_font_cache_clears; return 0; }
 static pending_progress_t *pending_find(const char *path) { return strcmp(path, test_pending.path) ? NULL : &test_pending; }
+static bool pending_stage(pending_progress_t *p) {(void)p;return false;}
+static bool reader_image_zoomed(void) {return false;}
 static bool pending_flush(pending_progress_t *p) { test_saved_progress = p->value; p->dirty = false; p->progress_saved = true; return true; }
 static void reader_current_chapter(char *dst, size_t cap) { snprintf(dst, cap, "Ch%zu", s_chapter); }
 static void book_ticket_note_position(const char *p, const book_progress_t *v, const char *c, bool s) { (void)p; (void)v; (void)c; (void)s; ++test_save_calls; }
@@ -531,36 +532,6 @@ static void xTaskNotifyGive(void *t){(void)t;}
 #define atomic_store_explicit(p,v,m) (*(p)=(v))
 #define UI_LOCK_WIDTH 684
 #define UI_LOCK_HEIGHT 1216
-#define UI_NAV_REFRESH_END 1088
-static int s_reader_slider = -1;
-static bool s_font_slider_repaint_pending, s_shelf_ring_drawn, s_shelf_ring_presented, s_shelf_ring_animated;
-static bool s_toc_jump_drag;
-static int s_presented_panel, s_reader_overlay_top, s_presented_overlay_top;
-static bool s_presented_clear, s_presented_fullscreen, s_category_menu, s_sort_menu;
-static bool s_presented_category, s_presented_sort;
-static int s_input_update;
-static struct { void *preview_bits; bool editing; EpdRect settle_area; } s_margin_drag;
-enum { READER_TOOL_SHEET_TOP=1072 };
-static bool ui_keyboard_update_pending(int *pending) {return *pending != 0;}
-static void ui_keyboard_present(void *hl,int *pending) {(void)hl;*pending=0;}
-static bool reader_overlay_opening(void) {return false;}
-static enum EpdDrawError present_reader_overlay(app_ctx_t *ctx,EpdRect area,bool opening) {
- (void)ctx;(void)area;(void)opening;return test_push_err;
-}
-enum { E0470_TURN_BTT, E0470_TURN_TTB };
-static enum EpdDrawError update_display_main_turn(void *h,EpdRect area,int dir) {
- return update_display_water_turn(h,area,dir);
-}
-static bool display_main_root_switch_active(void) {return false;}
-static bool reader_settings_panel(int panel) {return panel==READER_PANEL_FONT_SETTINGS || panel==READER_PANEL_MARGINS;}
-static const int *display_main_ui_waveform(void) {return &E0470_WAVEFORM;}
-static const int *display_settings_scroll_waveform(void) {return &E0470_WAVEFORM;}
-static const int *display_main_shelf_waveform(enum EpdDrawMode m) {(void)m;return &E0470_WAVEFORM;}
-static enum EpdDrawError update_display_ui_surface(void *h,EpdRect a) {(void)h;(void)a;return test_push_err;}
-static enum EpdDrawError update_display_ui_control(void *h,EpdRect a) {return update_display_ui_surface(h,a);}
-static enum EpdDrawError update_display_text_turn(void *h,EpdRect a,int d) {return update_display_water_turn(h,a,d);}
-static enum EpdDrawError update_display_pico_reader_gray(void *h,EpdRect a,bool clear) {(void)clear;return update_display_ui_surface(h,a);}
-static void app_home_note_book_opened(const char *path,size_t bytes,uint8_t progress) {(void)path;(void)bytes;(void)progress;}
 static void next_chapter_clear(void);
 '''
     unit += function('reader_progress', BOOK) + '\n'
@@ -570,7 +541,9 @@ static void next_chapter_clear(void);
     unit += function('kick_prep', BOOK) + '\n'
     unit += function('release_image_headroom', BOOK) + '\n'
     unit += function('load_chapter', BOOK) + '\n'
-    unit += function('present', BOOK) + '\n'
+    present = function('present', BOOK)
+    assert 'reader_chapter_presented(err);' in present
+    unit += function('reader_chapter_presented', BOOK) + '\n'
     unit += r'''
 static void reset_env(void) {
     next_chapter_clear();
@@ -640,13 +613,13 @@ int main(void) {
     assert(s_next_page == 0 && s_next_generation == s_layout_gen && s_next_ch.state == NEXT_CH_IDLE);
     // 模拟推屏失败后再存盘/退出：不得覆盖旧章进度！/ Failed display keeps prior chapter persisted across save/exit.
     test_push_err = EPD_DRAW_ERROR;
-    assert(present(&ctx, APP_REDRAW_AREA));
+    reader_chapter_presented(test_push_err);
     assert(s_chapter_display_pending);
     save_progress();
     assert(test_saved_progress.chapter == 0);
     // 推屏成功后门禁解除，允许确认新章进度。/ Successful display clears gate so progress can persist.
     test_push_err = EPD_DRAW_SUCCESS;
-    assert(present(&ctx, APP_REDRAW_AREA));
+    reader_chapter_presented(test_push_err);
     assert(!s_chapter_display_pending);
     save_progress();
     assert(test_saved_progress.chapter == 1 && test_saved_progress.byte_off == 0);

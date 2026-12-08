@@ -34,7 +34,7 @@ typedef int esp_err_t;
 #define ESP_FAIL -1
 #define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_NOT_FOUND 0x105
-#define ESP_ERR_INVALID_STATE 0x103\n#define ESP_ERR_INVALID_SIZE 0x104\n#define ESP_ERR_INVALID_RESPONSE 0x108
+#define ESP_ERR_INVALID_STATE 0x103\n#define ESP_ERR_INVALID_RESPONSE 0x108
 ''')
     (work / 'esp_log.h').write_text('''#pragma once
 static inline void title_test_log(const char *tag,const char *fmt,...){(void)tag;(void)fmt;}
@@ -153,11 +153,7 @@ static void status_font(const char *system, const char *reader) {
  record_coverage=false;
 }
 int main(int argc,char **argv){
- assert(argc==3&&ttf_get_antialias());status_font(argv[1],argv[2]);
-#ifdef KIIKO_TITLE_TEST_PICO
- ttf_font_set_reader_context(true);
-#endif
- const char *text="字体设置";unsigned widths[2];
+ assert(argc==3&&ttf_get_antialias());status_font(argv[1],argv[2]);const char *text="字体设置";unsigned widths[2];
  for(int face=0;face<2;++face){
   assert(ttf_font_open(argv[face+1])==ESP_OK&&ttf_font_ready()&&!ttf_font_is_builtin());
   assert(ttf_font_has_text(text)&&!ttf_font_has_text("\xf4\x8f\xbf\xbf"));
@@ -184,18 +180,12 @@ int main(int argc,char **argv){
   for(ui_scale=100;ui_scale<=200;ui_scale+=50){
    ui_text_set_system_scale(true);ttf_set_antialias(false);
    EpdRect box={30,30,190,80};memset(pixels,15,sizeof(pixels));painted=0;
-   int prior_slot=ttf_font_selected();
-   draw_reading_font_name(pixels,box,text);assert(painted&&!ttf_get_antialias()&&ttf_font_selected()==prior_slot);
+   draw_reading_font_name(pixels,box,text);assert(painted&&!ttf_get_antialias()&&ttf_font_selected()==0);
    uint8_t actual[sizeof(pixels)];memcpy(actual,pixels,sizeof(pixels));
    int px=ui_text_effective_px(27),above,below;char fitted[64];strcpy(fitted,text);
    while(ttf_text_width_px(px,fitted)>box.width){size_t n=strlen(fitted)-1;while(n&&((unsigned char)fitted[n]&0xc0)==0x80)--n;fitted[n]=0;}
    ttf_measure_line_px(px,fitted,&above,&below);ttf_set_antialias(true);memset(pixels,15,sizeof(pixels));
-#ifdef KIIKO_TITLE_TEST_PICO
-   const uint8_t background=ui_contrast_gray(READER_SHEET_MODULE_GRAY)>>4;
-#else
-   const uint8_t background=15;
-#endif
-   ttf_draw_text_px(pixels,box.x,box.y+box.height/2+(above-below)/2,px,fitted,EPD_DRAW_ALIGN_LEFT,0,background);
+   ttf_draw_text_px(pixels,box.x,box.y+box.height/2+(above-below)/2,px,fitted,EPD_DRAW_ALIGN_LEFT,0,15);
    assert(!memcmp(actual,pixels,sizeof(pixels))&&opens==initial_opens&&active_fd==1);
   }
   ui_scale=100;ui_text_set_system_scale(!face);
@@ -276,10 +266,7 @@ int main(int argc,char **argv){
     flags = ['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
              '-Wno-unused-variable', '-fsanitize=address,undefined', '-ffunction-sections', '-fdata-sections',
              '-I' + str(work), '-I' + str(ROOT / 'main/font'), '-I' + str(ROOT / 'main/ui'),
-             '-I' + str(ROOT / 'main'), '-I' + str(ROOT / 'main/book'),
-             '-DREADER_SHEET_MODULE_GRAY=0xe0', '-I' + str(ROOT / 'tools/ui_gesture_stubs')]
-    if 'void ttf_font_set_reader_context(' in (ROOT / 'main/font/ttf_font.c').read_text():
-        flags.append('-DKIIKO_TITLE_TEST_PICO=1')
+             '-I' + str(ROOT / 'main'), '-I' + str(ROOT / 'tools/ui_gesture_stubs')]
     subprocess.run(flags + ['-Dopen=title_test_open', '-Dclose=title_test_close', '-c',
                             str(ROOT / 'main/font/ttf_font.c'), '-o', str(work / 'ttf.o')], check=True)
     gc = '-Wl,-dead_strip' if os.uname().sysname == 'Darwin' else '-Wl,--gc-sections'

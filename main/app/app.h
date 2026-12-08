@@ -212,3 +212,12 @@ bool app_poll_main_navigation(app_ctx_t *ctx);
 
 // Background artwork yields to both a held finger and a complete short tap.
 bool app_touch_input_pending(app_ctx_t *ctx);
+
+#if !KIIKO_BOARD_METALIO47
+/// 标记现有机内计数待更新。/ Mark the current card counters stale.
+void app_files_counts_changed(void);
+/// 空闲时统计一小批目录项。/ Count a small batch of directory entries when idle.
+void app_files_counts_poll(app_ctx_t *ctx);
+/// 挂载状态或场景切换前归还统计游标。/ Release count cursors before media or page transitions.
+void app_files_counts_pause(void);
+#endif

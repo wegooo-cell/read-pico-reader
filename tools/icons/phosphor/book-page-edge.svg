@@ -1,5 +1,6 @@
-<!-- Adapted from Phosphor Icons' book-fill.svg (MIT). See licenses/Phosphor-MIT.txt. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M21.75 3.1a.75.75 0 0 1 .75.75V21.5a.75.75 0 0 1-.75.75H5.8a3.3 3.3 0 0 1-3.3-3.3V5.5a3.55 3.55 0 0 1 3.55-3.55H19a.55.55 0 0 1 .55.55v13.75a.7.7 0 0 1-.7.7H5.8a1.8 1.8 0 0 0 0 3.6H21V3.85a.75.75 0 0 1 .75-.75Z"/>
-  <path d="M6.1 18h11.3a.75.75 0 0 1 0 1.5H6.1a.75.75 0 0 1 0-1.5Z"/>
+<!-- Book outline adapted from Phosphor Icons (MIT). See licenses/Phosphor-MIT.txt. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+     stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20 2.8H6.5a2.6 2.6 0 0 0 0 5.2H20v13.2H6.5a2.6 2.6 0 0 1-2.6-2.6V5.4"/>
+  <path d="M6.9 5.4h12.4"/>
 </svg>

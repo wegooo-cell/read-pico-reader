@@ -71,6 +71,12 @@ typedef enum {
 } display_main_switch_t;
 display_main_switch_t display_main_root_switch_set(display_main_switch_t transition);
 bool display_main_root_switch_active(void);
+// Canvas drawing is kept in logical day shades. Lock artwork can opt out for its presentation.
+#define PICO_UI_RECT_LIMIT 16
+bool display_night_active(void);
+bool display_preserve_artwork(bool preserve);
+void display_copy_visible_canvas(EpdiyHighlevelState *hl);
+
 void display_main_transition_clean_next(void);
 enum EpdDrawError update_display_clean_page(EpdiyHighlevelState *hl);
 enum EpdDrawError update_display_clean_main_turn(EpdiyHighlevelState *hl, EpdRect area, e0470_turn_dir_t dir);
@@ -132,7 +138,6 @@ enum EpdDrawError update_display_full(EpdiyHighlevelState* hl);
 /// / DC recovery: blind full-screen rounds with a negative bias to offset charge accumulated by
 /// one-sided white pushes, then a full GC16 redraw of the current page.
 enum EpdDrawError display_dc_recover(EpdiyHighlevelState* hl);
-enum EpdDrawError display_dc_recover_light(EpdiyHighlevelState* hl);
 enum EpdDrawError display_dc_recover_light(EpdiyHighlevelState* hl);
 /// DC 平衡反向：净正偏置，抵消反向累积的电荷；一次反向为正向的 1/3。
 /// Reverse DC balance: a net positive bias to cancel charge accumulated the other way; one run is a third of a forward run.
@@ -214,11 +219,14 @@ int display_pclk_mhz(void);
 void guard_draw_result(EpdiyHighlevelState* hl, enum EpdDrawError result);
 
 #if !KIIKO_BOARD_METALIO47
-void display_set_rail_hold(bool held);
 enum EpdDrawError update_display_ui_surface(EpdiyHighlevelState *hl, EpdRect area);
 enum EpdDrawError update_display_ui_control(EpdiyHighlevelState *hl, EpdRect area);
+enum EpdDrawError update_display_ui_rects(EpdiyHighlevelState *hl, const EpdRect *areas,
+                                         unsigned count, bool fast);
 enum EpdDrawError update_display_nav_feedback(EpdiyHighlevelState *hl, EpdRect area);
 /// PICO 阅读分区独立提交，防止对齐跨过正文和信息栏的边界。/ Present Pico reader regions without aligning into neighboring chrome.
+enum EpdDrawError update_display_reader_body(EpdiyHighlevelState *hl, EpdRect body,
+    e0470_turn_dir_t dir, bool ripple);
 enum EpdDrawError update_display_pico_reader_gray(EpdiyHighlevelState *hl, EpdRect area, bool clean);
 
 enum EpdDrawError update_display_reader_area(EpdiyHighlevelState *hl,

@@ -18,6 +18,12 @@
 #define BOOK_STORE_FLASH_FILE_MAX (1024U * 1024U)
 #define BOOK_STORE_PATH_MAX 288
 #define BOOK_STORE_ROOT_MAX 3
+#if KIIKO_PICO_RESCUE_LAYOUT
+#define BOOK_STORE_FONT_LABEL "font"
+#define BOOK_STORE_FONT_SUBTYPE 0x40u
+#define BOOK_STORE_FONT_ADDRESS 0x900000u
+#define BOOK_STORE_FONT_SIZE 0x700000u
+#endif
 
 typedef struct {
     /// 书目录绝对路径。/ Absolute book directory path.
@@ -48,8 +54,12 @@ uint64_t book_store_free_bytes(const book_store_root_t* root);
 bool book_store_flash_ready(void);
 /// TF卡已挂载；不探测、不重挂、不格式化。/ Inspect the mounted TF snapshot without probing,remounting or formatting.
 bool book_store_card_ready(void);
-/// 挂载用于书籍和阅读历史的内置文件系统。/ Mount internal storage for books and reading history.
+/// 按需挂载机内文件系统，失败后受重试间隔限制。/ Mount internal storage with a retry interval after failure.
 esp_err_t book_store_prepare_flash(void);
+#if KIIKO_PICO_RESCUE_LAYOUT
+/// 存储维护主动检查或重建后立即重挂字体区。/ Retry the font mount immediately during maintenance.
+esp_err_t book_store_retry_flash(void);
+#endif
 /// 删除已挂载根（书目录、TF 卡或内置 storage）内的普通 TXT/EPUB 书籍，然后清对应进度及 last。
 /// Delete a regular TXT/EPUB book under a mounted root — a book directory, the SD card or internal
 /// storage — then forget its progress and last path. Nested paths are accepted because the shelf

@@ -142,6 +142,9 @@ static int s_tracking_px;
 static unsigned s_first_line_indent_em = 2;
 static int s_first_line_indent_adjust_px;
 static unsigned s_reading_line;
+#if !KIIKO_BOARD_METALIO47
+enum { READING_LINE_TAIL = 6 };
+#endif
 static bool s_reading_line_full;
 static int s_reading_line_offset;
 static bool s_images_visible = true;
@@ -762,6 +765,21 @@ static int block_line_px(const blk_t *block, bool heading) {
     return s_px + (heading ? 8 : 0);
 }
 
+#if !KIIKO_BOARD_METALIO47
+static int horizontal_guide_tail_room(int ink_height, int pitch) {
+    const int room = (pitch - ink_height - 1) / 2 + 2;
+    return room > READING_LINE_TAIL ? room : READING_LINE_TAIL;
+}
+
+static int horizontal_guide_stretch(int slack, unsigned gaps, int ink_height) {
+    slack -= horizontal_guide_tail_room(ink_height, line_height_for(s_px));
+    if (slack <= 0) return slack;
+    // 页尾也保留半份均摊增加的行距。/ Reserve half a share of the distributed leading below the last row.
+    const int64_t shares = 2 * (int64_t)gaps;
+    return (int)(slack * shares / (shares + 1));
+}
+#endif
+
 // 最后一行只要求字形格及阅读线完整可见，不为行后的空行距占位。
 // The final row reserves its glyph cell and guide, without unused leading after it.
 static int line_fit_height(int px,int pitch) {
@@ -773,6 +791,8 @@ static int line_fit_height(int px,int pitch) {
         int guide=px+(pitch-px)/2+s_reading_line_offset+2;
         if(guide>height)height=guide;
     }
+#else
+    if (s_reading_line) height += horizontal_guide_tail_room(px, pitch);
 #endif
     return height;
 }
@@ -808,6 +828,8 @@ static int line_page_height(int px,int pitch,size_t off,int64_t top,int height_l
             int guide=px+(pitch-px)/2+s_reading_line_offset+2;
             if(guide>actual)actual=guide;
         }
+#else
+        if (s_reading_line) actual = baseline + below + horizontal_guide_tail_room(above + below, pitch);
 #endif
         if(actual>0&&actual<height)height=actual;
     }
@@ -827,7 +849,10 @@ static void finish_balanced_page(bool full) {
         spacing->gaps = s_doc->page_rows - 1;
         spacing->ink_pending = true;
 #else
-        const int stretch = s_rect.height - (s_doc->last_ink_bottom - s_doc->first_ink_top);
+        int stretch = s_rect.height - (s_doc->last_ink_bottom - s_doc->first_ink_top);
+#if !KIIKO_BOARD_METALIO47
+        if (s_reading_line) stretch = horizontal_guide_stretch(stretch, s_doc->page_rows - 1, s_px);
+#endif
         if (stretch >= 0)
             *spacing = (layout_page_spacing_t){-s_doc->first_ink_top, stretch, s_doc->page_rows - 1};
 #endif
@@ -1254,11 +1279,15 @@ static void resolve_page_ink(layout_page_spacing_t *spacing) {
     // 只在使用该页时测首末行字形；分页断点已经确定。/ Measure first and last ink only when this page is used.
     int first_top = 0;
     int last_bottom = spacing->stretch;
+    int last_top = last_bottom - s_px;
     const int old_stroke = ttf_layout_measure_stroke(s_doc->ink_stroke);
     measure_ink_row(spacing->first, &first_top, NULL);
-    measure_ink_row(spacing->last, NULL, &last_bottom);
+    measure_ink_row(spacing->last, &last_top, &last_bottom);
     ttf_layout_measure_stroke(old_stroke);
-    const int stretch = s_rect.height - (last_bottom - first_top);
+    int stretch = s_rect.height - (last_bottom - first_top);
+#if !KIIKO_BOARD_METALIO47
+    if (s_reading_line) stretch = horizontal_guide_stretch(stretch, spacing->gaps, last_bottom - last_top);
+#endif
     spacing->ink_pending = false;
     if (stretch < 0) {
         spacing->gaps = 0;
@@ -1301,6 +1330,16 @@ static size_t after_volume(size_t off) {
 
 
 /* ---- 竖排 / Vertical setting ---- */
+
+static int vertical_column_fit_width(int px, int pitch) {
+#if !KIIKO_BOARD_METALIO47
+    const int inset = (pitch - px) / 2;
+    if (s_reading_line && inset < 2) return pitch + 2 - inset;
+#else
+    (void)px;
+#endif
+    return pitch;
+}
 
 // 竖排分页：整页自右向左铺列，列内自上而下；插图独占一页，前后各断一次。
 // 每字是正立、抬到字格右上角还是转 90°，由字体引擎的竖排绘制统一决定。
@@ -1371,7 +1410,8 @@ static int layout_step_vertical(size_t *off_io, size_t *checked, int64_t *used_i
     int pitch = line_height_for(px);
     if (pitch > s_rect.width) return -1;
     int leading = line_leading(block, margin_before, used, s_rect.width - pitch);
-    if (used + leading + pitch > s_rect.width) {
+    const int fit = vertical_column_fit_width(px, pitch);
+    if (used + leading + (fit <= s_rect.width ? fit : pitch) > s_rect.width) {
         if (!append_page(off, false)) return -1;
         *off_io = off;
         *used_io = 0;
@@ -1733,32 +1773,71 @@ static bool line_has_ink(const char* line) {
 }
 
 #if !KIIKO_BOARD_METALIO47
-// Put guides between adjacent text bands. Images and section headings break adjacency.
-static void draw_guide_between(uint8_t *fb, EpdRect body, EpdRect previous, EpdRect current, bool vertical) {
-    enum { thickness = 2 };
-    if (previous.width <= 0 || previous.height <= 0 || current.width <= 0 || current.height <= 0) return;
-    const int start = vertical ? current.x + current.width : previous.y + previous.height;
-    const int end = vertical ? previous.x : current.y;
-    if (end - start < thickness) return;
-    const int center = start + (end - start - thickness) / 2;
+// 按实际字形留白画线，窄缝只画一个像素。/ Fit the guide to the ink gap, using one pixel in narrow gaps.
+static void draw_guide_gap(uint8_t *fb, EpdRect body, EpdRect band, int start, int end, bool vertical) {
     const int row_start = vertical ? body.x : body.y;
     const int row_end = row_start + (vertical ? body.width : body.height);
-    if (center < row_start || center > row_end - thickness) return;
+    if (start < row_start) start = row_start;
+    if (end > row_end) end = row_end;
+    if (end <= start) return;
+    const int thickness = end - start > 1 ? 2 : 1;
+    const int center = start + (end - start - thickness + 1) / 2;
 
     const int edge = vertical ? body.y : body.x;
     const int bound = edge + (vertical ? body.height : body.width);
-    const int ink_start = s_reading_line_full ? edge : (vertical ? previous.y : previous.x);
-    const int ink_end = s_reading_line_full ? bound : ink_start + (vertical ? previous.height : previous.width);
+    int ink_start = s_reading_line_full ? edge : (vertical ? band.y : band.x);
+    int ink_end = s_reading_line_full ? bound : ink_start + (vertical ? band.height : band.width);
+    if (ink_start < edge) ink_start = edge;
+    if (ink_end > bound) ink_end = bound;
+    if (ink_end <= ink_start) return;
     const int dash = s_reading_line == 1 ? 19 : 2;
     const int period = s_reading_line == 1 ? 31 : 13;
-    for (int pos = edge; pos < bound; pos += period) {
+    bool drew = false;
+    for (int pos = edge; pos < ink_end; pos += period) {
         const int first = pos < ink_start ? ink_start : pos;
-        int last = pos + dash;
-        if (last > ink_end) last = ink_end;
-        if (last > bound) last = bound;
-        if (last > first) epd_fill_rect(vertical ? (EpdRect){center, first, thickness, last - first}
-                                                 : (EpdRect){first, center, last - first, thickness}, 0x50, fb);
+        const int last = pos + dash < ink_end ? pos + dash : ink_end;
+        if (last <= first) continue;
+        epd_fill_rect(vertical ? (EpdRect){center, first, thickness, last - first}
+                               : (EpdRect){first, center, last - first, thickness}, 0x50, fb);
+        drew = true;
     }
+    if (!drew) {
+        const int length = ink_end - ink_start < dash ? ink_end - ink_start : dash;
+        epd_fill_rect(vertical ? (EpdRect){center, ink_start, thickness, length}
+                               : (EpdRect){ink_start, center, length, thickness}, 0x50, fb);
+    }
+}
+
+static void draw_guide_between(uint8_t *fb, EpdRect body, EpdRect previous, EpdRect current,
+                               bool vertical, int paragraph_space) {
+    if (previous.width <= 0 || previous.height <= 0 || current.width <= 0 || current.height <= 0) return;
+    const int start = vertical ? current.x + current.width : previous.y + previous.height;
+    int end = vertical ? previous.x : current.y;
+    if (paragraph_space > 0 && end > start) {
+        // 段前后附加留白放在线下，紧排也保留实际可用的画线空间。
+        // Keep extra paragraph space below the guide, with room for the stroke in tight layouts.
+        const int minimum = end - start < 2 ? end : start + 2;
+        end -= paragraph_space;
+        if (end < minimum) end = minimum;
+    }
+    draw_guide_gap(fb, body, previous, start, end, vertical);
+}
+
+static void draw_vertical_guide_tail(uint8_t *fb, EpdRect body, EpdRect band, int pitch) {
+    if (!s_reading_line || band.width <= 0 || band.height <= 0) return;
+    const int blank = pitch - band.width;
+    const int gap = blank > READING_LINE_TAIL ? blank : READING_LINE_TAIL;
+    draw_guide_gap(fb, body, band, band.x - gap, band.x, true);
+}
+
+static void draw_horizontal_guide_tail(uint8_t *fb, EpdRect body, EpdRect band, int pitch) {
+    if (!s_reading_line || band.width <= 0 || band.height <= 0) return;
+    const int floor = band.y + band.height;
+    int end = floor + horizontal_guide_tail_room(band.height, pitch);
+    const int page_end = body.y + body.height;
+    if (end > page_end) end = page_end;
+    const int start = end - floor > 2 ? end - 2 : floor;
+    draw_guide_gap(fb, body, band, start, end, false);
 }
 
 static EpdRect prior_guide_band(void) {
@@ -1829,7 +1908,7 @@ static void draw_vertical_column(uint8_t* fb, EpdRect rect, int left, int pitch,
     EpdRect band = {0};
     if (s_reading_line && line_has_ink(s_line)) {
         band = (EpdRect){cell, y, px, ttf_vertical_text_height_px(px, s_line, s_tracking_px + extra)};
-        draw_guide_between(fb, rect, *previous_band, band, true);
+        draw_guide_between(fb, rect, *previous_band, band, true, 0);
     }
     *previous_band = band;
 #endif
@@ -1859,6 +1938,8 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
     EpdRect previous_band = {0};
 #if !KIIKO_BOARD_METALIO47
     previous_band = prior_guide_band();
+    int tail_pitch = s_idle_draw ? s_idle_draw->last_guide_pitch : 0;
+    EpdRect tail_band = s_idle_draw ? s_idle_draw->last_guide_band : (EpdRect){0};
 #endif
     while (off < end) {
         size_t visible = skip_reader_spacing(skip_image_spacing(off));
@@ -1867,6 +1948,9 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
         int extent = heading_extent(image_block, off, rect);
         if (extent) {
             previous_band = (EpdRect){0};
+#if !KIIKO_BOARD_METALIO47
+            tail_band = (EpdRect){0};
+#endif
             draw_flow_heading(fb, rect, (int)used, extent, image_block);
             used += extent;
             off = image_block->volume_start ? end : skip_reader_spacing(heading_end(image_block));
@@ -1874,12 +1958,17 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
             s_idle_draw->offset=off;s_idle_draw->used=used;s_idle_draw->image_at=img_at;
 #if !KIIKO_BOARD_METALIO47
             s_idle_draw->previous_guide_band = previous_band;
+            s_idle_draw->last_guide_band = tail_band;
+            s_idle_draw->last_guide_pitch = tail_pitch;
 #endif
             s_idle_draw->started=true;s_idle_draw->complete=off>=end;
             return;
         }
         if (image_block && image_block->image >= 0 && off == image_block->offset) {
             previous_band = (EpdRect){0};
+#if !KIIKO_BOARD_METALIO47
+            tail_band = (EpdRect){0};
+#endif
             // 插图独占一页，位置由调用方按整页图绘制；记录只用于识别这一页。
             // The illustration owns its page and the caller draws it whole; the record only marks
             // the page.
@@ -1898,7 +1987,8 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
                        &run_height, &indent, &align, &margin_before, &margin_after)) { if(s_idle_draw)s_idle_draw->failed=true; return; }
         int pitch = line_height_for(px);
         int leading = line_leading(image_block,margin_before,used,rect.width-pitch);
-        if (used + leading + pitch > rect.width) return;
+        const int fit = vertical_column_fit_width(px, pitch);
+        if (used + leading + (fit <= rect.width ? fit : pitch) > rect.width) break;
         used += leading;
         if (s_line[0]) {
             const blk_t* block = block_at(off);
@@ -1912,6 +2002,12 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
                                  (!final_column || run_height > rect.height - lead - indent), &previous_band);
             if (saved_weight) ttf_set_weight(saved_weight);
         } else previous_band = (EpdRect){0};
+#if !KIIKO_BOARD_METALIO47
+        if (previous_band.width > 0 && previous_band.height > 0) {
+            tail_band = previous_band;
+            tail_pitch = pitch;
+        }
+#endif
         used += pitch;
         if (paragraph_end) used += gap_for(pitch, heading, px) + margin_after;
         off = next;
@@ -1919,11 +2015,16 @@ static void draw_vertical_page(uint8_t* fb, size_t page, EpdRect rect) {
             s_idle_draw->offset=off;s_idle_draw->used=used;s_idle_draw->image_at=img_at;
 #if !KIIKO_BOARD_METALIO47
             s_idle_draw->previous_guide_band = previous_band;
+            s_idle_draw->last_guide_band = tail_band;
+            s_idle_draw->last_guide_pitch = tail_pitch;
 #endif
             s_idle_draw->started=true;s_idle_draw->complete=false;
             return;
         }
     }
+#if !KIIKO_BOARD_METALIO47
+    draw_vertical_guide_tail(fb, rect, tail_band, tail_pitch);
+#endif
 }
 
 // 构造带行内注号图标的行：按占位符切段绘字，图标位置留给 app 覆盖绘制。
@@ -1981,6 +2082,9 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     // the caller draws that image, so return. With records the image flowed into the page and the
     // text lays out alongside it.
     if (book_layout_page_image(page) >= 0 && book_layout_page_image_count(page) == 0) return;
+#if !KIIKO_BOARD_METALIO47
+    const EpdRect guide_body = rect;
+#endif
     rect.height = book_layout_page_content_height(page);
     rect.y += book_layout_page_top_padding(page);
     if (s_vertical) { draw_vertical_page(fb, page, rect); return; }
@@ -1998,7 +2102,9 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
         row = s_idle_draw->text_rows;
     }
 #if !KIIKO_BOARD_METALIO47
-    EpdRect previous_band = prior_guide_band();
+    int tail_pitch = s_idle_draw ? s_idle_draw->last_guide_pitch : 0;
+    int tail_paragraph_space = s_idle_draw ? s_idle_draw->last_guide_paragraph_space : 0;
+    EpdRect tail_band = s_idle_draw ? s_idle_draw->last_guide_band : (EpdRect){0};
 #endif
     while (off < end) {
         size_t visible = skip_reader_spacing(skip_image_spacing(off));
@@ -2007,7 +2113,7 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
         int extent = heading_extent(image_block, off, rect);
         if (extent) {
 #if !KIIKO_BOARD_METALIO47
-            previous_band = (EpdRect){0};
+            tail_band = (EpdRect){0};
 #endif
             draw_flow_heading(fb, rect, (int)used, extent, image_block);
             used += extent;
@@ -2015,14 +2121,14 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             if (!s_idle_draw) continue;
             s_idle_draw->offset=off;s_idle_draw->used=used;s_idle_draw->image_at=img_at;
 #if !KIIKO_BOARD_METALIO47
-            s_idle_draw->previous_guide_band = previous_band;
+            s_idle_draw->last_guide_band = tail_band;
 #endif
             s_idle_draw->started=true;s_idle_draw->complete=off>=end;
             return;
         }
         if (image_block && image_block->image >= 0 && off == image_block->offset) {
 #if !KIIKO_BOARD_METALIO47
-            previous_band = (EpdRect){0};
+            tail_band = (EpdRect){0};
 #endif
             while (img_at < img_end && s_images[img_at].image != image_block->image) ++img_at;
             if (img_at < img_end) {
@@ -2041,8 +2147,9 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
                        &line_width, &indent, &align, &margin_before, &margin_after)) { if(s_idle_draw)s_idle_draw->failed=true; return; }
         int line_height = line_height_for(line_px);
         int leading = line_leading(image_block,margin_before,used,rect.height-line_height);
-        if (used + leading + line_page_height(line_px,line_height,off,used+leading,rect.height) > rect.height) return;
+        if (used + leading + line_page_height(line_px,line_height,off,used+leading,rect.height) > rect.height) break;
         used += leading;
+        const int paragraph_space = paragraph_end ? gap_for(line_height, heading, line_px) + margin_after : 0;
 #if !KIIKO_BOARD_METALIO47
         EpdRect band = {0};
 #endif
@@ -2055,7 +2162,8 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // The baseline is shared by the whole line, so take it from the span the line
             // starts in and keep the line from floating.
             slot_select_for(off);
-            int row_y = rect.y + (int)used + distributed_leading(page, row++);
+            const int row_leading = distributed_leading(page, row++);
+            int row_y = rect.y + (int)used + row_leading;
             int baseline = row_y + ttf_ascender_px(line_px);
             const blk_t *line_block = block_at(off);
             bool final_line = paragraph_end || next >= s_len ||
@@ -2112,7 +2220,12 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
                 band = above + below > 0
                     ? (EpdRect){x, baseline - above, line_extent, above + below}
                     : (EpdRect){x, row_y, line_extent, line_px};
-                draw_guide_between(fb, rect, previous_band, band, false);
+                draw_guide_between(fb, guide_body, tail_band, band, false, tail_paragraph_space + leading);
+                if (band.width > 0 && band.height > 0) {
+                    tail_band = band;
+                    tail_pitch = line_height + distributed_leading(page, row) - row_leading;
+                    tail_paragraph_space = paragraph_space;
+                }
             }
 #endif
             // 画完把游标还回去：页面其它文字、界面和状态栏都按系统字体走。
@@ -2123,21 +2236,28 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             if (saved_weight) ttf_set_weight(saved_weight);
         }
 #if !KIIKO_BOARD_METALIO47
-        previous_band = band;
+        if (band.width <= 0 || band.height <= 0) {
+            draw_horizontal_guide_tail(fb, guide_body, tail_band, tail_pitch);
+            tail_band = (EpdRect){0};
+        }
 #endif
-        used += line_height;
-        if (paragraph_end) used += gap_for(line_height, heading, line_px) + margin_after;
+        used += line_height + paragraph_space;
         off = next;
         if (s_idle_draw && off < end) {
             s_idle_draw->offset=off;s_idle_draw->used=used;s_idle_draw->image_at=img_at;
             s_idle_draw->text_rows = row;
 #if !KIIKO_BOARD_METALIO47
-            s_idle_draw->previous_guide_band = previous_band;
+            s_idle_draw->last_guide_band = tail_band;
+            s_idle_draw->last_guide_pitch = tail_pitch;
+            s_idle_draw->last_guide_paragraph_space = tail_paragraph_space;
 #endif
             s_idle_draw->started=true;s_idle_draw->complete=false;
             return;
         }
     }
+#if !KIIKO_BOARD_METALIO47
+    draw_horizontal_guide_tail(fb, guide_body, tail_band, tail_pitch);
+#endif
 }
 
 int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect rect,int px,book_layout_draw_cursor_t *cursor) {

@@ -24,5 +24,6 @@ bool book_ticket_recent_days(uint32_t seconds[30]);
 bool book_ticket_month_days(int year, int month, uint32_t seconds[31]);
 bool book_ticket_draw(uint8_t *fb, bool reader_background);
 #if !KIIKO_BOARD_METALIO47
+void book_ticket_draw_preview_background(uint8_t *fb);
 bool book_ticket_draw_preview(uint8_t *fb, bool reader_style);
 #endif

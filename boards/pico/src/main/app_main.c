@@ -102,7 +102,9 @@ static bool prepare_startup_frame(EpdiyHighlevelState *hl,uint8_t *framebuffer,b
         ui_lock_fallback_draw(framebuffer);
         update_display_from_white(hl);
     } else {
-        ui_boot_progress_show(hl, animate);
+        const char *label = app_setup_english() ? "Starting up" : "正在启动";
+        if (ttf_font_open_builtin() != ESP_OK) label = NULL;
+        ui_boot_progress_show(hl, animate, label);
     }
     return false;
 }

@@ -26,6 +26,7 @@
 #include "app_content_open.h"
 #include "display_main_waveform.h"
 #include "ui_boot_progress.h"
+#include "ui_keyboard.h"
 #endif
 
 extern const app_desc_t app_transfer,app_onboarding;
@@ -65,6 +66,9 @@ static void button(uint8_t *fb,EpdRect r,const char *text,bool active){
 static bool no(app_ctx_t *ctx);
 static void transfer_draw(app_ctx_t *ctx,uint8_t *fb){
     app_transfer.render(ctx,fb);
+#if !KIIKO_BOARD_METALIO47
+    if(ui_keyboard_visible())return;
+#endif
     ui_fill_rect_fast((EpdRect){0,1088,684,128},UI_GRAY_WHITE,fb);
     ui_text_box(fb,skip_rect(),24,label("返回","Back"),EPD_DRAW_ALIGN_CENTER,false);
 }
@@ -92,7 +96,11 @@ static app_redraw_t transfer_tick(app_ctx_t *ctx){
 }
 static app_redraw_t transfer_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev){
     app_redraw_t redraw=APP_REDRAW_NONE;
-    if(ev->y0>=1088){
+    bool setup_footer=ev->y0>=1088;
+#if !KIIKO_BOARD_METALIO47
+    setup_footer=setup_footer&&!ui_keyboard_visible();
+#endif
+    if(setup_footer){
         if(ev->type==UI_GESTURE_TAP&&ui_rect_hit(skip_rect(),ev->x0,ev->y0))
             redraw=app_transfer.on_key?app_transfer.on_key(ctx,0):APP_REDRAW_NONE;
     }else redraw=app_transfer.on_gesture?app_transfer.on_gesture(ctx,ev):APP_REDRAW_NONE;
@@ -220,14 +228,14 @@ static app_redraw_t finish(app_ctx_t *ctx,bool skip){
     }
     if(app_setup_finish()!=ESP_OK){snprintf(s_notice,sizeof(s_notice),"%s",label("配置保存失败，请重试","Could not save setup. Try again"));return APP_REDRAW_PAGE;}
 #if !KIIKO_BOARD_METALIO47
-    ui_loading_centered_start_labeled(ctx->hl, label("加载字体", "Loading fonts"));
+    ui_loading_centered_start_labeled(ctx->hl, label("正在加载字体", "Loading fonts"));
     app_font_activate_system();
     ui_text_set_system_scale(true);
     ttf_measure_line_px(ui_text_effective_px(22), label("继续阅读最近阅读书架传输设置", "Continue Recent Library Transfer Settings"),
                         NULL, NULL);
     ui_loading_centered_finish_labeled(ctx->hl);
 
-    ui_loading_centered_start_labeled(ctx->hl, label("加载封面", "Loading covers"));
+    ui_loading_centered_start_labeled(ctx->hl, label("正在加载封面", "Loading covers"));
     app_book_shelf_prefetch_after_setup(ctx);
     ui_loading_centered_finish_labeled(ctx->hl);
 #endif
@@ -276,8 +284,8 @@ static void draw(app_ctx_t *ctx,uint8_t *fb){
 #if KIIKO_BOARD_METALIO47
         const char *font_status = label("点此选择本地字体","Tap to choose a local font");
 #else
-        const char *font_status = s_font_path[0] ? label("已保存到机身","Saved internally") :
-            label("选择并转换字体","Choose a font to convert");
+        const char *font_status = s_font_path[0] ? label("基础界面字已保存","Basic interface glyphs saved") :
+            label("选择字体，仅转换基础界面字","Choose a font for interface labels");
 #endif
         ui_text_box(fb,(EpdRect){76,486,382,30},19,font_status,EPD_DRAW_ALIGN_LEFT,false);
         if(s_font_count)ui_draw_icon(fb,594,459,25,UI_ICON_CHEVRON_RIGHT,0x30);

@@ -37,6 +37,18 @@ ui = ui.replace('else assert(background==0xe0);', 'else assert(background==0xe0|
 ui = ui.replace('int ui_text_effective_px(int px){return px;}', 'static int test_scale=100;int ui_text_effective_px(int px){return px*test_scale/100;}')
 
 HARNESS = r'''
+// Navigation controls are covered by test_book_toc.py. This fixture exercises TOC volume rows.
+void ui_nav_draw_page_keys(uint8_t *fb,int page,int pages){(void)fb;(void)page;(void)pages;}
+int ui_nav_page_key_hit(uint16_t x,uint16_t y){return x==342&&y==1191?UI_KEY_2:-1;}
+int ui_nav_page_key_step(int key,int page,int pages){(void)key;(void)pages;return page;}
+EpdRect ui_number_pager_area(int center,int top){return (EpdRect){center,top,0,0};}
+int ui_number_pager_hit(EpdRect area,int x,int y,int page,int pages){
+ (void)area;(void)x;(void)y;(void)page;(void)pages;return -1;
+}
+void ui_number_pager_draw_with_fill(uint8_t *fb,EpdRect area,int page,int pages,uint8_t inactive){
+ (void)fb;(void)area;(void)page;(void)pages;(void)inactive;
+}
+
 static void check_groups(const char *path,const char *expected){
  assert(book_open(path)==ESP_OK);
  FILE *f=fopen(expected,"rb");assert(f);unsigned count=word(f);
@@ -92,7 +104,11 @@ static void check_groups(const char *path,const char *expected){
   }
   assert(visible_target(count,book_navigation_count())==-1);
   assert(book_toc_hit(600,1130,page,book_navigation_count())==BOOK_TOC_SELECT_VOLUME);
+#if KIIKO_BOARD_METALIO47
   assert(book_toc_hit(58,110,page,book_navigation_count())==BOOK_TOC_BACK);
+#else
+  assert(book_toc_hit(342,1191,page,book_navigation_count())==BOOK_TOC_BACK);
+#endif
   assert(book_toc_picker_close(&page)&&page==saved&&s_open_volume==count-1);
   assert(!book_toc_picker_close(&page));
   assert(book_toc_picker_toggle(&page));

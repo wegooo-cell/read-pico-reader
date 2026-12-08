@@ -439,6 +439,55 @@ static bool main_before_update(EpdiyHighlevelState* hl, enum EpdDrawError* resul
     return false;
 }
 
+static bool s_preserve_artwork;
+
+bool display_night_active(void) {
+    return !s_preserve_artwork && app_settings_night_mode();
+}
+
+bool display_preserve_artwork(bool preserve) {
+    const bool previous = s_preserve_artwork;
+    s_preserve_artwork = preserve;
+    return previous;
+}
+
+static size_t canvas_bytes(void) {
+    return (size_t)epd_width() / 2 * epd_height();
+}
+
+static void invert_canvas(uint8_t *frame) {
+    const size_t length = canvas_bytes();
+    for (size_t i = 0; i < length; ++i) frame[i] ^= 0xff;
+}
+
+void display_copy_visible_canvas(EpdiyHighlevelState *hl) {
+    memcpy(hl->front_fb, hl->back_fb, canvas_bytes());
+    if (display_night_active()) invert_canvas(hl->front_fb);
+}
+
+static enum EpdDrawError present_night(EpdiyHighlevelState *hl, const EpdRect *area, bool clean) {
+    display_main_transition_cancel();
+    const EpdWaveform *wave = &E0470_FULL_WAVEFORM;
+    const enum EpdDrawMode mode = clean ? MODE_GC16 : MODE_GL16;
+    epd_poweron();
+    use_scan_for(wave, mode);
+    epd_hl_waveform(hl, wave);
+
+    invert_canvas(hl->front_fb);
+    enum EpdDrawError result;
+    if (area) {
+        result = clean ? epd_hl_update_area_full_exact(hl, mode, 25, *area)
+                       : epd_hl_update_area_diff_exact(hl, mode, 25, *area);
+    } else {
+        result = clean ? epd_hl_update_screen_full(hl, mode, 25)
+                       : epd_hl_update_screen(hl, mode, 25);
+    }
+    invert_canvas(hl->front_fb);
+    epd_hl_waveform(hl, &E0470_WAVEFORM);
+    rails_keepalive();
+    return result;
+}
+
 // 所有按 fb 刷屏的出口都经这里。GL16 必须全像素（白底补 1 帧靠它打到）。
 // 整页差分刷攒够 APP_UI_GC16_EVERY 次就把这一次升为全像素 GC16：区域、fb 都不变，只换模式，
 // 屏上内容仍由 fb 决定，不会丢；全像素是为了让未变化像素也过一遍 LUT，否则压不掉灰底。
@@ -453,6 +502,7 @@ static enum EpdDrawError hl_update(
     EpdiyHighlevelState* hl, const EpdWaveform* waveform, enum EpdDrawMode mode, bool full,
     const EpdRect* area, bool allow_gl16_diff
 ) {
+    if (display_night_active()) return present_night(hl, area, full || mode == MODE_GC16);
     // 已显示主页面的局部封面或滚动更新同样向内裁剪，防止32列对齐带出小横条。
     // Local cover or scroll updates on an already displayed main page use the same inward crop, excluding the marker after alignment.
     if (area && s_main_shelf_page && app_settings_main_fast_refresh()) {
@@ -528,6 +578,7 @@ static enum EpdDrawError update_display_mode_diff_unlocked(
 }
 
 static enum EpdDrawError update_display_fast_page_unlocked(EpdiyHighlevelState* hl) {
+    if (display_night_active()) return present_night(hl, NULL, false);
     enum EpdDrawError navigation;
     if (main_begin(hl, &navigation)) return navigation;
     enum EpdDrawError intercepted;
@@ -564,10 +615,13 @@ static enum EpdDrawError update_display_from_white_with_unlocked(
 ) {
     enum EpdDrawError intercepted;
     if (main_before_update(hl, &intercepted)) return intercepted;
+    const bool night = display_night_active();
+    if (night) invert_canvas(hl->front_fb);
     use_scan_for(waveform, mode);
     epd_poweron();
     epd_hl_waveform(hl, waveform);
     enum EpdDrawError result = epd_hl_update_screen_from_white(hl, mode, 25);
+    if (night) invert_canvas(hl->front_fb);
 
     epd_hl_waveform(hl, &E0470_WAVEFORM);
     s_page_refreshes = 0;
@@ -610,6 +664,7 @@ static enum EpdDrawError update_display_area_diff_with_unlocked(EpdiyHighlevelSt
 static enum EpdDrawError update_display_area_full_with_unlocked(EpdiyHighlevelState*, const EpdWaveform*, enum EpdDrawMode, EpdRect);
 
 static enum EpdDrawError update_display_image_gray_unlocked(EpdiyHighlevelState* hl) {
+    if (display_night_active()) return present_night(hl, NULL, true);
     enum EpdDrawError intercepted;
     if (main_before_update(hl, &intercepted)) return intercepted;
     // 图片保留十六级原始灰阶；白底和完整 48 相波形稳定呈现层次。
@@ -688,8 +743,11 @@ static enum EpdDrawError update_display_reader_turn_unlocked(EpdiyHighlevelState
     epd_poweron();
     // 通用GL16连相同灰边也会重新压黑；文字序列保持等灰并提前少量回浅，直接用于条带LUT。
     // Generic GL16 re-drives even equal gray edges; text phases hold them and advance a few settling pulses in the band LUT.
+    const bool night = display_night_active();
+    if (night) invert_canvas(hl->front_fb);
     enum EpdDrawError result = e0470_page_turn_with_waveform_compact(hl, area, dir,
         waveform, bands);
+    if (night) invert_canvas(hl->front_fb);
     use_scan_for(&E0470_WAVEFORM, MODE_GL16);
     rails_keepalive();
     if (result == EPD_DRAW_SUCCESS) return result;
@@ -706,7 +764,9 @@ static enum EpdDrawError update_display_reader_turn_unlocked(EpdiyHighlevelState
     }
     use_scan_for(&E0470_WAVEFORM, MODE_GC16);
     epd_clear();
+    if (night) invert_canvas(hl->front_fb);
     enum EpdDrawError recovered = epd_hl_update_screen_from_white(hl, MODE_GC16, 25);
+    if (night) invert_canvas(hl->front_fb);
 
     s_page_refreshes = 0;
     rails_keepalive();
@@ -1025,6 +1085,7 @@ enum EpdDrawError update_display_reader_area(EpdiyHighlevelState *hl,
     bool held = pico_online_display_begin();
     enum EpdDrawError result;
     if (display_needs_full()) result = update_display_full_unlocked(hl);
+    else if (display_night_active()) result = present_night(hl, &area, full);
     else if (!main_before_update(hl, &result)) {
         epd_poweron();
         use_scan_for(wave, mode);
@@ -1066,7 +1127,7 @@ enum EpdDrawError update_display_main_turn(EpdiyHighlevelState* hl,EpdRect area,
 // Ordinary text keeps calibrated gray differences; optional Fast BW uses native DU once with the real history.
 enum EpdDrawError update_display_text_turn(EpdiyHighlevelState* hl,EpdRect area,e0470_turn_dir_t dir) {
     (void)dir;
-    if (app_settings_reader_turn_effect() != 2)
+    if (app_settings_reader_turn_effect() != 2 || display_night_active())
         return update_display_reader_area(hl, display_main_gray_waveform(), MODE_GL16, area, false);
     LATENCY_DISPLAY_BEGIN();
     bool held = pico_online_display_begin();
@@ -1144,4 +1205,22 @@ enum EpdDrawError update_display_nav_feedback(EpdiyHighlevelState *hl, EpdRect a
 
 enum EpdDrawError update_display_pico_reader_gray(EpdiyHighlevelState *hl, EpdRect area, bool clean) {
     return update_display_reader_area(hl, &E0470_FULL_WAVEFORM, clean ? MODE_GC16 : MODE_GL16, area, clean);
+}
+
+enum EpdDrawError update_display_ui_rects(EpdiyHighlevelState *hl, const EpdRect *areas,
+                                         unsigned count, bool fast) {
+    if (count > PICO_UI_RECT_LIMIT || (count && !areas)) return EPD_DRAW_INVALID_CROP;
+    for (unsigned i = 0; i < count; ++i) {
+        if (areas[i].width <= 0 || areas[i].height <= 0) continue;
+        enum EpdDrawError result = fast ? update_display_nav_feedback(hl, areas[i])
+                                        : update_display_ui_surface(hl, areas[i]);
+        if (result != EPD_DRAW_SUCCESS) return result;
+    }
+    return EPD_DRAW_SUCCESS;
+}
+
+enum EpdDrawError update_display_reader_body(EpdiyHighlevelState *hl, EpdRect body,
+                                             e0470_turn_dir_t dir, bool ripple) {
+    return ripple ? update_display_water_turn(hl, body, dir)
+                  : update_display_text_turn(hl, body, dir);
 }

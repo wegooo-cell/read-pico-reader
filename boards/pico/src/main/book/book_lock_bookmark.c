@@ -29,6 +29,35 @@
 #define SEAL_CACHE BOOK_SEAL_CACHE_PARENT "/locks/seal-layer.bin"
 #define SEAL_TEMP SEAL_CACHE ".tmp"
 #define SEAL_PACK SEAL_CACHE ".packed"
+#define SEAL_WHITE_MIN 248
+
+typedef enum { SEAL_INVALID, SEAL_PNG, SEAL_JPEG, SEAL_WEBP, SEAL_XTH } seal_source_t;
+
+static seal_source_t seal_source(const char *path) {
+    const char *ext = path ? strrchr(path, '.') : NULL;
+    if (!ext) return SEAL_INVALID;
+    if (!strcasecmp(ext, ".png")) return SEAL_PNG;
+    if (!strcasecmp(ext, ".xth")) return SEAL_XTH;
+    if (!strcasecmp(ext, ".webp")) return SEAL_WEBP;
+    if (!strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg")) return SEAL_JPEG;
+    return SEAL_INVALID;
+}
+
+bool book_lock_bookmark_source_supported(const char *path) {
+    return seal_source(path) != SEAL_INVALID;
+}
+
+static bool seal_decode_layer(const char *path, unsigned width, unsigned height,
+                              uint8_t *gray, uint8_t *alpha) {
+    const seal_source_t source = seal_source(path);
+    if (source == SEAL_PNG) return book_png_file_layer(path, width, height, gray, alpha);
+    if (source == SEAL_WEBP) return book_webp_file_layer(path, width, height, gray, alpha);
+    const bool decoded = source == SEAL_XTH
+        ? book_image_file_xth_grayscale(path, width, height, gray)
+        : source == SEAL_JPEG && book_image_file_grayscale(path, false, width, height, gray);
+    if (decoded) memset(alpha, 255, (size_t)width * height);
+    return decoded;
+}
 
 typedef struct {
     uint8_t *visited,*pending;
@@ -43,8 +72,8 @@ static void white_flood_mark(white_flood_t *f,size_t at,unsigned y) {
     f->pending[y]=1;f->rows[f->tail]=(uint16_t)y;
     f->tail=(f->tail+1)%f->height;++f->count;
 }
-// 不透明白底PNG才自动去白：四邻接连通到画布边缘，封闭白色图案保留。
-// Remove only near-white regions connected to an opaque PNG's canvas edges by four-neighbor paths; preserve enclosed whites.
+// 不透明图片才自动去白：四邻接连通到画布边缘，封闭白色图案保留。
+// Remove only near-white regions connected to an opaque image's canvas edges by four-neighbor paths; preserve enclosed whites.
 // 原始alpha优先，避免透明素材的白色主体被误删；工作区仅一位/像素和有界行队列。
 // Original alpha takes priority, protecting white artwork in transparent assets; workspace is one bit/pixel plus a bounded row queue.
 static bool remove_white_background(uint8_t *gray,uint8_t *alpha,unsigned w,unsigned h) {
@@ -52,8 +81,8 @@ static bool remove_white_background(uint8_t *gray,uint8_t *alpha,unsigned w,unsi
     if(!gray||!alpha||!w||!h||w>684||h>1216)return false;
     for(size_t i=0;i<count;++i)if(alpha[i]!=255)return true;
     bool border=false;
-    for(unsigned x=0;x<w;++x)if(gray[x]>=250||gray[(h-1)*w+x]>=250){border=true;break;}
-    if(!border)for(unsigned y=0;y<h;++y)if(gray[(size_t)y*w]>=250||gray[(size_t)y*w+w-1]>=250){border=true;break;}
+    for(unsigned x=0;x<w;++x)if(gray[x]>=SEAL_WHITE_MIN||gray[(h-1)*w+x]>=SEAL_WHITE_MIN){border=true;break;}
+    if(!border)for(unsigned y=0;y<h;++y)if(gray[(size_t)y*w]>=SEAL_WHITE_MIN||gray[(size_t)y*w+w-1]>=SEAL_WHITE_MIN){border=true;break;}
     if(!border)return true;
     size_t bits=(count+7)/8,queue_offset=(bits+h+1)&~(size_t)1;
     uint8_t *work=heap_caps_malloc(queue_offset+2*h,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -61,25 +90,25 @@ static bool remove_white_background(uint8_t *gray,uint8_t *alpha,unsigned w,unsi
     memset(work,0,queue_offset);
     white_flood_t f={.visited=work,.pending=work+bits,.rows=(uint16_t *)(work+queue_offset),.height=h};
     for(unsigned x=0;x<w;++x){
-        if(gray[x]>=250)white_flood_mark(&f,x,0);
-        size_t at=(size_t)(h-1)*w+x;if(gray[at]>=250)white_flood_mark(&f,at,h-1);
+        if(gray[x]>=SEAL_WHITE_MIN)white_flood_mark(&f,x,0);
+        size_t at=(size_t)(h-1)*w+x;if(gray[at]>=SEAL_WHITE_MIN)white_flood_mark(&f,at,h-1);
     }
     for(unsigned y=1;y+1<h;++y){
-        size_t at=(size_t)y*w;if(gray[at]>=250)white_flood_mark(&f,at,y);
-        if(gray[at+w-1]>=250)white_flood_mark(&f,at+w-1,y);
+        size_t at=(size_t)y*w;if(gray[at]>=SEAL_WHITE_MIN)white_flood_mark(&f,at,y);
+        if(gray[at+w-1]>=SEAL_WHITE_MIN)white_flood_mark(&f,at+w-1,y);
     }
     while(f.count){
         unsigned y=f.rows[f.head];f.head=(f.head+1)%h;--f.count;f.pending[y]=0;
         size_t row=(size_t)y*w;
         for(unsigned x=0;x<w;){
-            if(gray[row+x]<250){++x;continue;}
+            if(gray[row+x]<SEAL_WHITE_MIN){++x;continue;}
             unsigned left=x;bool reached=false;
-            while(x<w&&gray[row+x]>=250){size_t at=row+x++;if(f.visited[at>>3]&(1u<<(at&7)))reached=true;}
+            while(x<w&&gray[row+x]>=SEAL_WHITE_MIN){size_t at=row+x++;if(f.visited[at>>3]&(1u<<(at&7)))reached=true;}
             if(!reached)continue;
             for(unsigned xx=left;xx<x;++xx){
                 size_t at=row+xx;f.visited[at>>3]|=(uint8_t)(1u<<(at&7));
-                if(y&&gray[at-w]>=250)white_flood_mark(&f,at-w,y-1);
-                if(y+1<h&&gray[at+w]>=250)white_flood_mark(&f,at+w,y+1);
+                if(y&&gray[at-w]>=SEAL_WHITE_MIN)white_flood_mark(&f,at-w,y-1);
+                if(y+1<h&&gray[at+w]>=SEAL_WHITE_MIN)white_flood_mark(&f,at+w,y+1);
             }
         }
     }
@@ -97,8 +126,8 @@ static uint8_t pixel(const uint8_t *fb,int x,int y) {
     return (epd_get_pixel(px,py,epd_width(),epd_height(),fb)>>4)*17u;
 }
 
-// 缓存的是PNG层，不含阅读底图；逐行叠加到每次锁屏的真实当前页面。
-// Cache only the PNG layer, then stream it over the current page without retaining fonts/images twice.
+// 缓存的是图片层，不含阅读底图；逐行叠加到每次锁屏的真实当前页面。
+// Cache only the image layer, then stream it over the current page without retaining fonts/images twice.
 typedef struct { uint32_t magic,width,height,checksum; uint64_t key; } seal_header_t;
 typedef struct { FILE *file; uint8_t *white; bool has_alpha; } seal_sink_t;
 static uint32_t seal_checksum(uint32_t hash,const uint8_t *p,size_t n) {
@@ -166,7 +195,7 @@ static bool seal_build_memory(const char *path,seal_header_t *header,bool *attem
     if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<2*count+1024u*1024u)return false;
     uint8_t *layers=heap_caps_malloc(2*count,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!layers)return false;
-    bool ok=book_png_file_layer(path,header->width,header->height,layers,layers+count)&&
+    bool ok=seal_decode_layer(path,header->width,header->height,layers,layers+count)&&
         remove_white_background(layers,layers+count,header->width,header->height);
     if(!ok){free(layers);return false;}
     // 首次生成借用空闲PSRAM，避免把未压缩层反复写回TF；低内存继续走有界行流程。
@@ -195,7 +224,7 @@ static bool seal_row(void *context,unsigned y,unsigned w,const uint8_t *gray,con
         row[x*2]=gray[x];row[x*2+1]=alpha[x];
         if(alpha[x]!=255)s->has_alpha=true;
         size_t at=(size_t)y*w+x;
-        if(gray[x]>=250)s->white[at>>3]|=(uint8_t)(1u<<(at&7));
+        if(gray[x]>=SEAL_WHITE_MIN)s->white[at>>3]|=(uint8_t)(1u<<(at&7));
     }
     return fwrite(row,2,w,s->file)==w;
 }
@@ -243,7 +272,7 @@ static bool seal_build(const char *path,seal_header_t *header) {
     if((mkdir(BOOK_SEAL_CACHE_PARENT,0775)&&errno!=EEXIST)||
        (mkdir(BOOK_SEAL_CACHE_PARENT "/locks",0775)&&errno!=EEXIST))return false;
     bool attempted=false,ready=seal_build_memory(path,header,&attempted);
-    if(attempted)return ready;
+    if(attempted || seal_source(path) != SEAL_PNG)return ready;
     size_t bits=((size_t)header->width*header->height+7)/8;
     uint8_t *white=heap_caps_malloc(bits,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!white)return false;
@@ -338,17 +367,44 @@ static bool seal_draw_rows(FILE *f,uint8_t *fb,unsigned w,unsigned h,uint8_t *wo
     }
     return decoded||(fgetc(f)==EOF&&!ferror(f));
 }
-static bool seal_draw(uint8_t *fb,const char *path,unsigned w,unsigned h,bool *started) {
-    struct stat st;if(stat(path,&st))return false;
+static bool seal_identity(const char *path, seal_header_t *wanted) {
+    const seal_source_t source = seal_source(path);
+    if (source == SEAL_INVALID) return false;
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > BOOK_IMAGE_FILE_MAX) return false;
+    unsigned sw, sh;
+    const bool dimensions = source == SEAL_XTH ? book_image_xth_dimensions(path, &sw, &sh)
+        : book_image_file_dimensions(path, source == SEAL_PNG, &sw, &sh);
+    if (!dimensions || !sw || !sh) return false;
+    unsigned w = 684, h = (uint64_t)sh * w / sw;
+    if (h > 1216) { h = 1216; w = (uint64_t)sw * h / sh; }
+    if (!w || !h) return false;
     uint64_t key=UINT64_C(14695981039346656037);
     for(const unsigned char *p=(const unsigned char*)path;*p;++p)key=(key^*p)*UINT64_C(1099511628211);
     key=(key^(uint64_t)st.st_size)*UINT64_C(1099511628211);
     key=(key^(uint64_t)st.st_mtime)*UINT64_C(1099511628211);
-    seal_header_t wanted={.magic=UINT32_C(0x53454132),.width=w,.height=h,.key=key};
-    uint8_t *decoded=NULL;
-    FILE *f=seal_open(&wanted,&decoded);
-    if(!f&&seal_build(path,&wanted))f=seal_open(&wanted,&decoded);
-    if(!f)return false;
+    *wanted = (seal_header_t){.magic=UINT32_C(0x53454133),.width=w,.height=h,.key=key};
+    return true;
+}
+
+static FILE *seal_ensure(const char *path, seal_header_t *wanted, uint8_t **decoded) {
+    FILE *file = seal_open(wanted, decoded);
+    return !file && seal_build(path, wanted) ? seal_open(wanted, decoded) : file;
+}
+
+bool book_lock_bookmark_prepare(const char *path) {
+    seal_header_t wanted;
+    if (!seal_identity(path, &wanted)) return false;
+    FILE *file = seal_ensure(path, &wanted, NULL);
+    return file && fclose(file) == 0;
+}
+
+static bool seal_draw(uint8_t *fb, const char *path, seal_header_t *wanted, bool *started) {
+    const unsigned w = wanted->width, h = wanted->height;
+    uint8_t *decoded = NULL;
+    FILE *f = seal_ensure(path, wanted, &decoded);
+    if (!f) return false;
     if(decoded) {
         fclose(f);
         bool ok=seal_draw_rows(NULL,fb,w,h,NULL,decoded,started);
@@ -361,7 +417,7 @@ static bool seal_draw(uint8_t *fb,const char *path,unsigned w,unsigned h,bool *s
     }
     uint8_t row[684*2];bool ok=true;int ox=(684-(int)w)/2,oy=(1216-(int)h)/2;
     for(unsigned pass=0;pass<2&&ok;++pass) {
-        ok=!fseek(f,sizeof(wanted),SEEK_SET);
+        ok=!fseek(f,sizeof(*wanted),SEEK_SET);
         for(unsigned y=0;y<h&&ok;++y) {
             ok=seal_read_row(f,row,w);
             for(unsigned x=0;x<w&&ok;++x) {
@@ -379,16 +435,11 @@ static bool seal_draw(uint8_t *fb,const char *path,unsigned w,unsigned h,bool *s
     fclose(f);return ok;
 }
 bool book_lock_bookmark_draw(uint8_t *fb,const char *path) {
-    unsigned sw,sh;
-    const char *ext=path?strrchr(path,'.'):NULL;
-    if(!fb||!ext||strcasecmp(ext,".png")||!book_image_file_dimensions(path,true,&sw,&sh)||!sw||!sh)return false;
-    // 以整个PNG画布居中等比缩放，684x1216时逐像素对齐，不识别或裁剪主体。
-    // Center-fit the entire PNG canvas; 684x1216 maps pixel-for-pixel, without subject detection or cropping.
-    unsigned w=684,h=(uint64_t)sh*w/sw;
-    if(h>1216){h=1216;w=(uint64_t)sw*h/sh;}
-    if(!w||!h)return false;
+    seal_header_t wanted;
+    if (!fb || !seal_identity(path, &wanted)) return false;
+    const unsigned w = wanted.width, h = wanted.height;
     bool started=false;
-    if(seal_draw(fb,path,w,h,&started))return true;
+    if(seal_draw(fb,path,&wanted,&started))return true;
     // 卡在输出途中失败时底图已不完整，交给锁屏入口画白底锁；禁止在半成品上再叠一次PNG。
     // A mid-output media failure leaves an incomplete frame: let the lock entry draw its white badge, never overlay the PNG twice.
     if(started)return false;
@@ -397,7 +448,7 @@ bool book_lock_bookmark_draw(uint8_t *fb,const char *path) {
     uint8_t *layers=heap_caps_malloc(2*count,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!layers)return false;
     uint8_t *alpha=layers+count;
-    bool ok=book_png_file_layer(path,w,h,layers,alpha) && remove_white_background(layers,alpha,w,h);
+    bool ok=seal_decode_layer(path,w,h,layers,alpha) && remove_white_background(layers,alpha,w,h);
     int ox=(684-(int)w)/2,oy=(1216-(int)h)/2;
     if(ok) {
         // 小幅偏移的柔影只作用在非透明轮廓附近。/ A softly offset shadow affects only the nontransparent silhouette.

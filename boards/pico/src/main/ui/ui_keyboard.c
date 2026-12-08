@@ -499,6 +499,12 @@ ui_keyboard_result_t ui_keyboard_idle_tick(bool touching, int64_t now_ms) {
 
 static void include_area(ui_keyboard_update_t *update, EpdRect area) {
     update->area = update->area.width ? ui_rect_union(update->area, area) : area;
+    if (update->region_count < sizeof(update->regions) / sizeof(update->regions[0])) {
+        update->regions[update->region_count++] = area;
+    } else {
+        update->regions[0] = update->area;
+        update->region_count = 1;
+    }
 }
 
 ui_keyboard_update_t ui_keyboard_update(uint8_t *fb, int top, EpdRect field, int px,
@@ -553,11 +559,11 @@ void ui_keyboard_present(EpdiyHighlevelState *hl, ui_keyboard_update_t *pending)
     if (update.area.width) {
         if (update.settle)
             result = update_display_reader_area(hl, &E0470_FULL_WAVEFORM, MODE_GL16, update.area, true);
-        else if (update.layout || (update.field && !update.fast_field.width))
-            result = update_display_ui_surface(hl, update.area);
         else {
-            result = update_display_reader_area(hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, update.area, false);
-            if (result == EPD_DRAW_SUCCESS && update.fast_field.width) {
+            const bool fast = !update.layout && (!update.field || update.fast_field.width);
+            const EpdRect *regions = update.region_count ? update.regions : &update.area;
+            result = update_display_ui_rects(hl, regions, update.region_count ? update.region_count : 1, fast);
+            if (result == EPD_DRAW_SUCCESS && fast && update.fast_field.width) {
                 s_field_settle_area = s_field_settle_area.width
                     ? ui_rect_union(s_field_settle_area, update.fast_field) : update.fast_field;
                 s_words_idle_since = -1;

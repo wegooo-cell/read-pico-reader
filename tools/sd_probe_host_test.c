@@ -23,8 +23,8 @@ static uint64_t test_total=1024*512,test_free=768*512;
 static esp_err_t test_info_error=ESP_OK;
 static unsigned space_calls, invalidations;
 static bool fat_locked,defer_space,fail_space_task;
-static void (*queued_space)(void*), (*queued_health)(void*), (*queued_recovery)(void*);
-static bool defer_health, defer_recovery, fail_health_task, fail_recovery_task, verify_io_first;
+static void (*queued_space)(void*), (*queued_health)(void*), (*queued_recovery)(void*), (*queued_probe)(void*);
+static bool defer_health, defer_recovery, defer_probe, fail_health_task, fail_recovery_task, verify_io_first;
 static unsigned status_calls, detect_calls;
 static esp_err_t status_error;
 
@@ -33,7 +33,11 @@ static sdmmc_card_t test_card = {
 };
 
 #define mkdir(path, mode) (0)
+#if !KIIKO_BOARD_METALIO47 && __has_include("../boards/pico/src/components/read_pico/read_pico_sd.c")
+#include "../boards/pico/src/components/read_pico/read_pico_sd.c"
+#else
 #include "../components/read_pico/read_pico_sd.c"
+#endif
 #undef mkdir
 
 static FATFS test_fat={.free_clst=1};
@@ -59,6 +63,7 @@ const char* esp_err_to_name(esp_err_t err) { (void)err; return "test"; }
 BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
                        void* arg, int priority, void* handle) {
     (void)stack; (void)priority; (void)handle;
+    if(!strcmp(name,"sd_probe")&&defer_probe){assert(!queued_probe);queued_probe=fn;return pdPASS;}
     if(!strcmp(name,"sd_health")){
         if(fail_health_task)return !pdPASS;
         if(defer_health){assert(!queued_health);queued_health=fn;return pdPASS;}
@@ -124,7 +129,18 @@ int main(void) {
     test_present = true;
     assert(read_pico_sd_get_info(&info) == ESP_ERR_INVALID_STATE);
     assert(info.present && !info.mounted);
+#if !KIIKO_BOARD_METALIO47
+    defer_probe = true;
     assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
+    const unsigned detect_while_queued = detect_calls;
+    assert(read_pico_sd_get_info(&info) == ESP_ERR_NOT_FINISHED && info.present && !info.mounted);
+    assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
+    assert(detect_calls == detect_while_queued && mount_calls == 0);
+    assert(queued_probe);
+    queued_probe(NULL); queued_probe = NULL; defer_probe = false;
+#else
+    assert(read_pico_sd_start_probe() == ESP_ERR_NOT_FINISHED);
+#endif
     assert(read_pico_sd_get_info(&info) == ESP_OK);
     assert(info.present && info.mounted && mount_calls == 1);
 

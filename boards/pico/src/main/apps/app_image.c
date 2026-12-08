@@ -19,6 +19,7 @@
 #include "app_registry.h"
 #include "app_content_open.h"
 #include "book_cover.h"
+#include "book_lock_bookmark.h"
 #include "display.h"
 #include "esp_heap_caps.h"
 #include "read_pico_sd.h"
@@ -29,16 +30,14 @@
 #include "ui_nav.h"
 #include "settings.h"
 #include "ui_glass.h"
-#include "e0470_epaper_waveform.h"
 
-#define IMAGE_MAX 96
+#define IMAGE_MAX 512
 #define IMAGE_BYTES_MAX BOOK_IMAGE_FILE_MAX
 #define IMAGE_ROWS ((UI_LOCK_HEIGHT - 254) / 101)
-#define IMAGE_PREVIEW_HEIGHT (UI_NAV_BACK_TOP - 54)
 extern const uint8_t display_test_png_start[] asm("_binary_display_test_png_start");
 extern const uint8_t display_test_png_end[] asm("_binary_display_test_png_end");
 
-typedef struct { char name[128]; char path[256]; bool png; bool xth; } image_item_t;
+typedef struct { char path[288]; bool png, xth; } image_item_t;
 // 图片列表放 PSRAM，理由同文件列表：内部 RAM 留给只能用内部 RAM 的东西。
 // The image list lives in PSRAM for the same reason as the file list: internal RAM is kept for
 // what can only live there.
@@ -54,9 +53,12 @@ static uint8_t *s_gray;
 static unsigned s_width, s_height;
 static char s_message[96];
 static bool s_viewing;
+static bool s_cover_pending;
+static bool s_gallery_requested, s_return_to_folder;
+static int s_gallery_selected;
 #include "image_lock_menu.inc"
 #define IMAGE_ACTION_REDRAW APP_REDRAW_PAGE
-static char s_requested_path[256];
+static char s_requested_path[288];
 static int image_pages(void) {
     return s_count ? (s_count + IMAGE_ROWS - 1) / IMAGE_ROWS : 1;
 }
@@ -64,7 +66,8 @@ static int image_pages(void) {
 bool app_image_request_open(const char *path) {
     if (!path || !path[0] || strnlen(path, sizeof(s_requested_path)) >= sizeof(s_requested_path)) return false;
     snprintf(s_requested_path, sizeof(s_requested_path), "%s", path);
-    s_requested_lock_mode=IMAGE_LOCK_ANY;
+    s_gallery_requested = false;
+    s_requested_lock_mode = IMAGE_LOCK_ANY;
     return true;
 }
 
@@ -80,23 +83,60 @@ static bool image_name(const char *name, bool *png, bool *xth) {
     return *png || *xth || !strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".webp");
 }
 
+static const char *image_item_name(const image_item_t *item) {
+    const char *name = strrchr(item->path, '/');
+    return name ? name + 1 : "内置灰阶测试图";
+}
+
+static bool image_item_set(image_item_t *item, const char *path) {
+    const char *name = path ? strrchr(path, '/') : NULL;
+    if (!name || strnlen(path, sizeof(item->path)) >= sizeof(item->path) ||
+        !image_name(name + 1, &item->png, &item->xth)) return false;
+    strcpy(item->path, path);
+    return true;
+}
+
+static image_lock_mode_t image_mode(uint8_t style) {
+    switch (style) {
+    case APP_LOCK_PNG_COVER: return IMAGE_LOCK_BOOKMARK;
+    case APP_LOCK_WALLPAPER: return IMAGE_LOCK_WALLPAPER;
+    case APP_LOCK_PRESS: return IMAGE_LOCK_PRESS;
+    case APP_LOCK_RINGS: return IMAGE_LOCK_RINGS;
+    default: return IMAGE_LOCK_ANY;
+    }
+}
+
+bool app_image_request_gallery(const char *selected, uint8_t lock_style,
+                               size_t count, app_image_path_at_t path_at) {
+    if (!selected || !path_at || !items_alloc()) return false;
+    int selected_index = -1;
+    s_count = 0;
+    // Files owns the ordering and filter. Copy its list while its storage is still alive.
+    for (size_t i = 0; i < count && s_count < IMAGE_MAX; ++i) {
+        const char *path = path_at(i);
+        if (!image_item_set(&s_items[s_count], path)) continue;
+        if (!strcmp(path, selected)) selected_index = s_count;
+        ++s_count;
+    }
+    if (selected_index < 0) return false;
+    s_gallery_selected = selected_index;
+    s_gallery_requested = true;
+    s_requested_path[0] = 0;
+    s_requested_lock_mode = image_mode(lock_style);
+    return true;
+}
+
 static void scan_dir(const char *root) {
-    if (!items_alloc()) return;
     DIR *dir = opendir(root);
     if (!dir) return;
     struct dirent *entry;
     while (s_count < IMAGE_MAX && (entry = readdir(dir))) {
-        bool png, xth;
-        if (!image_name(entry->d_name, &png, &xth) || strlen(entry->d_name) >= sizeof(s_items[0].name)) continue;
-        image_item_t *item = &s_items[s_count];
-        if (snprintf(item->path, sizeof(item->path), "%s/%s", root, entry->d_name) >= (int)sizeof(item->path)) continue;
+        char path[sizeof(s_items[0].path)];
+        const int length = snprintf(path, sizeof(path), "%s/%s", root, entry->d_name);
+        if (length < 0 || length >= (int)sizeof(path) || !image_item_set(&s_items[s_count], path)) continue;
         struct stat st;
-        if (stat(item->path, &st) || !S_ISREG(st.st_mode)) continue;
-        // 直接打开的图片已放在首项，目录扫描不再重复加入。/ Do not duplicate the directly opened first item.
-        if (s_count && !strcmp(s_items[0].path, item->path)) continue;
-        strcpy(item->name, entry->d_name);
-        item->png = png;
-        item->xth = xth;
+        if (stat(path, &st) || !S_ISREG(st.st_mode)) continue;
+        if (s_count && !strcmp(s_items[0].path, path)) continue;
         ++s_count;
     }
     closedir(dir);
@@ -105,47 +145,36 @@ static void scan_dir(const char *root) {
 static void scan_images(void) {
     s_count = 0;
     if (!items_alloc()) {
-        snprintf(s_message,sizeof(s_message),"%s","图片列表内存不足，请返回后重试");
+        snprintf(s_message, sizeof(s_message), "图片列表内存不足，请返回后重试");
         return;
     }
-    // 先分配再访问列表；首次从文件管理进入时此前会解引用空指针。
-    // Allocate before touching the list; the first Files entry previously dereferenced NULL.
     if (s_requested_path[0]) {
-        const char *name = strrchr(s_requested_path, '/');
-        bool png, xth;
-        if (!name || !image_name(name + 1, &png, &xth)) {
-            snprintf(s_message,sizeof(s_message),"%s","图片格式不支持");
+        if (!image_item_set(&s_items[0], s_requested_path)) {
+            snprintf(s_message, sizeof(s_message), "图片格式不支持");
             return;
         }
         s_count = 1;
-        snprintf(s_items[0].path, sizeof(s_items[0].path), "%s", s_requested_path);
-        snprintf(s_items[0].name, sizeof(s_items[0].name), "%s", name + 1);
-        s_items[0].png = png;
-        s_items[0].xth = xth;
-        char root[256];
-        size_t length = (size_t)(name - s_requested_path);
-        memcpy(root, s_requested_path, length);
-        root[length] = 0;
-        scan_dir(root);
+        char dir[sizeof(s_requested_path)];
+        strcpy(dir, s_requested_path);
+        *strrchr(dir, '/') = 0;
+        scan_dir(dir);
         return;
     }
     s_count = 1;
-    memset(s_items, 0, sizeof(s_items[0]));
-    snprintf(s_items[0].name,sizeof(s_items[0].name),"%s","内置灰阶测试图");
-    s_items[0].png = true;
+    s_items[0] = (image_item_t){.png = true};
     read_pico_sd_info_t sd = {0};
     read_pico_sd_get_info(&sd);
     if (sd.mounted) {
         scan_dir("/sdcard/pictures");
         scan_dir("/sdcard/images");
     }
-    if (s_page * IMAGE_ROWS >= s_count) s_page = 0;
 }
 
 static bool load_image(int index) {
     free(s_gray); s_gray = NULL;
-    s_viewing = false;
     if (!s_items || index < 0 || index >= s_count) return false;
+    s_selected = index;
+    s_viewing = true;
     const image_item_t *item = &s_items[index];
     const uint8_t *data = display_test_png_start;
     size_t size = (size_t)(display_test_png_end - display_test_png_start);
@@ -163,7 +192,7 @@ static bool load_image(int index) {
         : book_image_dimensions(data, size, item->png, &width, &height);
     if (!dimensions_ok || !width || !height) { snprintf(s_message,sizeof(s_message),"%s","图片格式不支持"); return false; }
     unsigned fit_w = UI_LOCK_WIDTH, fit_h = (uint64_t)height * fit_w / width;
-    const unsigned image_height = IMAGE_PREVIEW_HEIGHT;
+    const unsigned image_height = UI_LOCK_HEIGHT;
     if (fit_h > image_height) { fit_h = image_height; fit_w = (uint64_t)width * fit_h / height; }
     if (!fit_w) fit_w = 1;
     if (!fit_h) fit_h = 1;
@@ -173,7 +202,18 @@ static bool load_image(int index) {
                      : book_image_file_grayscale(item->path, item->png, fit_w, fit_h, s_gray))
         : book_image_grayscale(data, size, item->png, fit_w, fit_h, s_gray));
     if (!ok) { free(s_gray); s_gray = NULL; snprintf(s_message,sizeof(s_message),"%s","解码失败或内存不足"); return false; }
-    s_width = fit_w; s_height = fit_h; s_selected = index; s_viewing = true;
+    const size_t pixels = (size_t)fit_w * fit_h;
+    const int x0 = (UI_LOCK_WIDTH - fit_w) / 2, y0 = (UI_LOCK_HEIGHT - fit_h) / 2;
+    for (size_t i = 0; i < pixels; i += 2) {
+        const uint8_t hi = ui_image_dither_gray(s_gray[i], x0 + i % fit_w, y0 + i / fit_w);
+        const uint8_t lo = i + 1 < pixels
+            ? ui_image_dither_gray(s_gray[i + 1], x0 + (i + 1) % fit_w, y0 + (i + 1) / fit_w) : 0;
+        s_gray[i / 2] = (hi & 0xf0) | (lo >> 4);
+    }
+    uint8_t *compact = heap_caps_realloc(s_gray, (pixels + 1) / 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (compact) s_gray = compact;
+    s_width = fit_w;
+    s_height = fit_h;
     s_message[0] = 0;
     return true;
 }
@@ -181,28 +221,32 @@ static bool load_image(int index) {
 static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     (void)ctx;
     ui_clear_page(fb);
-    if (s_viewing && s_gray) {
-        int x0 = (UI_LOCK_WIDTH - s_width) / 2, y0 = (IMAGE_PREVIEW_HEIGHT - s_height) / 2;
-        for (unsigned y = 0; y < s_height; ++y)
-            for (unsigned x = 0; x < s_width; ++x)
-                epd_draw_pixel(x0 + x, y0 + y,
-                    ui_image_dither_gray(s_gray[(size_t)y * s_width + x], x0 + x, y0 + y), fb);
-        if (!s_lock_menu)
-            ui_text_vc(fb,342,UI_NAV_BACK_TOP-25,20,s_lock_mode==IMAGE_LOCK_BOOKMARK?
-                "左右滑动切换图片 · 点按设置透明书封":"左右滑动切换图片 · 点按设置壁纸",EPD_DRAW_ALIGN_CENTER,false);
-        if(s_lock_menu)image_lock_menu_draw(fb);
-        else if(s_message[0]){
-            ui_fill_round_rect(fb,(EpdRect){60,1109,564,49},16,UI_GRAY_WHITE);
-            ui_text_vc(fb,342,1133,24,s_message,EPD_DRAW_ALIGN_CENTER,false);
+    if (s_viewing) {
+        ui_status_mark_visible(NULL);
+        if (s_gray) {
+            const int x0 = (UI_LOCK_WIDTH - s_width) / 2, y0 = (UI_LOCK_HEIGHT - s_height) / 2;
+            for (unsigned y = 0; y < s_height; ++y) {
+                for (unsigned x = 0; x < s_width; ++x) {
+                    const size_t at = (size_t)y * s_width + x;
+                    const uint8_t pair = s_gray[at / 2];
+                    epd_draw_pixel(x0 + x, y0 + y, at & 1 ? (pair & 15) << 4 : pair & 0xf0, fb);
+                }
+            }
         }
-        ui_nav_draw_page_keys(fb, s_lock_menu ? 0 : s_selected, s_lock_menu ? 1 : s_count);
+        if (s_lock_menu) image_lock_menu_draw(fb);
+        else if (s_message[0]) {
+            const EpdRect message = {60, s_gray ? 1109 : 567, 564, 49};
+            ui_fill_round_rect_aa(fb, message, 16, UI_GRAY_WHITE);
+            ui_text_box(fb, message, 23, s_message, EPD_DRAW_ALIGN_CENTER, false);
+        }
+        ui_nav_draw_image_keys(fb, s_lock_menu ? 0 : s_selected, s_lock_menu ? 1 : s_count);
         return;
     }
     ui_nav_status(fb);
     ui_text_vc(fb,342,107,34,s_lock_mode==IMAGE_LOCK_WALLPAPER?"壁纸锁屏":
         s_lock_mode==IMAGE_LOCK_BOOKMARK?"透明书封":"图片",EPD_DRAW_ALIGN_CENTER,false);
     char caption[64];
-    snprintf(caption,sizeof(caption),s_lock_mode==IMAGE_LOCK_BOOKMARK?"%d 张 · 透明 PNG":"%d 张 · JPG / PNG / XTH",s_count);
+    snprintf(caption,sizeof(caption),"%d 张",s_count);
     ui_text(fb, 36, 165, 21, caption, EPD_DRAW_ALIGN_LEFT, false);
     ui_hairline(fb, 202, 36, 612, UI_GRAY_LIGHT);
     for (int row = 0; row < IMAGE_ROWS; ++row) {
@@ -210,7 +254,8 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         if (idx >= s_count) break;
         EpdRect box = {36, 214 + row * 101, 612, 84};
         ui_fill_round_rect(fb, box, 17, UI_GRAY_WHITE);
-        ui_text_vc(fb, 58, box.y + 42, 24, s_items[idx].name, EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_box(fb, (EpdRect){58, box.y, 528, box.height}, 24,
+                    image_item_name(&s_items[idx]), EPD_DRAW_ALIGN_LEFT, false);
         ui_text_vc(fb, 623, box.y + 42, 25, "›", EPD_DRAW_ALIGN_RIGHT, false);
     }
     if (s_message[0]) ui_text(fb, 36, UI_LOCK_HEIGHT-70, 21, s_message, EPD_DRAW_ALIGN_LEFT, false);
@@ -228,32 +273,75 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
     render(ctx, ctx->fb);
     // One Pico-native gray difference for browsing/menu actions; explicit full refresh keeps its own route.
     enum EpdDrawError result=redraw==APP_REDRAW_FULL ? update_display_full(ctx->hl)
-        : update_display_area_diff_with(ctx->hl,&E0470_FULL_WAVEFORM,MODE_GL16,
-                                       (EpdRect){0,0,UI_LOCK_WIDTH,UI_LOCK_HEIGHT});
+        : update_display_ui_surface(ctx->hl, (EpdRect){0,0,UI_LOCK_WIDTH,UI_LOCK_HEIGHT});
     guard_draw_result(ctx->hl,result);
     return true;
 }
 static void on_enter(app_ctx_t *ctx) {
-    s_lock_menu=false;s_lock_mode=s_requested_lock_mode;s_requested_lock_mode=IMAGE_LOCK_ANY;
     (void)ctx;
-    s_page = 0; s_viewing = false; s_message[0] = 0; scan_images();
-    if (s_requested_path[0]) {
-        if (s_count) load_image(0);
-        s_requested_path[0] = 0;
+    s_cover_pending = s_lock_menu = s_viewing = false;
+    s_lock_mode = s_requested_lock_mode;
+    s_requested_lock_mode = IMAGE_LOCK_ANY;
+    s_page = 0;
+    s_message[0] = 0;
+    s_return_to_folder = s_gallery_requested;
+    if (s_gallery_requested) {
+        s_gallery_requested = false;
+        load_image(s_gallery_selected);
+    } else {
+        scan_images();
+        if (s_requested_path[0] && s_count) load_image(0);
+    }
+    s_requested_path[0] = 0;
+}
+static void image_on_exit(app_ctx_t *ctx) {
+    (void)ctx;
+    s_cover_pending = s_lock_menu = s_viewing = s_return_to_folder = false;
+    s_lock_mode = IMAGE_LOCK_ANY;
+    free(s_gray); s_gray = NULL;
+    free(s_items); s_items = NULL;
+    s_count = 0;
+}
+static void on_media_lost(app_ctx_t *ctx) {
+    (void)ctx;
+    free(s_gray); s_gray = NULL;
+    s_cover_pending = s_lock_menu = false;
+    s_selected = s_count = 0;
+    snprintf(s_message, sizeof(s_message), "TF 卡已移除");
+    if (!s_return_to_folder) {
+        s_viewing = false;
+        s_page = 0;
+        scan_images();
     }
 }
-static void image_on_exit(app_ctx_t *ctx) { s_lock_menu=false;s_lock_mode=IMAGE_LOCK_ANY; (void)ctx; free(s_gray); s_gray = NULL; s_viewing = false; }
-static void on_media_lost(app_ctx_t *ctx) { s_lock_menu=false; (void)ctx; free(s_gray); s_gray = NULL; s_viewing = false; scan_images(); }
+static app_redraw_t image_on_tick(app_ctx_t *ctx) {
+    if (!s_cover_pending || ctx->request_app) return APP_REDRAW_NONE;
+    s_cover_pending = false;
+    if (!s_items || !s_viewing || !s_lock_menu || s_selected < 0 || s_selected >= s_count)
+        return APP_REDRAW_NONE;
+    const char *path = s_items[s_selected].path;
+    const bool converted = book_lock_bookmark_prepare(path);
+    const bool saved = converted && app_settings_use_reader_bookmark(path);
+    s_lock_menu = !saved;
+    snprintf(s_message, sizeof(s_message), "%s", saved ? "已设为透明书封"
+             : converted ? "书封保存失败，请重试" : "书封转换失败，请检查图片或存储卡");
+    return IMAGE_ACTION_REDRAW;
+}
 static app_redraw_t move_image(int delta) {
     int next = s_selected + delta;
     if (next < 0 || next >= s_count) return APP_REDRAW_NONE;
-    if (!load_image(next)) s_viewing = false;
-    else s_page = s_selected / IMAGE_ROWS;
+    load_image(next);
+    s_page = s_selected / IMAGE_ROWS;
     return IMAGE_ACTION_REDRAW;
 }
 static app_redraw_t on_key(app_ctx_t *ctx, int key) {
     if (key == UI_KEY_2) {
-        if (s_lock_menu) { s_lock_menu = false; s_message[0] = 0; return IMAGE_ACTION_REDRAW; }
+        if (s_lock_menu) { s_cover_pending = false; s_lock_menu = false; s_message[0] = 0; return IMAGE_ACTION_REDRAW; }
+        if (s_return_to_folder) {
+            app_files_resume_image_folder();
+            ctx->request_return = true;
+            return APP_REDRAW_NONE;
+        }
         if (s_viewing) {
             s_viewing = false; free(s_gray); s_gray = NULL;
             return APP_REDRAW_PAGE;
@@ -276,38 +364,44 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *event) 
     }
     if (s_viewing) {
         if(s_lock_menu){
-            if(event->type!=UI_GESTURE_TAP)return APP_REDRAW_NONE;
+            if(s_cover_pending || event->type!=UI_GESTURE_TAP)return APP_REDRAW_NONE;
+            if (event->y0 >= UI_NAV_BACK_TOP) return APP_REDRAW_NONE;
             const unsigned actions=image_lock_action_count();
             for(unsigned i=0;i<=actions;++i){
-                if(!ui_rect_hit(image_lock_option(i),event->x0,event->y0))continue;
+                const EpdRect button = image_lock_option(i);
+                if (!ui_rect_hit(button, event->x0, event->y0) || !ui_rect_hit(button, event->x, event->y))
+                    continue;
                 if(i==actions){s_lock_menu=false;s_message[0]=0;return IMAGE_ACTION_REDRAW;}
                 if(!s_items||s_selected<0||s_selected>=s_count||!s_gray||!s_items[s_selected].path[0]){
                     snprintf(s_message,sizeof(s_message),"当前图片无法设定");return IMAGE_ACTION_REDRAW;
                 }
                 const unsigned style=image_lock_style(i);
-                if(style==3&&!s_items[s_selected].png){
-                    snprintf(s_message,sizeof(s_message),"透明书封请选择 PNG 图片");return IMAGE_ACTION_REDRAW;
+                if (style == APP_LOCK_PNG_COVER) {
+                    s_cover_pending = true;
+                    snprintf(s_message, sizeof(s_message), "正在转换书封");
+                    return IMAGE_ACTION_REDRAW;
                 }
-                const char *path=s_items[s_selected].path;
-                if(style==1)app_settings_set_wallpaper_path(path);else app_settings_set_bookmark_path(path);
-                const char *saved=style==1?app_settings_wallpaper_path():app_settings_bookmark_path();
-                if(strcmp(saved,path)){snprintf(s_message,sizeof(s_message),"设定未完成，请重试");return IMAGE_ACTION_REDRAW;}
-                if (style == APP_LOCK_PNG_COVER) app_settings_set_reader_lock_style(style);
-                else app_settings_set_lock_style(style);
-                const unsigned applied = style == APP_LOCK_PNG_COVER ? app_settings_reader_lock_style() : app_settings_lock_style();
-                if(applied!=style){snprintf(s_message,sizeof(s_message),"设定未完成，请重试");return IMAGE_ACTION_REDRAW;}
-                s_lock_menu=false;
-                snprintf(s_message,sizeof(s_message),"%s",style==1?"已设为壁纸锁屏":"已设为透明书封");
+                const char *path = s_items[s_selected].path;
+                const bool wallpaper = style == APP_LOCK_WALLPAPER;
+                const bool saved = wallpaper ? app_settings_use_lock_wallpaper(path)
+                    : app_settings_set_lock_art_source(style, APP_LOCK_ART_IMAGE, path);
+                if (!saved) {
+                    snprintf(s_message, sizeof(s_message), "设定未完成，请重试");
+                    return IMAGE_ACTION_REDRAW;
+                }
+                s_lock_menu = false;
+                snprintf(s_message, sizeof(s_message), "%s", wallpaper ? "已设为壁纸锁屏" : "已设置锁屏图源");
                 return IMAGE_ACTION_REDRAW;
             }
             s_lock_menu=false;s_message[0]=0;return IMAGE_ACTION_REDRAW;
         }
         if (event->type == UI_GESTURE_SWIPE_L) return move_image(1);
         if (event->type == UI_GESTURE_SWIPE_R) return move_image(-1);
-        if (event->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
-        if (event->x0 < UI_LOCK_WIDTH / 3) return move_image(-1);
-        if (event->x0 > UI_LOCK_WIDTH * 2 / 3) return move_image(1);
-        s_lock_menu=true;s_message[0]=0;return IMAGE_ACTION_REDRAW;
+        if (event->type != UI_GESTURE_TAP || event->y0 >= UI_NAV_BACK_TOP ||
+            event->y >= UI_NAV_BACK_TOP || !s_gray || !s_items[s_selected].path[0]) return APP_REDRAW_NONE;
+        s_lock_menu = true;
+        s_message[0] = 0;
+        return IMAGE_ACTION_REDRAW;
     }
     if (event->type == UI_GESTURE_SWIPE_L || event->type == UI_GESTURE_SWIPE_R)
         return on_key(ctx, event->type == UI_GESTURE_SWIPE_L ? UI_KEY_3 : UI_KEY_1);
@@ -316,7 +410,7 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *event) 
         int idx = s_page * IMAGE_ROWS + row;
         if (idx >= s_count) break;
         if (ui_rect_hit((EpdRect){36, 214 + row * 101, 612, 84}, event->x0, event->y0)) {
-            if (!load_image(idx)) s_viewing = false;
+            load_image(idx);
             return IMAGE_ACTION_REDRAW;
         }
     }
@@ -329,5 +423,5 @@ const app_desc_t app_image = {
     .owns_keys = true, .menu_handle_enabled = menu_handle_enabled,
     .on_enter = on_enter, .on_exit = image_on_exit, .on_media_lost = on_media_lost,
     .render = render, .present = present, .on_key = on_key,
-    .on_gesture = on_gesture,
+    .on_gesture = on_gesture, .on_tick = image_on_tick,
 };

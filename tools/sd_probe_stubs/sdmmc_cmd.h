@@ -8,8 +8,9 @@
 #include "driver/sdmmc_host.h"
 
 typedef struct {
-    struct { char name[8]; } cid;
+    struct { char name[8]; uint32_t serial; uint8_t mfg_id; } cid;
     struct { uint32_t capacity, sector_size; } csd;
+    sdmmc_host_t host;
 } sdmmc_card_t;
 
 esp_err_t sdmmc_card_init(const sdmmc_host_t *host, sdmmc_card_t *card);

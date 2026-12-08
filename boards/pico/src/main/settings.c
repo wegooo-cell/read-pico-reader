@@ -21,6 +21,7 @@
 #include "ui_locale_format.h"
 #endif
 #include "settings.h"
+#include "book_lock_bookmark.h"
 #include "setup_state.h"
 #include "kiiko_board_config.h"
 #define READER_TURN_EFFECT_MAX KIIKO_BOARD_READER_TURN_EFFECT_MAX
@@ -58,9 +59,12 @@
 #define NVS_KEY_HOME_COMPONENT "home_widget"
 #define NVS_KEY_SOUND_FEEDBACK "sound_feedback"
 #define NVS_KEY_BATTERY_PERCENT "battery_percent"
+#define NVS_KEY_NIGHT_MODE "night_mode"
+#define NVS_KEY_NIGHT_HOURS "night_hours"
 #define NVS_KEY_HOME_WIDGET_MODE "home_wg_v2"
 #define NVS_KEY_HOME_WEATHER_CITY "home_w_city"
 #define NVS_KEY_HOME_WEATHER_LOCATION "home_w_loc"
+#define NVS_KEY_HOME_WEATHER_STATE "home_w_v2"
 #define NVS_KEY_HOME_GOAL "home_goal"
 #define NVS_KEY_MAIN_REFRESH "main_mode"
 #define NVS_KEY_AUTO_LOCK "idle_lock"
@@ -138,8 +142,17 @@ enum {
 };
 _Static_assert(APP_HOME_WIDGET_MODE_COUNT <= HOME_WIDGET_MODE_MASK + 1, "home widget mode overlaps option flags");
 static uint8_t s_home_widget_options;
-static bool s_sound_feedback, s_battery_percent;
-static app_weather_location_t s_home_weather_location;
+static bool s_sound_feedback, s_battery_percent, s_night_mode;
+static app_night_mode_t s_night_preference;
+enum { NIGHT_MINUTES_PER_DAY = 1440, NIGHT_DEFAULT_DAY = 360, NIGHT_DEFAULT_NIGHT = 1080 };
+static unsigned s_night_day_start, s_night_night_start;
+static int64_t s_night_utc_minute;
+typedef struct {
+    app_weather_location_t active;
+    app_weather_location_t recent[APP_WEATHER_RECENT_LIMIT];
+    uint8_t count;
+} home_weather_settings_t;
+static home_weather_settings_t s_home_weather;
 static uint32_t s_home_weather_revision;
 static const app_weather_location_t s_legacy_weather_cities[] = {
     { .province = "北京", .city = "北京" }, { .province = "上海", .city = "上海" },
@@ -155,6 +168,39 @@ static bool weather_location_valid(const app_weather_location_t *location) {
         memchr(location->province, 0, sizeof(location->province)) &&
         memchr(location->city, 0, sizeof(location->city)) &&
         memchr(location->county, 0, sizeof(location->county));
+}
+
+static bool weather_location_equal(const app_weather_location_t *a, const app_weather_location_t *b) {
+    return !strcmp(a->province, b->province) && !strcmp(a->city, b->city) && !strcmp(a->county, b->county);
+}
+
+static bool weather_settings_valid(const home_weather_settings_t *weather) {
+    if (weather->count > APP_WEATHER_RECENT_LIMIT || !weather_location_valid(&weather->active)) return false;
+    for (unsigned i = 0; i < weather->count; ++i)
+        if (!weather->recent[i].province[0] || !weather_location_valid(&weather->recent[i])) return false;
+    return true;
+}
+
+static void home_weather_load(nvs_handle_t h) {
+    size_t size = sizeof(s_home_weather);
+    if (nvs_get_blob(h, NVS_KEY_HOME_WEATHER_STATE, &s_home_weather, &size) != ESP_OK ||
+        size != sizeof(s_home_weather) || !weather_settings_valid(&s_home_weather)) {
+        s_home_weather = (home_weather_settings_t){0};
+        size = sizeof(s_home_weather.active);
+        if (nvs_get_blob(h, NVS_KEY_HOME_WEATHER_LOCATION, &s_home_weather.active, &size) != ESP_OK ||
+            size != sizeof(s_home_weather.active) || !weather_location_valid(&s_home_weather.active)) {
+            s_home_weather.active = (app_weather_location_t){0};
+            uint8_t legacy_city = 0;
+            if (nvs_get_u8(h, NVS_KEY_HOME_WEATHER_CITY, &legacy_city) == ESP_OK &&
+                legacy_city > 0 && legacy_city <= sizeof(s_legacy_weather_cities) / sizeof(s_legacy_weather_cities[0]))
+                s_home_weather.active = s_legacy_weather_cities[legacy_city - 1];
+        }
+        if (s_home_weather.active.province[0]) {
+            s_home_weather.recent[0] = s_home_weather.active;
+            s_home_weather.count = 1;
+        }
+    }
+    if (s_home_weather.active.city[0]) s_home_weather_revision = 1;
 }
 static uint8_t s_home_goal_minutes = 30;
 static app_main_refresh_mode_t s_main_refresh;
@@ -212,6 +258,10 @@ static uint8_t s_book_px = 48;
 static uint8_t s_book_weight = 2;
 static int8_t s_book_weight_fine;
 static bool s_book_antialias = true;
+static bool reader_background_path_valid(const char *path) {
+    return path && (!*path ||
+           (!strncmp(path, "/sdcard/pictures/", 17) && !strstr(path, "/../")));
+}
 static char s_book_background[288];
 static uint8_t s_reader_full_pages = 15;
 static uint8_t s_reader_turn_effect;
@@ -314,12 +364,17 @@ static void migrate_reader_full_off(nvs_handle_t read) {
 void app_settings_init(void) {
     s_sound_feedback = true;
     s_battery_percent = false;
+    s_night_mode = false;
+    s_night_preference = APP_NIGHT_OFF;
+    s_night_day_start = NIGHT_DEFAULT_DAY;
+    s_night_night_start = NIGHT_DEFAULT_NIGHT;
+    s_night_utc_minute = -1;
     s_home_widget_options = APP_HOME_WIDGET_CLOCK | HOME_WIDGET_BACKGROUND | HOME_WIDGET_DOT_CLOCK;
     s_reader_immersive = s_reader_default_fullscreen = true;
     s_staged_shutdown = true;
     s_lock_style = s_reader_lock_style = APP_LOCK_TICKET;
     memset(s_lock_art, 0, sizeof(s_lock_art));
-    s_home_weather_location = (app_weather_location_t){0};
+    s_home_weather = (home_weather_settings_t){0};
     s_home_weather_revision = 0;
     s_reader_controls_loaded=false;s_shelf_badges=true;
     s_book_heading_style = BOOK_HEADING_DEFAULT_STYLE;
@@ -375,19 +430,22 @@ void app_settings_init(void) {
     if (s_home_component == APP_HOME_FOLDER) s_home_widget_options = APP_HOME_WIDGET_COVER;
     if (nvs_get_u8(h, NVS_KEY_SOUND_FEEDBACK, &raw) == ESP_OK && raw <= 1) s_sound_feedback = raw == 1;
     if (nvs_get_u8(h, NVS_KEY_BATTERY_PERCENT, &raw) == ESP_OK) s_battery_percent = raw == 1;
+    if (nvs_get_u8(h, NVS_KEY_NIGHT_MODE, &raw) == ESP_OK && raw <= APP_NIGHT_AUTO) {
+        s_night_preference = (app_night_mode_t)raw;
+        s_night_mode = raw == APP_NIGHT_ON;
+    }
+    uint32_t night_hours;
+    if (nvs_get_u32(h, NVS_KEY_NIGHT_HOURS, &night_hours) == ESP_OK) {
+        const unsigned day = night_hours & 0xffffu, night = night_hours >> 16;
+        if (day < NIGHT_MINUTES_PER_DAY && night < NIGHT_MINUTES_PER_DAY && day != night) {
+            s_night_day_start = day;
+            s_night_night_start = night;
+        }
+    }
     if (nvs_get_u8(h, NVS_KEY_HOME_WIDGET_MODE, &raw) == ESP_OK &&
         (raw & HOME_WIDGET_MODE_MASK) < APP_HOME_WIDGET_MODE_COUNT)
         s_home_widget_options = raw;
-    size_t weather_size = sizeof(s_home_weather_location);
-    if (nvs_get_blob(h, NVS_KEY_HOME_WEATHER_LOCATION, &s_home_weather_location, &weather_size) != ESP_OK ||
-        weather_size != sizeof(s_home_weather_location) || !weather_location_valid(&s_home_weather_location)) {
-        s_home_weather_location = (app_weather_location_t){0};
-        uint8_t legacy_city = 0;
-        if (nvs_get_u8(h, NVS_KEY_HOME_WEATHER_CITY, &legacy_city) == ESP_OK && legacy_city > 0 &&
-            legacy_city <= sizeof(s_legacy_weather_cities) / sizeof(s_legacy_weather_cities[0]))
-            s_home_weather_location = s_legacy_weather_cities[legacy_city - 1];
-    }
-    if (s_home_weather_location.city[0]) s_home_weather_revision = 1;
+    home_weather_load(h);
     raw = 30;
     s_home_goal_minutes = nvs_get_u8(h, NVS_KEY_HOME_GOAL, &raw) == ESP_OK && raw >= 5 && raw <= 180 && raw % 5 == 0 ? raw : 30;
     raw = 0;
@@ -457,7 +515,7 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_BOOK_PX, &book_px) == ESP_OK) s_book_px = valid_book_px(book_px >= 18 && book_px < BOOK_READER_PX_MIN ? BOOK_READER_PX_MIN : book_px);
     size_t background_len = sizeof(s_book_background);
     if (nvs_get_str(h, NVS_KEY_BOOK_BACKGROUND, s_book_background, &background_len) != ESP_OK ||
-        (s_book_background[0] && strncmp(s_book_background, "/sdcard/pictures/", 17))) s_book_background[0] = 0;
+        !reader_background_path_valid(s_book_background)) s_book_background[0] = 0;
     uint8_t reader_full_pages = 15;
     if (nvs_get_u8(h, NVS_KEY_READER_FULL, &reader_full_pages) == ESP_OK &&
         (reader_full_pages == 0 || reader_full_pages == 5 || reader_full_pages == 10 ||
@@ -665,6 +723,52 @@ bool app_settings_set_battery_percent(bool enabled) {
     return true;
 }
 
+bool app_settings_low_ghost(void) { return false; }
+
+bool app_settings_night_mode(void) { return s_night_mode; }
+app_night_mode_t app_settings_night_preference(void) { return s_night_preference; }
+unsigned app_settings_night_start(bool night) { return night ? s_night_night_start : s_night_day_start; }
+
+bool app_settings_night_tick(int64_t utc_minute) {
+    s_night_utc_minute = utc_minute;
+    const bool previous = s_night_mode;
+    if (s_night_preference != APP_NIGHT_AUTO) s_night_mode = s_night_preference == APP_NIGHT_ON;
+    else if (utc_minute >= 0) {
+        // Match the status clock's Beijing time. The chosen ranges may wrap midnight.
+        const unsigned local = (unsigned)((utc_minute % NIGHT_MINUTES_PER_DAY + 480) % NIGHT_MINUTES_PER_DAY);
+        const unsigned day = s_night_day_start, night = s_night_night_start;
+        const bool daylight = day < night ? local >= day && local < night : local >= day || local < night;
+        s_night_mode = !daylight;
+    }
+    return previous != s_night_mode;
+}
+
+bool app_settings_set_night_preference(app_night_mode_t mode) {
+    if ((unsigned)mode > APP_NIGHT_AUTO) return false;
+    if (mode != s_night_preference && home_preference_save(NVS_KEY_NIGHT_MODE, mode) != ESP_OK) return false;
+    s_night_preference = mode;
+    (void)app_settings_night_tick(s_night_utc_minute);
+    return true;
+}
+
+bool app_settings_set_night_start(bool night, unsigned minute) {
+    const unsigned day_start = night ? s_night_day_start : minute;
+    const unsigned night_start = night ? minute : s_night_night_start;
+    if (minute >= NIGHT_MINUTES_PER_DAY || day_start == night_start) return false;
+    if (day_start == s_night_day_start && night_start == s_night_night_start) return true;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return false;
+    err = nvs_set_u32(h, NVS_KEY_NIGHT_HOURS, day_start | (night_start << 16));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+    s_night_day_start = day_start;
+    s_night_night_start = night_start;
+    (void)app_settings_night_tick(s_night_utc_minute);
+    return true;
+}
+
 bool app_settings_sound_feedback(void) {
     return s_sound_feedback;
 }
@@ -701,7 +805,11 @@ home_clock_style_t app_settings_home_compact_clock(void) {
 bool app_settings_home_dot_weather(void) {
     return (s_home_widget_options & HOME_WIDGET_DOT_WEATHER) != 0;
 }
-const app_weather_location_t *app_settings_home_weather_location(void) { return &s_home_weather_location; }
+const app_weather_location_t *app_settings_home_weather_location(void) { return &s_home_weather.active; }
+const app_weather_location_t *app_settings_home_weather_recents(unsigned *count) {
+    if (count) *count = s_home_weather.count;
+    return s_home_weather.recent;
+}
 uint32_t app_settings_home_weather_revision(void) { return s_home_weather_revision; }
 
 bool app_settings_set_home_widgets(app_home_widget_mode_t mode, bool background, home_clock_style_t compact_clock,
@@ -719,17 +827,28 @@ bool app_settings_set_home_widgets(app_home_widget_mode_t mode, bool background,
 
 bool app_settings_set_home_weather_location(const app_weather_location_t *location) {
     if (!weather_location_valid(location)) return false;
-    if (!strcmp(location->province, s_home_weather_location.province) &&
-        !strcmp(location->city, s_home_weather_location.city) &&
-        !strcmp(location->county, s_home_weather_location.county)) return true;
+    const bool changed = !weather_location_equal(location, &s_home_weather.active);
+    home_weather_settings_t next = s_home_weather;
+    next.active = *location;
+    bool reordered = false;
+    if (location->province[0]) {
+        unsigned index = 0;
+        while (index < next.count && !weather_location_equal(location, &next.recent[index])) ++index;
+        reordered = index != 0 || next.count == 0;
+        if (index == next.count && next.count < APP_WEATHER_RECENT_LIMIT) ++next.count;
+        if (index == APP_WEATHER_RECENT_LIMIT) --index;
+        memmove(next.recent + 1, next.recent, index * sizeof(*next.recent));
+        next.recent[0] = *location;
+    }
+    if (!changed && !reordered) return true;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t result = nvs_set_blob(h, NVS_KEY_HOME_WEATHER_LOCATION, location, sizeof(*location));
+    esp_err_t result = nvs_set_blob(h, NVS_KEY_HOME_WEATHER_STATE, &next, sizeof(next));
     if (result == ESP_OK) result = nvs_commit(h);
     nvs_close(h);
     if (result != ESP_OK) return false;
-    s_home_weather_location = *location;
-    if (++s_home_weather_revision == 0) s_home_weather_revision = 1;
+    s_home_weather = next;
+    if (changed && ++s_home_weather_revision == 0) s_home_weather_revision = 1;
     return true;
 }
 
@@ -877,18 +996,50 @@ bool app_settings_set_lock_art_source(uint8_t style, app_lock_art_source_t sourc
 }
 
 const char* app_settings_bookmark_path(void) { return s_bookmark; }
-void app_settings_set_bookmark_path(const char *path) {
-    const char *ext=path?strrchr(path,'.'):NULL;
-    if(!path || (path[0] && (strncmp(path,"/sdcard/",8)||!ext||strcasecmp(ext,".png"))) ||
-        strnlen(path,sizeof(s_bookmark))>=sizeof(s_bookmark)) return;
+bool app_settings_use_reader_bookmark(const char *path) {
+    if (!path || strncmp(path, "/sdcard/", 8) || !book_lock_bookmark_source_supported(path) ||
+        strnlen(path, sizeof(s_bookmark)) >= sizeof(s_bookmark)) return false;
+    const bool same_path = !strcmp(path, s_bookmark);
+    if (same_path && s_reader_lock_style == APP_LOCK_PNG_COVER) return true;
     nvs_handle_t h;
-    if(nvs_open(NVS_NS,NVS_READWRITE,&h)!=ESP_OK)return;
-    esp_err_t err=nvs_set_str(h,NVS_KEY_BOOKMARK,path);
-    if(err==ESP_OK)err=nvs_commit(h);
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = same_path ? ESP_OK : nvs_set_str(h, NVS_KEY_BOOKMARK, path);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_READER_LOCK_STYLE, APP_LOCK_PNG_COVER);
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err != ESP_OK) {
+        if (!same_path) (void)nvs_set_str(h, NVS_KEY_BOOKMARK, s_bookmark);
+        (void)nvs_set_u8(h, NVS_KEY_READER_LOCK_STYLE, s_reader_lock_style);
+        (void)nvs_commit(h);
+    }
     nvs_close(h);
-    if(err==ESP_OK)strlcpy(s_bookmark,path,sizeof(s_bookmark));
+    if (err != ESP_OK) return false;
+    if (!same_path) strlcpy(s_bookmark, path, sizeof(s_bookmark));
+    s_reader_lock_style = APP_LOCK_PNG_COVER;
+    return true;
 }
 const char* app_settings_wallpaper_path(void) { return s_wallpaper; }
+bool app_settings_use_lock_wallpaper(const char *path) {
+    if (!valid_lock_art_path(path) || strnlen(path, sizeof(s_wallpaper)) >= sizeof(s_wallpaper)) return false;
+    const bool same_path = !strcmp(path, s_wallpaper);
+    if (same_path && s_lock_style == APP_LOCK_WALLPAPER) return true;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_READER_LOCK_STYLE, s_reader_lock_style);
+    if (err == ESP_OK && !same_path) err = nvs_set_str(h, NVS_KEY_WALLPAPER, path);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_LOCK_STYLE, APP_LOCK_WALLPAPER);
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err != ESP_OK) {
+        if (!same_path) (void)nvs_set_str(h, NVS_KEY_WALLPAPER, s_wallpaper);
+        (void)nvs_set_u8(h, NVS_KEY_LOCK_STYLE, s_lock_style);
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+    if (!same_path) strlcpy(s_wallpaper, path, sizeof(s_wallpaper));
+    s_lock_style = APP_LOCK_WALLPAPER;
+    return true;
+}
+
 void app_settings_set_wallpaper_path(const char* path) {
     if (!path || (path[0] && strncmp(path, "/sdcard/", 8)) ||
         strnlen(path, sizeof(s_wallpaper)) >= sizeof(s_wallpaper)) return;
@@ -995,8 +1146,8 @@ void app_settings_set_book_px(uint8_t px) {
 
 const char *app_settings_book_background_path(void) { return s_book_background; }
 bool app_settings_set_book_background_path(const char *path) {
-    if (!path || (path[0] && strncmp(path, "/sdcard/pictures/", 17)) ||
-        strnlen(path, sizeof(s_book_background)) >= sizeof(s_book_background) || strstr(path, "/../")) return false;
+    if (!path || strnlen(path, sizeof(s_book_background)) >= sizeof(s_book_background) ||
+        !reader_background_path_valid(path)) return false;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
     esp_err_t err = nvs_set_str(h, NVS_KEY_BOOK_BACKGROUND, path);
@@ -1004,6 +1155,37 @@ bool app_settings_set_book_background_path(const char *path) {
     nvs_close(h);
     if (err != ESP_OK) return false;
     strlcpy(s_book_background, path, sizeof(s_book_background));
+    return true;
+}
+
+static esp_err_t reader_write_background_edges(nvs_handle_t h, uint32_t edges) {
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_BOOK_MARGIN, edge_pair_projection(edges, READER_EDGE_LEFT));
+    if (err == ESP_OK)
+        err = nvs_set_u8(h, NVS_KEY_BOOK_MARGIN_Y, edge_pair_projection(edges, READER_EDGE_TOP));
+    if (err == ESP_OK) err = nvs_set_u32(h, NVS_KEY_BOOK_EDGES, edges);
+    return err;
+}
+
+bool app_settings_try_book_background_layout(const char *path, uint32_t edges) {
+    if (edges == s_book_edges) return app_settings_set_book_background_path(path);
+    if (!path || strnlen(path, sizeof(s_book_background)) >= sizeof(s_book_background) ||
+        !reader_background_path_valid(path) || !reader_edges_valid(edges)) return false;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = reader_write_background_edges(h, edges);
+    if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_BOOK_BACKGROUND, path);
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err != ESP_OK) {
+        (void)reader_write_background_edges(h, s_book_edges);
+        (void)nvs_set_str(h, NVS_KEY_BOOK_BACKGROUND, s_book_background);
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+    strlcpy(s_book_background, path, sizeof(s_book_background));
+    s_book_edges = edges;
+    s_book_margin = edge_pair_projection(edges, READER_EDGE_LEFT);
+    s_book_margin_y = edge_pair_projection(edges, READER_EDGE_TOP);
     return true;
 }
 
@@ -1379,11 +1561,10 @@ static uint32_t backup_background_checksum(const settings_backup_background_t *b
     for (size_t i = 0; i < sizeof(background->path); ++i) hash = (hash ^ (uint8_t)background->path[i]) * 16777619u;
     return hash;
 }
-static bool backup_background_valid(const settings_backup_background_t *background) {
+static bool backup_image_checksum_valid(const settings_backup_background_t *background) {
     uint32_t stored = 0;
     for (unsigned i = 0; i < 4; ++i) stored |= (uint32_t)background->checksum[i] << (i * 8);
     return strnlen(background->path, sizeof(background->path)) < sizeof(background->path) &&
-        (!background->path[0] || !strncmp(background->path, "/sdcard/pictures/", 17)) &&
         stored == backup_background_checksum(background);
 }
 typedef struct { uint8_t component, minutes, checksum[4]; } settings_backup_home_t;
@@ -1773,10 +1954,14 @@ static esp_err_t backup_apply_stream_raw(FILE *file, bool apply) {
     has_wifi = ok && version >= 7;
     if (has_wifi) ok = fread(&wifi, 1, sizeof(wifi), file) == sizeof(wifi) && backup_wifi_valid(&wifi);
     if (ok && version >= 14) ok = fread(&background, 1, sizeof(background), file) == sizeof(background) &&
-        backup_background_valid(&background) && backup_path_valid(background.path, sizeof(background.path));
+        backup_image_checksum_valid(&background) &&
+        (!strcmp(background.path, "@builtin/wide-frame") ||
+         ((!background.path[0] || !strncmp(background.path, "/sdcard/pictures/", 17)) &&
+          backup_path_valid(background.path, sizeof(background.path))));
     if (ok && version >= 16) ok = fread(&home, 1, sizeof(home), file) == sizeof(home) && backup_home_valid(&home);
     if(ok && version>=18)ok=fread(&bookmark,1,sizeof(bookmark),file)==sizeof(bookmark)&&
-        backup_background_valid(&bookmark)&&backup_path_valid(bookmark.path,sizeof(bookmark.path));
+        backup_image_checksum_valid(&bookmark) && backup_path_valid(bookmark.path, sizeof(bookmark.path)) &&
+        (!bookmark.path[0] || book_lock_bookmark_source_supported(bookmark.path));
     reader_controls_config_t controls=reader_controls_defaults(KIIKO_BOARD_METALIO47);
     if(ok&&version>=24)ok=fread(&controls,1,sizeof(controls),file)==sizeof(controls)&&reader_controls_valid(&controls);
     reader_controls_normalize(&controls);
@@ -1920,7 +2105,8 @@ static esp_err_t backup_apply_stream_raw(FILE *file, bool apply) {
     if(err==ESP_OK)err=nvs_set_u8(h,NVS_KEY_BOOK_PARA_FULL,restored_para+100);
     BACKUP_SET_U8(NVS_KEY_SHELF_STYLE, BK_SHELF);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_SHELF_V22, 1);
-    if (background.path[0] && !backup_file_exists(background.path, false)) background.path[0] = 0;
+    if (background.path[0] && (!reader_background_path_valid(background.path) ||
+        !backup_file_exists(background.path, false))) background.path[0] = 0;
     BACKUP_SET_STR(NVS_KEY_BOOK_BACKGROUND, background.path);
     BACKUP_SET_STR(NVS_KEY_FONT, backup.font);
     BACKUP_SET_STR(NVS_KEY_SYS_FONT, backup.system_font);

@@ -7,7 +7,13 @@
 #include <stddef.h>
 esp_err_t test_host_init(void);
 esp_err_t test_host_deinit(void);
-typedef struct { int max_freq_khz, slot; esp_err_t (*init)(void); esp_err_t (*deinit)(void); } sdmmc_host_t;
+typedef struct {
+    int max_freq_khz, slot;
+    esp_err_t (*init)(void);
+    esp_err_t (*deinit)(void);
+    void *dma_aligned_buffer;
+    size_t unaligned_multi_block_rw_max_chunk_size;
+} sdmmc_host_t;
 typedef struct {
     int width, clk, cmd, d0, d1, d2, d3, cd, wp, flags;
 } sdmmc_slot_config_t;

@@ -1,8 +1,10 @@
 /*
  * 中文：PICO机内存储检查与备份后重建；默认检查不删除数据。
  * English: Pico storage checks and verified-backup rebuild; checks never delete data.
- * 冻结：只重建固定storage分区；备份和源读回一致且第二次确认后才可擦除，不写NVS/TF格式/VCOM。
- * Frozen: rebuild only the fixed storage partition after verified backup and second confirmation; never erase NVS/TF or change VCOM.
+ * 冻结：只重建当前布局的固定机内数据分区。PICO 单应用布局的字体区也需要修复入口，供旧格式升级后恢复。
+ * 备份、原分区读回一致且第二次确认后才可擦除目标分区；不擦除 NVS 或 TF 卡，不改 VCOM。
+ * Frozen: rebuild only the fixed internal volume for the active layout. Include the PICO single-app font volume
+ * for recovery after an incompatible format. Require verified backup and second confirmation. Retain NVS, TF and VCOM.
  */
 #pragma once
 #include <stdbool.h>

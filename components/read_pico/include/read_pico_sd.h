@@ -57,6 +57,8 @@ bool read_pico_sd_io_ready(void);
 #if !KIIKO_BOARD_METALIO47
 /// Mounted card identity and mount generation from the driver snapshot, without card I/O.
 bool read_pico_sd_cover_identity(uint32_t *media, uint32_t *mount);
+/// 只读状态，容量扫描期间不等待 FAT 锁。/ Snapshot the capacity worker without waiting for the FAT lock.
+bool read_pico_sd_space_busy(void);
 #endif
 /// 消费者全部释放后调用；ESP_OK表示已排队，NOT_FINISHED表示其他生命周期操作忙。
 /// Call after all consumers release handles; ESP_OK means queued, NOT_FINISHED means another lifecycle owner is busy.

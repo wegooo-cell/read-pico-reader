@@ -40,8 +40,8 @@ bool read_pico_webp_info(const uint8_t *data, size_t size, read_pico_webp_info_t
     return true;
 }
 
-bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
-                           uint8_t **out, unsigned *width, unsigned *height) {
+static bool webp_decode_plane(const uint8_t *data, size_t size, size_t max_pixels, bool rgba,
+                              uint8_t **out, unsigned *width, unsigned *height) {
     if (!out || !width || !height) return false;
     *out = NULL;
     *width = *height = 0;
@@ -71,16 +71,18 @@ bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
     }
 
     const size_t pixels = (size_t)scaled_width * scaled_height;
-    if (pixels > SIZE_MAX / 2) return false;
+    const size_t channels = rgba ? 4 : 2;
+    if (pixels > SIZE_MAX / channels) return false;
+    const size_t bytes = pixels * channels;
 #ifdef ESP_PLATFORM
     // Scaling only bounds the output plane. Lossless and alpha decoding can also keep
     // a source-sized plane, so budget for that separately.
     size_t source_pixels = (size_t)source_width * source_height;
     size_t scratch = source_pixels * (features.format == 2 ? 5u : features.has_alpha ? 2u : 0u);
     size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (scratch + pixels * 2 + 512u * 1024u > available) return false;
+    if (scratch + bytes + 512u * 1024u > available) return false;
 #endif
-    uint8_t *plane = heap_caps_malloc(pixels * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *plane = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!plane) return false;
 
     WebPDecoderConfig config;
@@ -88,11 +90,11 @@ bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
     config.options.use_scaling = scaled ? 1 : 0;
     config.options.scaled_width = (int)scaled_width;
     config.options.scaled_height = (int)scaled_height;
-    config.output.colorspace = MODE_RGB_565;
+    config.output.colorspace = rgba ? MODE_RGBA : MODE_RGB_565;
     config.output.is_external_memory = 1;
     config.output.u.RGBA.rgba = plane;
-    config.output.u.RGBA.stride = (int)(scaled_width * 2);
-    config.output.u.RGBA.size = pixels * 2;
+    config.output.u.RGBA.stride = (int)(scaled_width * channels);
+    config.output.u.RGBA.size = bytes;
 
     const VP8StatusCode status = WebPDecode(data, size, &config);
     if (status != VP8_STATUS_OK) { heap_caps_free(plane); return false; }
@@ -102,14 +104,28 @@ bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
     // libwebp writes RGB565 as bytes [high rg, low gb] (its default byte order), while the tree's
     // other decode path (esp_jpeg) yields native uint16 words. Normalise to the latter, otherwise
     // the channels are split wrong and the grayscale comes out tinted.
-    for (size_t i = 0; i < pixels; ++i) {
-        uint8_t *pixel = plane + i * 2;
-        const uint8_t high = pixel[0];
-        pixel[0] = pixel[1];
-        pixel[1] = high;
+    if (!rgba) {
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t *pixel = plane + i * 2;
+            const uint8_t high = pixel[0];
+            pixel[0] = pixel[1];
+            pixel[1] = high;
+        }
     }
     *out = plane;
     *width = scaled_width;
     *height = scaled_height;
     return true;
 }
+
+bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
+                           uint8_t **out, unsigned *width, unsigned *height) {
+    return webp_decode_plane(data, size, max_pixels, false, out, width, height);
+}
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+bool read_pico_webp_rgba(const uint8_t *data, size_t size, size_t max_pixels,
+                         uint8_t **out, unsigned *width, unsigned *height) {
+    return webp_decode_plane(data, size, max_pixels, true, out, width, height);
+}
+#endif

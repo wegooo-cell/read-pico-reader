@@ -26,6 +26,20 @@
 #include "ui_kit.h"
 #include "settings.h"
 #include "ui_click_feedback.h"
+#if KIIKO_PICO_RESCUE_LAYOUT
+#include "esp_timer.h"
+#include "setup_state.h"
+static int64_t s_staged_notice_until;
+static bool s_staged_notice_drawn;
+
+void ui_nav_show_staged_progress(int64_t now_ms) {
+    s_staged_notice_until = now_ms + 4000;
+}
+
+static bool staged_notice_visible(void) {
+    return s_staged_notice_until > esp_timer_get_time() / 1000;
+}
+#endif
 #if KIIKO_BOARD_METALIO47
 #include "metalio_hw.h"
 #else
@@ -192,9 +206,8 @@ static uint8_t paint_bottom_hint_background(uint8_t *fb) {
     return bottom_hint_key_gray(background);
 }
 
-void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages) {
+static void draw_page_keys(uint8_t *fb, int page, int pages, uint8_t key_gray, bool horizontal) {
     s_back_hint_visible = false;
-    const uint8_t key_gray = paint_bottom_hint_background(fb);
     for (int key = UI_KEY_1; key <= UI_KEY_3; ++key) {
         const EpdRect area = page_key_rect(key);
         const int center = area.x + area.width / 2;
@@ -203,10 +216,20 @@ void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages) {
             ui_nav_draw_return_icon(fb, center, 1191);
         } else {
             const bool enabled = ui_nav_page_key_step(key, page, pages) != page;
-            ui_draw_icon_aa(fb, center, 1191, 38, key == UI_KEY_1 ? UI_ICON_ARROW_UP : UI_ICON_ARROW_DOWN,
-                            enabled ? UI_GRAY_BLACK : UI_GRAY_LIGHT);
+            const ui_icon_t icon = horizontal
+                ? (key == UI_KEY_1 ? UI_ICON_CHEVRON_LEFT : UI_ICON_CHEVRON_RIGHT)
+                : (key == UI_KEY_1 ? UI_ICON_ARROW_UP : UI_ICON_ARROW_DOWN);
+            ui_draw_icon_aa(fb, center, 1191, 38, icon, enabled ? UI_GRAY_BLACK : UI_GRAY_LIGHT);
         }
     }
+}
+
+void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages) {
+    draw_page_keys(fb, page, pages, paint_bottom_hint_background(fb), false);
+}
+
+void ui_nav_draw_image_keys(uint8_t *fb, int page, int pages) {
+    draw_page_keys(fb, page, pages, UI_GRAY_WHITE, true);
 }
 
 static void draw_back_key(uint8_t *fb, uint8_t key) {
@@ -258,7 +281,11 @@ EpdRect ui_nav_status_area(void) { return (EpdRect){0,12,UI_LOCK_WIDTH,56}; }
 
 static void status_repaint(uint8_t *fb) {
     // 局刷沿用当前状态栏的浅灰或白底。/ Keep the current gray or white status-bar background.
+#if KIIKO_PICO_RESCUE_LAYOUT
+    const uint8_t background = ui_read_pixel(fb, 8, 16) * 17;
+#else
     uint8_t background=ui_read_pixel(fb,0,0)==(UI_NAV_BACKGROUND_GRAY>>4)?UI_NAV_BACKGROUND_GRAY:UI_GRAY_WHITE;
+#endif
     epd_fill_rect(ui_nav_status_area(),background,fb);
     ui_nav_status(fb);
 }
@@ -270,7 +297,23 @@ bool ui_nav_refresh_power(uint8_t *fb) {
 }
 
 #if !KIIKO_BOARD_METALIO47
+bool ui_nav_status_power_changed(const uint8_t *fb) {
+    return ui_status_visible(fb) && s_power_signature != power_signature(status_radios());
+}
+
+void ui_nav_status_regions(EpdRect areas[UI_STATUS_REGION_COUNT]) {
+    const EpdRect bar = ui_nav_status_area();
+    // The driver masks unchanged pixels inside each section, including glyphs that cross a split.
+    const int signature = 192, indicators = 492;
+    areas[0] = (EpdRect){0, bar.y, signature, bar.height};
+    areas[1] = (EpdRect){signature, bar.y, indicators - signature, bar.height};
+    areas[2] = (EpdRect){indicators, bar.y, bar.width - indicators, bar.height};
+}
+
 bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (s_staged_notice_drawn != staged_notice_visible()) minute_changed = true;
+#endif
     if (!minute_changed) return ui_nav_refresh_power(fb);
     if (!ui_status_visible(fb)) return false;
     status_repaint(fb);
@@ -326,30 +369,27 @@ void ui_nav_draw(uint8_t *fb, int active) {
 }
 
 #else
-ui_icon_t ui_nav_tab_icon(int tab) {
-    static const ui_icon_t icons[] = {
-        UI_ICON_HOUSE, UI_ICON_NAV_SHELF_BOOK, UI_ICON_TABLER_FOLDER_UP, UI_ICON_HEROICONS_ADJUSTMENTS_HORIZONTAL,
+static int nav_tab_center_x(int tab) { return (tab * 2 + 1) * UI_LOCK_WIDTH / 8; }
+static int nav_tab_center_y(void) { return (UI_NAV_SELECTION_TOP + UI_NAV_SELECTION_BOTTOM) / 2; }
+
+ui_icon_t ui_nav_tab_icon(int tab, bool selected) {
+    static const ui_icon_t outline[] = {
+        UI_ICON_HOUSE, UI_ICON_NAV_SHELF_BOOK, UI_ICON_NAV_FILES_OUTLINE, UI_ICON_HEROICONS_ADJUSTMENTS_HORIZONTAL,
     };
-    return icons[tab];
-}
-static void draw_tab_icons(uint8_t *fb, bool clear_icons) {
-    const int y = (UI_NAV_SELECTION_TOP + UI_NAV_SELECTION_BOTTOM) / 2;
-    const uint8_t background = clear_icons ? ui_read_pixel(fb, UI_LOCK_WIDTH / 2, y) << 4 : 0;
-    for (int tab = 0; tab < 4; ++tab) {
-        const int x = (tab * 2 + 1) * UI_LOCK_WIDTH / 8;
-        if (clear_icons) {
-            const int size = UI_NAV_TAB_ICON_PX + 4;
-            ui_fill_rect_fast((EpdRect){x - size / 2, y - size / 2, size, size}, background, fb);
-        }
-        ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, ui_nav_tab_icon(tab), UI_GRAY_BLACK);
-    }
+    static const ui_icon_t current[] = {
+        UI_ICON_NAV_HOME_SELECTED, UI_ICON_NAV_SHELF_SELECTED, UI_ICON_NAV_FILES_SELECTED, UI_ICON_NAV_SETTINGS_SELECTED,
+    };
+    return selected ? current[tab] : outline[tab];
 }
 
-EpdRect ui_nav_draw_selection(uint8_t *fb, int active) {
-    (void)active;
-    draw_tab_icons(fb, true);
-    return (EpdRect){0, UI_NAV_SELECTION_TOP, UI_LOCK_WIDTH,
-                     UI_NAV_SELECTION_BOTTOM - UI_NAV_SELECTION_TOP};
+EpdRect ui_nav_draw_settings_midpoint(uint8_t *fb) {
+    const int x = nav_tab_center_x(3), y = nav_tab_center_y();
+    const int side = UI_NAV_TAB_ICON_PX + 4;
+    const uint8_t background = ui_read_pixel(fb, UI_LOCK_WIDTH / 2, y) << 4;
+    const EpdRect area = {x - side / 2, y - side / 2, side, side};
+    ui_fill_rect_fast(area, background, fb);
+    ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, UI_ICON_NAV_SETTINGS_MIDPOINT, UI_GRAY_BLACK);
+    return area;
 }
 
 void ui_nav_draw(uint8_t *fb, int active) {
@@ -371,7 +411,13 @@ void ui_nav_draw(uint8_t *fb, int active) {
                            44, ui_main_module_gray());
         break;
     }
-    draw_tab_icons(fb, false);
+    const int y = nav_tab_center_y();
+    for (int tab = 0; tab < 4; ++tab) {
+        const int x = nav_tab_center_x(tab);
+        const ui_icon_t icon = ui_nav_tab_icon(tab, tab == active);
+        ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, icon, UI_GRAY_BLACK);
+        ui_click_feedback_register(fb, (EpdRect){x - 30, y - 30, 60, 60}, UI_CLICK_NAV, icon);
+    }
 }
 #endif
 
@@ -459,7 +505,12 @@ void ui_nav_status(uint8_t *fb) {
     available = 2 * (group_left - 12 - UI_LOCK_WIDTH / 2);
     if (available < signature_width) signature_width = available > 0 ? available : 0;
     char signature[96];
-    snprintf(signature, sizeof(signature), "%s", app_settings_status_signature());
+    const char *status = app_settings_status_signature();
+#if KIIKO_PICO_RESCUE_LAYOUT
+    s_staged_notice_drawn = staged_notice_visible();
+    if (s_staged_notice_drawn) status = app_setup_english() ? "Progress queued" : "进度暂存，待同步";
+#endif
+    snprintf(signature, sizeof(signature), "%s", status);
     status_fit_signature(signature, signature_width);
     if (signature[0]) status_text(fb, UI_LOCK_WIDTH / 2, status_center_y, UI_STATUS_SIGNATURE_PX,
                                   signature, EPD_DRAW_ALIGN_CENTER);

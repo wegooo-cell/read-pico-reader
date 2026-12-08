@@ -72,12 +72,16 @@ static void restore_local(void) {
 }
 
 esp_err_t usb_storage_start(void) {
-    book_lock_collage_invalidate();
-    if (!(book_cover_jobs_quiesce(2000) && ui_avatar_quiesce(2000))) return ESP_ERR_NOT_FINISHED;
     if (s_cleanup_pending) return ESP_ERR_INVALID_STATE;
     if (s_active) return ESP_OK;
     read_pico_sd_info_t info = {0};
-    if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted) return ESP_ERR_INVALID_STATE;
+    const esp_err_t card_status = read_pico_sd_get_info(&info);
+    if (card_status == ESP_ERR_NOT_FINISHED) return ESP_ERR_NOT_FINISHED;
+    if (card_status != ESP_OK || !info.mounted) return ESP_ERR_INVALID_STATE;
+    book_lock_collage_invalidate();
+    const bool covers_ready = book_cover_jobs_quiesce(0);
+    const bool avatar_ready = ui_avatar_quiesce(0);
+    if (!covers_ready || !avatar_ready) return ESP_ERR_NOT_FINISHED;
     // 字体文件在 SD 上，先关闭句柄再卸载。/ Close the SD-backed font before unmounting.
     if (!ttf_font_is_builtin()) ttf_font_open_builtin();
     esp_err_t err = read_pico_sd_sync();

@@ -16,6 +16,20 @@ typedef struct {
     bool valid;
     bool aqi_valid;
 } home_weather_result_t;
+typedef struct {
+    uint32_t version;
+    int64_t fetched_at;
+    app_weather_location_t location;
+    home_weather_result_t weather;
+} home_weather_cache_t;
+
+enum {
+    HOME_WEATHER_CACHE_VERSION = 1,
+    HOME_WEATHER_REFRESH_MS = 4 * 60 * 60 * 1000,
+    HOME_WEATHER_EXPIRY_MS = 12 * 60 * 60 * 1000,
+    HOME_WEATHER_RETRY_MS = 30 * 60 * 1000,
+};
+static const char s_weather_cache_key[] = "home_w_cache";
 static home_widget_menu_t s_widget_menu;
 static home_widget_menu_t s_city_return_menu;
 static app_home_widget_mode_t s_widget_draft;
@@ -25,11 +39,11 @@ static bool s_widget_draft_dot_weather;
 static const char *s_widget_notice;
 static home_weather_state_t s_weather_state;
 static home_weather_result_t s_weather, s_weather_job_result;
-static bool s_weather_job_pending, s_weather_job_done, s_widget_dirty, s_weather_dirty;
-static bool s_weather_connecting, s_weather_requested;
+static bool s_weather_job_pending, s_weather_job_done, s_weather_dirty;
+static bool s_weather_connecting;
 static uint32_t s_weather_schedule_revision;
-static app_weather_location_t s_weather_job_location;
-static int64_t s_weather_last_slot, s_weather_next_attempt, s_weather_received_ms;
+static app_weather_location_t s_weather_location, s_weather_job_location;
+static int64_t s_weather_due_ms, s_weather_expires_ms, s_weather_next_attempt;
 static int64_t s_widget_clock_minute;
 static portMUX_TYPE s_weather_lock = portMUX_INITIALIZER_UNLOCKED;
 static const EpdRect s_widget_background = {36, 871, 612, 60};
@@ -512,6 +526,18 @@ static void draw_home_weather_wide(uint8_t *fb, EpdRect r, bool background) {
     const int x = split + 39;
     const int text_width = r.x + r.width - 24 - x;
     const char *place = home_weather_place();
+    const app_weather_location_t *location = app_settings_home_weather_location();
+    if (*place) {
+        char label[sizeof(location->city) + sizeof(location->county) + 8];
+        if (location->county[0])
+            snprintf(label, sizeof(label), "%s · %s", location->city, location->county);
+        else
+            snprintf(label, sizeof(label), "%s", place);
+        int size = 24;
+        const int width = ui_text_fixed_width_px(size, label);
+        if (width > text_width) size = size * text_width / width;
+        ui_text_composite_vc(fb, x, r.y + 42, size, label, EPD_DRAW_ALIGN_LEFT, 0x44);
+    }
     char temperature[12] = "--";
     if (valid) snprintf(temperature, sizeof(temperature), "%d", s_weather.temperature);
     const int number_limit = text_width - ui_text_fixed_width_px(35, "°C") - 8;
@@ -739,15 +765,16 @@ static bool home_city_next(const char **cursor, home_city_entry_t *entry) {
     return false;
 }
 
+static const char *const s_city_suffixes[] = {
+    "特别行政区", "维吾尔自治区", "壮族自治区", "回族自治区", "自治区",
+    "自治州", "自治县", "新区", "地区", "省", "市", "区", "县", "旗",
+};
+
 static size_t home_city_name_length(const char *name) {
-    static const char *const suffixes[] = {
-        "特别行政区", "维吾尔自治区", "壮族自治区", "回族自治区", "自治区",
-        "自治县", "省", "市", "区", "县",
-    };
     const size_t length = strlen(name);
-    for (unsigned i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
-        const size_t suffix = strlen(suffixes[i]);
-        if (length > suffix && !memcmp(name + length - suffix, suffixes[i], suffix))
+    for (unsigned i = 0; i < sizeof(s_city_suffixes) / sizeof(*s_city_suffixes); ++i) {
+        const size_t suffix = strlen(s_city_suffixes[i]);
+        if (length > suffix && !memcmp(name + length - suffix, s_city_suffixes[i], suffix))
             return length - suffix;
     }
     return length;
@@ -763,29 +790,96 @@ static bool home_city_same(const app_weather_location_t *a, const app_weather_lo
         !strcmp(a->city, b->city) && !strcmp(a->county, b->county);
 }
 
+enum { HOME_CITY_EXACT, HOME_CITY_PREFIX, HOME_CITY_PARTIAL, HOME_CITY_NO_MATCH };
+
+static void home_city_compact_query(const char *input, char *out, bool remove_suffixes) {
+    while (*input) {
+        size_t skip = 0;
+        if (strchr(" \t\r\n-/.'", *input)) skip = 1;
+        else if (!strncmp(input, "·", sizeof("·") - 1)) skip = sizeof("·") - 1;
+        else if (!strncmp(input, "　", sizeof("　") - 1)) skip = sizeof("　") - 1;
+        else if (remove_suffixes) {
+            for (unsigned i = 0; i < sizeof(s_city_suffixes) / sizeof(*s_city_suffixes); ++i) {
+                const size_t length = strlen(s_city_suffixes[i]);
+                if (!strncmp(input, s_city_suffixes[i], length)) {
+                    skip = length;
+                    break;
+                }
+            }
+        }
+        if (skip) input += skip;
+        else {
+            const char byte = *input++;
+            *out++ = byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+        }
+    }
+    *out = 0;
+}
+
+static unsigned home_city_match_name(const char *name, const char *query) {
+    const size_t length = strlen(query);
+    if (!length) return HOME_CITY_NO_MATCH;
+    if (!strcmp(name, query)) return HOME_CITY_EXACT;
+    if (!strncmp(name, query, length)) return HOME_CITY_PREFIX;
+    return strstr(name, query) ? HOME_CITY_PARTIAL : HOME_CITY_NO_MATCH;
+}
+
+static unsigned home_city_rank(const home_city_entry_t *entry, const char *query, const char *plain) {
+    const app_weather_location_t *place = &entry->place;
+    const char *name = place->county[0] ? place->county : place->city;
+    if (!strcmp(name, query) || home_city_name_equal(name, query) ||
+        !strcasecmp(entry->pinyin, query)) return HOME_CITY_EXACT;
+    const char *match = strstr(entry->pinyin, query);
+    unsigned rank = match == entry->pinyin ? HOME_CITY_PREFIX :
+        match ? HOME_CITY_PARTIAL : HOME_CITY_NO_MATCH;
+    const unsigned name_rank = home_city_match_name(name, query);
+    if (name_rank < rank) rank = name_rank;
+
+    char qualified[sizeof(*place) + 1];
+    const int city = (int)home_city_name_length(place->city);
+    const int district = (int)home_city_name_length(place->county);
+    snprintf(qualified, sizeof(qualified), "%.*s%.*s", city, place->city, district, place->county);
+    // A bare city name selects its own station. District names can also be scoped with city/province.
+    if (strcmp(qualified, place->city) || strcmp(place->province, place->city)) {
+        const unsigned city_rank = home_city_match_name(qualified, plain);
+        if (city_rank < rank) rank = city_rank;
+    }
+    if (strcmp(place->province, place->city)) {
+        snprintf(qualified, sizeof(qualified), "%.*s%.*s%.*s",
+                 (int)home_city_name_length(place->province), place->province, city, place->city,
+                 district, place->county);
+        const unsigned province_rank = home_city_match_name(qualified, plain);
+        if (province_rank < rank) rank = province_rank;
+    }
+    return rank;
+}
+
 static bool home_city_lookup(const char *query, home_city_matches_t *matches) {
     *matches = (home_city_matches_t){0};
+    char compact[sizeof(s_city_query)], plain[sizeof(s_city_query)];
+    if (strnlen(query, sizeof(compact)) >= sizeof(compact)) return false;
+    home_city_compact_query(query, compact, false);
+    if (!compact[0]) return true;
+    home_city_compact_query(compact, plain, true);
     char *table = home_city_table();
     if (!table) return false;
-    const size_t length = strlen(query);
-    for (unsigned pass = 0; pass < 3; ++pass) {
-        const bool best_exact = pass < 2 && !matches->count;
-        const char *cursor = table;
-        home_city_entry_t entry;
-        while (home_city_next(&cursor, &entry)) {
-            const char *name = entry.place.county[0] ? entry.place.county : entry.place.city;
-            const unsigned rank = !strcmp(name, query) || !strcasecmp(entry.pinyin, query) ? 0
-                : home_city_name_equal(name, query) ? 1
-                : strstr(name, query) || !strncasecmp(entry.pinyin, query, length) ? 2 : 3;
-            if (rank != pass) continue;
-            if (matches->count == HOME_CITY_MATCH_LIMIT) {
-                matches->more = true;
-                free(table);
-                return true;
-            }
-            matches->places[matches->count++] = entry.place;
-            if (best_exact) ++matches->exact_count;
-        }
+    uint8_t ranks[HOME_CITY_MATCH_LIMIT];
+    const char *cursor = table;
+    home_city_entry_t entry;
+    while (home_city_next(&cursor, &entry)) {
+        const unsigned rank = home_city_rank(&entry, compact, plain);
+        if (rank == HOME_CITY_NO_MATCH) continue;
+        if (rank == HOME_CITY_EXACT) ++matches->exact_count;
+        unsigned index = 0;
+        while (index < matches->count && ranks[index] <= rank) ++index;
+        if (matches->count == HOME_CITY_MATCH_LIMIT) matches->more = true;
+        if (index == HOME_CITY_MATCH_LIMIT) continue;
+        if (matches->count < HOME_CITY_MATCH_LIMIT) ++matches->count;
+        const size_t tail = matches->count - index - 1;
+        memmove(matches->places + index + 1, matches->places + index, tail * sizeof(*matches->places));
+        memmove(ranks + index + 1, ranks + index, tail * sizeof(*ranks));
+        matches->places[index] = entry.place;
+        ranks[index] = rank;
     }
     free(table);
     return true;
@@ -952,23 +1046,75 @@ static void home_weather_worker(void *argument) {
     vTaskDelete(NULL);
 }
 
-static int64_t home_weather_slot(int64_t minute) {
-    if (minute < 0) return -1;
-    const int64_t china = minute + 8 * 60;
-    return china % (24 * 60) < 8 * 60 ? -1 : china / (4 * 60);
+static bool home_weather_valid_time(int64_t seconds) {
+    return seconds >= 1704067200 && seconds <= 4102444799LL;
 }
 
-static void home_weather_request_started(int64_t slot) {
-    s_weather_requested = true;
-    s_weather_last_slot = slot;
+static bool home_weather_read_cache(home_weather_cache_t *cache) {
+    nvs_handle_t handle;
+    if (nvs_open(KIIKO_BOARD_SETTINGS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t size = sizeof(*cache);
+    const esp_err_t err = nvs_get_blob(handle, s_weather_cache_key, cache, &size);
+    nvs_close(handle);
+    return err == ESP_OK && size == sizeof(*cache) && cache->version == HOME_WEATHER_CACHE_VERSION &&
+        memchr(cache->location.province, 0, sizeof(cache->location.province)) &&
+        memchr(cache->location.city, 0, sizeof(cache->location.city)) &&
+        memchr(cache->location.county, 0, sizeof(cache->location.county)) &&
+        home_city_same(&cache->location, &s_weather_location) && cache->weather.valid &&
+        memchr(cache->weather.condition, 0, sizeof(cache->weather.condition)) &&
+        memchr(cache->weather.air_quality, 0, sizeof(cache->weather.air_quality)) &&
+        memchr(cache->weather.observed_at, 0, sizeof(cache->weather.observed_at));
+}
+
+static void home_weather_write_cache(const home_weather_result_t *weather) {
+    const int64_t seconds = time(NULL);
+    const home_weather_cache_t cache = {
+        .version = HOME_WEATHER_CACHE_VERSION,
+        .fetched_at = home_weather_valid_time(seconds) ? seconds : 0,
+        .location = s_weather_location,
+        .weather = *weather,
+    };
+    nvs_handle_t handle;
+    if (nvs_open(KIIKO_BOARD_SETTINGS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
+    if (nvs_set_blob(handle, s_weather_cache_key, &cache, sizeof(cache)) == ESP_OK)
+        (void)nvs_commit(handle);
+    nvs_close(handle);
+}
+
+static bool home_weather_sync_selection(int64_t now) {
+    const uint32_t revision = app_settings_home_weather_revision();
+    const app_weather_location_t *location = app_settings_home_weather_location();
+    if (revision == s_weather_schedule_revision && home_city_same(location, &s_weather_location))
+        return false;
+
+    s_weather_schedule_revision = revision;
+    s_weather_location = *location;
+    s_weather.valid = false;
+    s_weather_due_ms = now;
+    s_weather_expires_ms = 0;
+    s_weather_next_attempt = 0;
+    s_weather_connecting = false;
+    s_weather_state = HOME_WEATHER_OFFLINE;
+
+    home_weather_cache_t cache;
+    if (!location->province[0] || !home_weather_read_cache(&cache)) return true;
+    const int64_t seconds = time(NULL);
+    const bool age_known = home_weather_valid_time(seconds) &&
+        home_weather_valid_time(cache.fetched_at) && seconds >= cache.fetched_at;
+    const int64_t age_ms = age_known ? (seconds - cache.fetched_at) * 1000 : 0;
+    if (age_ms >= HOME_WEATHER_EXPIRY_MS) return true;
+    s_weather = cache.weather;
+    s_weather.revision = revision;
+    s_weather_state = HOME_WEATHER_READY;
+    s_weather_expires_ms = now + HOME_WEATHER_EXPIRY_MS - age_ms;
+    if (age_known && age_ms < HOME_WEATHER_REFRESH_MS)
+        s_weather_due_ms = now + HOME_WEATHER_REFRESH_MS - age_ms;
+    return true;
+}
+
+static void home_weather_fetch(int64_t now, uint32_t revision) {
     s_weather_state = HOME_WEATHER_WAITING;
-}
-
-enum { HOME_WEATHER_RETRY_MS = 60000 };
-
-static void home_weather_fetch(int64_t now, uint32_t revision, int64_t slot) {
-    home_weather_request_started(slot);
-    s_weather_job_location = *app_settings_home_weather_location();
+    s_weather_job_location = s_weather_location;
     s_weather_job_pending = xTaskCreate(home_weather_worker, "home_weather", 8192,
                                         (void *)(uintptr_t)revision, 2, NULL) == pdPASS;
     if (!s_weather_job_pending) {
@@ -977,15 +1123,10 @@ static void home_weather_fetch(int64_t now, uint32_t revision, int64_t slot) {
     }
 }
 
-static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool allow_start) {
+static bool home_weather_tick(int64_t now, bool active, bool allow_start, bool force) {
     const home_weather_state_t previous = s_weather_state;
-    bool changed = s_weather_schedule_revision != revision;
-    if (changed) {
-        s_weather_schedule_revision = revision;
-        s_weather_requested = false;
-        s_weather_next_attempt = 0;
-        s_weather_state = HOME_WEATHER_OFFLINE;
-    }
+    bool changed = home_weather_sync_selection(now);
+    const uint32_t revision = s_weather_schedule_revision;
     portENTER_CRITICAL(&s_weather_lock);
     const bool done = s_weather_job_done;
     const home_weather_result_t result = s_weather_job_result;
@@ -993,11 +1134,13 @@ static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool
     portEXIT_CRITICAL(&s_weather_lock);
     if (done) {
         s_weather_job_pending = false;
-        if (result.revision == revision) {
+        if (result.revision == revision && home_city_same(&s_weather_job_location, &s_weather_location)) {
             if (result.valid) {
                 s_weather = result;
-                s_weather_received_ms = now;
-                s_weather_next_attempt = now + 30 * 60 * 1000;
+                s_weather_due_ms = now + HOME_WEATHER_REFRESH_MS;
+                s_weather_expires_ms = now + HOME_WEATHER_EXPIRY_MS;
+                s_weather_next_attempt = 0;
+                home_weather_write_cache(&s_weather);
                 changed = true;
             } else {
                 s_weather_next_attempt = now + HOME_WEATHER_RETRY_MS;
@@ -1005,15 +1148,18 @@ static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool
             s_weather_state = result.valid ? HOME_WEATHER_READY : HOME_WEATHER_FAILED;
         }
     }
-    if (s_weather.valid && now - s_weather_received_ms >= 12 * 60 * 60 * 1000) {
+    if (s_weather.valid && now >= s_weather_expires_ms) {
         s_weather.valid = false;
         changed = true;
     }
-    if (!revision) {
+    if (!active || !s_weather_location.province[0]) {
         s_weather_connecting = false;
         return changed;
     }
     if (s_weather_job_pending) return changed || s_weather_state != previous;
+    if (!s_weather_connecting && (!allow_start ||
+        (!force && (now < s_weather_due_ms || now < s_weather_next_attempt))))
+        return changed || s_weather_state != previous;
 
     read_pico_transfer_status_t network;
     read_pico_transfer_get_status(&network);
@@ -1021,7 +1167,7 @@ static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool
     if (s_weather_connecting) {
         if (online) {
             s_weather_connecting = false;
-            home_weather_fetch(now, revision, slot);
+            home_weather_fetch(now, revision);
         } else if (!network.wifi_enabled || network.state != READ_PICO_TRANSFER_STARTING) {
             s_weather_connecting = false;
             s_weather_state = HOME_WEATHER_FAILED;
@@ -1029,15 +1175,13 @@ static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool
         }
         return changed || s_weather_state != previous;
     }
-    const bool due = !s_weather_requested || s_weather_state == HOME_WEATHER_FAILED ||
-        (slot >= 0 && slot != s_weather_last_slot);
-    if (!allow_start || !due || (now < s_weather_next_attempt && (s_weather_requested || !online)))
-        return changed || s_weather_state != previous;
     if (online) {
-        home_weather_fetch(now, revision, slot);
+        home_weather_fetch(now, revision);
     } else if (network.wifi_enabled) {
-        if (network.mode == READ_PICO_TRANSFER_MODE_STA && network.state == READ_PICO_TRANSFER_STARTING)
+        if (network.mode == READ_PICO_TRANSFER_MODE_STA && network.state == READ_PICO_TRANSFER_STARTING) {
             s_weather_state = HOME_WEATHER_WAITING;
+            s_weather_connecting = true;
+        }
     } else {
         bool configured = false;
         char ssid[33] = {0};
@@ -1045,13 +1189,13 @@ static bool home_weather_tick(int64_t now, int64_t slot, uint32_t revision, bool
             .mode = READ_PICO_TRANSFER_MODE_STA, .network_only = true, .weather_only = true,
         };
         if (read_pico_transfer_get_saved_wifi(ssid, &configured) != ESP_OK || !configured) {
-            s_weather_next_attempt = now + 30 * 60 * 1000;
+            s_weather_next_attempt = now + HOME_WEATHER_RETRY_MS;
             s_weather_state = HOME_WEATHER_OFFLINE;
         } else if (read_pico_transfer_start(&cfg) == ESP_OK) {
-            home_weather_request_started(slot);
+            s_weather_state = HOME_WEATHER_WAITING;
             s_weather_connecting = true;
         } else {
-            s_weather_next_attempt = now + 30 * 60 * 1000;
+            s_weather_next_attempt = now + HOME_WEATHER_RETRY_MS;
             s_weather_state = HOME_WEATHER_FAILED;
         }
     }

@@ -35,8 +35,6 @@ static uint32_t book_layout_generation(void){return generation;}
 static size_t s_page=3,page_count=10;
 static unsigned s_back_turns;
 static size_t book_layout_page_count(void){return page_count;}
-static const char*background="";
-static const char*app_settings_book_background_path(void){return background;}
 '''
 for name in ['reader_keep_free','reset_prefetch','invalidate_prep','reader_keep_buffers','reader_keep_holds','reader_prefetch_target']:
     unit+=function(name,source)+'\n'
@@ -54,10 +52,10 @@ int main(void){
  for(unsigned failure=1;failure<=2;++failure){fail_allocation=allocations+failure;assert(!reader_keep_buffers()&&!s_keep_cur.fb&&!s_keep_prev.fb);}
  fail_allocation=0;assert(reader_keep_buffers());
  assert(reader_prefetch_target()==4);
- s_back_turns=1;assert(reader_prefetch_target()==2);background="paper";assert(reader_prefetch_target()==-1);background="";
+ s_back_turns=1;assert(reader_prefetch_target()==2);
  s_page=0;s_back_turns=2;assert(reader_prefetch_target()==1);s_page=9;s_back_turns=0;assert(reader_prefetch_target()==-1);
  reader_keep_free();free(s_next_fb);
- puts("PASS: real retained-page/image-to-text/backward helpers, allocation failures, decode reserve, layout-generation invalidation and book boundaries");
+ puts("PASS: real retained-page/backward helpers, allocation failures, decode reserve, layout-generation invalidation and book boundaries");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='pico-second-batch-cache-') as directory:

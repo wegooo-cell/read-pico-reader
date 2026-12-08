@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ui_quick_menu.h"
+#include "settings.h"
 #include "ui_kit.h"
 #include "ui_nav.h"
 #include "esp_heap_caps.h"
@@ -15,7 +16,7 @@ static uint8_t *s_underlay, *s_key_frame;
 static int s_key_rotation, s_panel_height;
 static bool s_underlay_status_visible, s_underlay_by_row;
 enum { QUICK_ICON_INK = 0x44, QUICK_PRESSED_INK = 0x22 };
-static const ui_icon_t s_icons[]={UI_ICON_WIFI,UI_ICON_BLUETOOTH,UI_ICON_REFRESH_CW,UI_ICON_LOCK};
+static const ui_icon_t s_icons[]={UI_ICON_WIFI,UI_ICON_BLUETOOTH,UI_ICON_REFRESH_CW};
 static EpdRect key_rect(int button) {
     const int r = UI_QUICK_KEY_RADIUS, side = 2 * r + 1;
     return (EpdRect){UI_QUICK_KEY_CENTER_X(button) - r, UI_QUICK_KEY_Y - r, side, side};
@@ -33,10 +34,13 @@ static uint8_t panel_gray(void) { return ui_contrast_gray(UI_MAIN_CONTROL_GRAY);
 
 static void draw_key(uint8_t *fb, int button, bool active, bool pressed) {
     const int x = UI_QUICK_KEY_CENTER_X(button);
-    ui_fill_round_rect_aa(fb, key_rect(button), UI_QUICK_KEY_RADIUS,
-                          active ? UI_GRAY_BLACK : UI_GRAY_WHITE);
-    ui_draw_icon_aa(fb, x, UI_QUICK_KEY_Y, 41, s_icons[button],
-                    active ? UI_GRAY_WHITE : pressed ? QUICK_PRESSED_INK : QUICK_ICON_INK);
+    const uint8_t fill = active ? UI_GRAY_BLACK : UI_GRAY_WHITE;
+    const uint8_t ink = active ? UI_GRAY_WHITE : pressed ? QUICK_PRESSED_INK : QUICK_ICON_INK;
+    ui_fill_round_rect_aa(fb, key_rect(button), UI_QUICK_KEY_RADIUS, fill);
+    if (button == 3) {
+        ui_fill_round_rect_aa(fb, (EpdRect){x - 18, UI_QUICK_KEY_Y - 17, 36, 36}, 18, ink);
+        ui_fill_round_rect_aa(fb, (EpdRect){x - 3, UI_QUICK_KEY_Y - 23, 32, 32}, 16, fill);
+    } else ui_draw_icon_aa(fb, x, UI_QUICK_KEY_Y, 41, s_icons[button], ink);
 }
 bool ui_quick_menu_draw_button(uint8_t *fb,int button,bool active,bool pressed,EpdRect *dirty) {
     if (!fb || !dirty || button < 0 || button >= 4 || fb != s_key_frame) return false;
@@ -129,6 +133,6 @@ void ui_quick_menu_draw(uint8_t *fb, bool wifi, bool bluetooth,
                           radius, panel_gray());
     ui_quick_menu_draw_status(fb);
     for (int i = 0; i < 4; ++i)
-        draw_key(fb, i, i == 0 ? wifi : i == 1 && bluetooth, false);
+        draw_key(fb, i, i == 0 ? wifi : i == 1 ? bluetooth : i == 3 && app_settings_night_mode(), false);
     if (reader) draw_chapter(fb, chapter_title, page_label);
 }

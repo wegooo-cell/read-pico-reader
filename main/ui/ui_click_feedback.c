@@ -112,6 +112,11 @@ bool ui_click_feedback_cancel_at(int x, int y) {
 bool ui_click_feedback_press(uint8_t *fb, int x, int y, EpdRect *area) {
     if (s_pixels || ui_click_feedback_nav_pending()) return false;
     for (unsigned i = 0; i < s_count; ++i) {
+#if !KIIKO_BOARD_METALIO47
+        // PICO 底栏由主循环接管，只向专用点按反馈注册图标。
+        // Pico routes footer contacts through the main loop and registers these icons for dedicated feedback only.
+        if (s_controls[i].kind == UI_CLICK_NAV) continue;
+#endif
         EpdRect r = s_controls[i].area;
         bool hit = s_controls[i].kind == UI_CLICK_NAV
             ? y >= UI_NAV_TOUCH_TOP && y < UI_LOCK_HEIGHT && x >= 0 && x < UI_LOCK_WIDTH &&
@@ -202,7 +207,7 @@ bool ui_click_feedback_nav_tick(uint8_t *fb,int64_t now_ms,EpdRect *area) {
         s_active=control?*control:(click_control_t){(EpdRect){center-30,UI_NAV_TOP+15,60,60},UI_CLICK_NAV,tabs[s_nav.tab]};
 #else
         s_active = control ? *control : (click_control_t){
-            (EpdRect){center - 30, UI_NAV_SELECTION_TOP + 2, 60, 60}, UI_CLICK_NAV, ui_nav_tab_icon(s_nav.tab)};
+            (EpdRect){center - 30, UI_NAV_SELECTION_TOP + 2, 60, 60}, UI_CLICK_NAV, ui_nav_tab_icon(s_nav.tab, false)};
 #endif
         EpdRect r=s_active.area;
         s_pixels=heap_caps_malloc((size_t)r.width*r.height,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);

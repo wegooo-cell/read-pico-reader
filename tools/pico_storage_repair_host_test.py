@@ -27,8 +27,15 @@ enum {ESP_OK=0,ESP_FAIL=-1,ESP_ERR_INVALID_STATE=1,ESP_ERR_NO_MEM=2,
       ESP_ERR_NOT_FINISHED=3,ESP_ERR_TIMEOUT=4,ESP_ERR_INVALID_SIZE=5};
 enum {ESP_PARTITION_TYPE_DATA=1,ESP_PARTITION_SUBTYPE_DATA_FAT=0x81,
       READ_PICO_TRANSFER_STOPPED=0,READ_PICO_TRANSFER_UPLOADING=3};
+#if KIIKO_PICO_RESCUE_LAYOUT
+enum {TEST_ADDRESS=0x900000,TEST_SIZE=0x700000,TEST_SUBTYPE=0x40};
+#define TEST_LABEL "font"
+#else
+enum {TEST_ADDRESS=0x410000,TEST_SIZE=0x500000,TEST_SUBTYPE=0x81};
+#define TEST_LABEL "storage"
+#endif
 typedef struct {uint32_t address,size;bool encrypted,readonly;} esp_partition_t;
-static esp_partition_t part={0x410000,0x500000,false,false};
+static esp_partition_t part={TEST_ADDRESS,TEST_SIZE,false,false};
 typedef struct {int state;} read_pico_transfer_status_t;
 typedef struct {bool busy;} online_font_status_t;
 typedef struct {bool present,mounted;} read_pico_sd_info_t;
@@ -48,10 +55,11 @@ static bool usb,ota,boot,sync_busy,font_busy,covers=true,avatar=true,card=true,p
 static bool after_erase,mount_after_erase=true,erase_error,read_error,fsync_error,close_error,alloc_error;
 static unsigned erases,reads,closed_books,closed_fonts,remounts,random_serial,format_mounts;
 static unsigned writes,owner_transfer,close_failures;
-static unsigned root_checks;
+static unsigned root_checks,flash_retries;
+static bool mount_recovers,mount_low_memory;
 static long write_fail_after=-1;
-static uint64_t available=6*1024*1024;
-static uint8_t device[0x500000],original[0x500000];
+static uint64_t available=TEST_SIZE+1024*1024;
+static uint8_t device[TEST_SIZE],original[TEST_SIZE];
 static void read_pico_transfer_get_status(read_pico_transfer_status_t*s){s->state=(int)owner_transfer;}
 static bool read_pico_transfer_try_stop_if_idle(void){if(owner_transfer==READ_PICO_TRANSFER_UPLOADING)return false;owner_transfer=0;return true;}
 static void online_font_status(online_font_status_t*s){s->busy=font_busy;}
@@ -76,12 +84,19 @@ static int read_pico_sd_get_info(read_pico_sd_info_t*i){i->mounted=card;i->prese
 static int read_pico_sd_detect(bool*p){*p=present;return ESP_OK;}
 static bool read_pico_sd_io_ready(void){return card;}
 static int read_pico_sd_remount(void){assert(closed_fonts);++remounts;card=present;return ESP_OK;}
-static int book_store_roots(book_store_root_t*r,int*n){(void)r;++root_checks;if(after_erase&&mount_after_erase){flash_ready=true;after_erase=false;++format_mounts;}*n=(card?1:0)+(flash_ready?1:0);return *n?ESP_OK:ESP_FAIL;}
+static void finish_flash_mount(void){flash_ready=true;after_erase=false;++format_mounts;}
+static int book_store_roots(book_store_root_t*r,int*n){(void)r;++root_checks;if(!KIIKO_PICO_RESCUE_LAYOUT&&after_erase&&mount_after_erase)finish_flash_mount();*n=(card?1:0)+(flash_ready?1:0);return *n?ESP_OK:ESP_FAIL;}
+static int book_store_retry_flash(void){
+    ++flash_retries;
+    if(mount_low_memory)return ESP_ERR_NO_MEM;
+    if(mount_recovers||(after_erase&&mount_after_erase))finish_flash_mount();
+    return flash_ready?ESP_OK:ESP_FAIL;
+}
 static bool book_store_flash_ready(void){return flash_ready;}
 static unsigned book_store_root_errors(void){return (flash_ready?0:2u)|(card?0:1u);}
 static int book_progress_prepare_storage(void){return flash_ready||card?ESP_OK:ESP_FAIL;}
 static bool book_progress_using_card_storage(void){return !flash_ready&&card;}
-static const esp_partition_t*esp_partition_find_first(int t,int st,const char*label){assert(t==1&&st==0x81&&!strcmp(label,"storage"));return &part;}
+static const esp_partition_t*esp_partition_find_first(int t,int st,const char*label){assert(t==1&&st==TEST_SUBTYPE&&!strcmp(label,TEST_LABEL));return &part;}
 static int esp_partition_read(const esp_partition_t*p,size_t at,void*out,size_t n){assert(p==&part&&at+n<=sizeof(device));++reads;if(read_error)return ESP_FAIL;memcpy(out,device+at,n);return ESP_OK;}
 static int esp_partition_erase_range(const esp_partition_t*,size_t,size_t);
 static unsigned esp_random(void){return ++random_serial;}
@@ -91,13 +106,15 @@ static size_t test_fwrite(const void*p,size_t z,size_t n,FILE*f){++writes;if(wri
 static int test_fsync(int fd){return fsync_error?-1:fsync(fd);}
 static int test_fclose(FILE*f){int result=fclose(f);if(close_error&&close_failures++==0)return -1;return result;}
 '''
+unit += '\n'.join(re.findall(r'^#define BOOK_STORE_FONT_.*$', (ROOT/'main/book/book_store.h').read_text(), re.M))
+unit += '\n'
 unit += strip_includes((ROOT/'main/app/storage_repair.h').read_text())
 unit += '\n#define malloc test_malloc\n#define fwrite test_fwrite\n#define fsync test_fsync\n#define fclose test_fclose\n'
 unit += strip_includes((ROOT/'main/app/storage_repair.c').read_text())
 unit += '\n#undef malloc\n#undef fwrite\n#undef fsync\n#undef fclose\n'
 unit += r'''
 static int esp_partition_erase_range(const esp_partition_t*p,size_t at,size_t n){
- assert(p==&part&&p->address==0x410000&&at==0&&n==sizeof(device));
+ assert(p==&part&&p->address==TEST_ADDRESS&&at==0&&n==sizeof(device));
  assert(s_status.phase==STORAGE_REPAIR_REBUILD&&s_recheck&&s_status.erase_started);
  assert(!memcmp(device,original,sizeof(device)));FILE*f=fopen(s_status.backup_path,"rb");assert(f);
  uint8_t buf[8192];size_t off=0;
@@ -108,10 +125,11 @@ static int esp_partition_erase_range(const esp_partition_t*p,size_t at,size_t n)
 }
 static void reset(void){
  release_work();s_status=(storage_repair_status_t){0};s_partition=NULL;s_backup=s_recheck=s_fonts_closed=false;
- part=(esp_partition_t){0x410000,0x500000,false,false};
+ part=(esp_partition_t){TEST_ADDRESS,TEST_SIZE,false,false};
  usb=ota=boot=sync_busy=font_busy=flash_ready=after_erase=erase_error=read_error=fsync_error=close_error=alloc_error=false;
- covers=avatar=card=present=mount_after_erase=true;owner_transfer=0;available=6*1024*1024;
- erases=reads=closed_books=closed_fonts=remounts=writes=format_mounts=close_failures=root_checks=0;write_fail_after=-1;
+ covers=avatar=card=present=mount_after_erase=true;owner_transfer=0;available=TEST_SIZE+1024*1024;
+ mount_recovers=mount_low_memory=false;
+ erases=reads=closed_books=closed_fonts=remounts=writes=format_mounts=close_failures=root_checks=flash_retries=0;write_fail_after=-1;
  for(size_t i=0;i<sizeof(device);++i)original[i]=(uint8_t)(i*13+i/4096);
  memcpy(device,original,sizeof(device));
 }
@@ -168,6 +186,13 @@ unit += r'''
 int main(void){
  reset();assert(app_storage_repair_confirm(0)!=ESP_OK);source_retained();
  assert(app_storage_repair_begin(false,0)==ESP_OK);run();assert(s_status.phase==STORAGE_REPAIR_DONE&&s_status.flash_error!=ESP_OK&&s_status.card_progress);source_retained();
+#if KIIKO_PICO_RESCUE_LAYOUT
+ assert(flash_retries==1);
+ reset();mount_recovers=true;assert(app_storage_repair_begin(true,0)==ESP_OK);run();
+ assert(s_status.phase==STORAGE_REPAIR_DONE&&s_status.flash_error==ESP_OK&&flash_retries==1&&!reads);source_retained();
+ reset();mount_low_memory=true;assert(app_storage_repair_begin(true,0)==ESP_OK);run();
+ assert(s_status.phase==STORAGE_REPAIR_FAILED&&s_status.error==ESP_ERR_NO_MEM&&flash_retries==1&&!reads);source_retained();
+#endif
  reset();card=false;assert(app_storage_repair_begin(false,0)==ESP_OK);run();
  assert(remounts==1&&closed_fonts&&s_status.phase==STORAGE_REPAIR_DONE&&s_status.card_error==ESP_OK&&s_status.card_progress);source_retained();
  reset();owner_transfer=1;assert(app_storage_repair_begin(false,0)==ESP_OK&&!owner_transfer);run();source_retained();
@@ -201,6 +226,10 @@ int main(void){
   if(fault==0)erase_error=true;else mount_after_erase=false;
   assert(app_storage_repair_confirm(10000)==ESP_OK);run();assert(erases==1&&s_status.phase==STORAGE_REPAIR_FAILED&&access(saved,F_OK)==0);}
  reset();backup();assert(app_storage_repair_confirm(10000)==ESP_OK);run();assert(erases==1&&format_mounts==1&&flash_ready&&s_status.phase==STORAGE_REPAIR_DONE&&s_status.progress_error==ESP_OK);
+#if KIIKO_PICO_RESCUE_LAYOUT
+ assert(flash_retries==2&&!root_checks);
+ puts("PASS: exact PICO font data subtype and address, force retry before backup and after erase, transient mount and low memory never trigger an erase");
+#endif
  puts("PASS: real SHA256 raw backup/source readback, independent second confirmation, exact storage-only erase, successful remount and backup retention");
  puts("PASS: owner conflicts, wrong/encrypted/read-only partitions, insufficient space, OOM, read/write/fsync/close errors, corruption/truncation/trailing bytes, changed source, timeout, removal, cancel/reset and failed rebuild never bypass guards");
  reset();s_storage_rebuild_question=s_storage_wait_release=false;test_touch_t held={true};app_ctx_t ctx={.touch=&held};uint8_t fb=0;
@@ -227,24 +256,26 @@ int main(void){
  release_work();puts("PASS: actual settings entry, inactive header, verified backup and separate final confirmation; cancellation revokes authorization");
 }
 '''
-with tempfile.TemporaryDirectory(prefix='pico-storage-repair-') as directory:
-    p=Path(directory)
-    (p/'test.c').write_text(unit)
-    vendor=ROOT/'tools/simulator/web/vendor'
-    # 副本显式用无符号拼接输入字，避免旧第三方例程的整型提升移位UB；不改vendor原件。
-    # Use unsigned input-word assembly in the test copy, retaining the original vendor source.
-    sha=(vendor/'sha256.c').read_text()
-    sha=re.sub(r'\bdata\[j(?: \+ \d)?\]',lambda m:'((WORD)'+m[0]+')',sha)
-    (p/'sha256.c').write_text(sha)
-    command=['cc','-std=c11','-D_DEFAULT_SOURCE','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function',
-             '-fsanitize=address,undefined',f'-DSTORAGE_REPAIR_ROOT="{p}/backups"',
-             '-I'+str(vendor),str(p/'test.c'),str(p/'sha256.c'),'-o',str(p/'test')]
-    subprocess.run(command,check=True)
-    subprocess.run([str(p/'test')],check=True)
+for rescue_layout in (0, 1):
+    with tempfile.TemporaryDirectory(prefix='pico-storage-repair-') as directory:
+        p=Path(directory)
+        (p/'test.c').write_text(unit)
+        vendor=ROOT/'tools/simulator/web/vendor'
+        # 副本显式用无符号拼接输入字，避免旧第三方例程的整型提升移位UB；不改vendor原件。
+        # Use unsigned input-word assembly in the test copy, retaining the original vendor source.
+        sha=(vendor/'sha256.c').read_text()
+        sha=re.sub(r'\bdata\[j(?: \+ \d)?\]',lambda m:'((WORD)'+m[0]+')',sha)
+        (p/'sha256.c').write_text(sha)
+        command=['cc','-std=c11','-D_DEFAULT_SOURCE','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function',
+                 '-fsanitize=address,undefined',f'-DSTORAGE_REPAIR_ROOT="{p}/backups"',
+                 f'-DKIIKO_PICO_RESCUE_LAYOUT={rescue_layout}',
+                 '-I'+str(vendor),str(p/'test.c'),str(p/'sha256.c'),'-o',str(p/'test')]
+        subprocess.run(command,check=True)
+        subprocess.run([str(p/'test')],check=True)
 
 loop=(ROOT/'boards/pico/src/main/app/app_loop.c').read_text()
-assert loop.index('if (app_storage_repair_busy()) {')<loop.index('if (ctx.now_ms - last_media_poll_ms')
-block=loop[loop.index('if (app_storage_repair_busy()) {'):loop.index('if (ctx.now_ms - last_media_poll_ms')]
+assert loop.index('if (app_storage_repair_busy()) {')<loop.index('if (!pressed && !released && !ctx.request_app && ctx.now_ms - last_media_poll_ms')
+block=loop[loop.index('if (app_storage_repair_busy()) {'):loop.index('if (!pressed && !released && !ctx.request_app && ctx.now_ms - last_media_poll_ms')]
 assert all(token in block for token in ('read_pico_pmu_drain_events','last_input_ms','last_font_retry_ms','last_media_poll_ms','continue;'))
 ui=(ROOT/'boards/pico/src/main/apps/app_device_settings.c').read_text()
 assert '"系统修复"' in ui and 'SETTINGS_GROUP("维护", "Maintenance", s_maintenance_items)' in ui

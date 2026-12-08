@@ -25,7 +25,7 @@ static bool emit(const ui_gesture_t *g, ui_gesture_type_t type, int64_t now, ui_
     return true;
 }
 
-bool ui_gesture_feed(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *out) {
+static bool gesture_feed(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *out, bool drag) {
     if (!g || !ctx || !out) return false;
     const cst836u_touch_t *touch = ctx->touch;
     bool invalid = ctx->consumed || !touch || ctx->now_ms < 0;
@@ -48,7 +48,8 @@ bool ui_gesture_feed(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *
     int32_t dx = (int32_t)g->x - g->x0, dy = (int32_t)g->y - g->y0;
     int32_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
     // 容差使用二维距离，移回起点也不恢复轻点资格。/ Slop uses two-dimensional distance; returning to the origin never restores tap eligibility.
-    if ((int64_t)dx * dx + (int64_t)dy * dy > (int64_t)UI_TOUCH_SLOP_PX * UI_TOUCH_SLOP_PX) g->moved = true;
+    const int slop = drag ? 4 : UI_TOUCH_SLOP_PX;
+    if ((int64_t)dx * dx + (int64_t)dy * dy > slop * slop) g->moved = true;
     if (ctx->released || !touch->touched) {
         ui_gesture_type_t type = UI_GESTURE_CANCEL;
         if (ctx->released && !g->long_fired) {
@@ -60,10 +61,18 @@ bool ui_gesture_feed(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *
         ui_gesture_reset(g);
         return result;
     }
-    if (!g->moved && !g->long_fired && ctx->now_ms - g->t0_ms >= UI_LONG_PRESS_MS) {
+    if (!drag && !g->moved && !g->long_fired && ctx->now_ms - g->t0_ms >= UI_LONG_PRESS_MS) {
         g->long_fired = true;
         return emit(g, UI_GESTURE_LONG_PRESS, ctx->now_ms, out);
     }
     if (g->moved && !g->long_fired) return emit(g, UI_GESTURE_MOVE, ctx->now_ms, out);
     return false;
+}
+
+bool ui_gesture_feed(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *out) {
+    return gesture_feed(g, ctx, out, false);
+}
+
+bool ui_gesture_feed_drag(ui_gesture_t *g, const app_ctx_t *ctx, ui_gesture_event_t *out) {
+    return gesture_feed(g, ctx, out, true);
 }

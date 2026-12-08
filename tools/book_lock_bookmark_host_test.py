@@ -72,7 +72,7 @@ typedef struct{unsigned x,y,width,height;}book_crop_t;
 for n in ('luminance','scale_axis'):u+=function(n,c)+'\n'
 u+='typedef struct{uint16_t at;uint8_t frac;}scale_step_t;\n'
 for n in ('scale_map','scale_next','bilinear4','book_cover_crop'):u+=function(n,c)+'\n'
-u+='typedef bool (*book_image_read_fn)(void *context,uint8_t *out,size_t bytes);\n'
+u+='typedef bool (*book_image_read_fn)(void *,uint8_t *,size_t);\n'
 u+='typedef struct{const uint8_t *data;size_t size,pos;FILE *file;book_image_read_fn read;void *read_context;}png_input_t;\n'
 u+=(r/'main/book/book_png_interlace.inc').read_text()+'\n'
 for n in ('png_read_mem','png_gray_rows','png_gray_input','book_png_file_layer','book_png_file_layer_rows'):u+=function(n,c)+'\n'
@@ -82,11 +82,38 @@ static bool book_image_file_dimensions(const char *path,bool png,unsigned *w,uns
  *w=(uint32_t)b[16]<<24|(uint32_t)b[17]<<16|(uint32_t)b[18]<<8|b[19];*h=(uint32_t)b[20]<<24|(uint32_t)b[21]<<16|(uint32_t)b[22]<<8|b[23];return ok;
 }
 '''
-source=(r/'main/book/book_lock_bookmark.c').read_text()
+if board == "pico":
+ u+=r'''
+static bool book_image_xth_dimensions(const char *path,unsigned *w,unsigned *h){
+ return book_image_file_dimensions(path,true,w,h);
+}
+static bool opaque_image_fixture(const char *path,unsigned w,unsigned h,uint8_t *gray){
+ uint8_t *alpha=malloc((size_t)w*h);
+ if(!alpha)return false;
+ const bool ok=book_png_file_layer(path,w,h,gray,alpha);
+ free(alpha);
+ return ok;
+}
+static bool book_image_file_xth_grayscale(const char *path,unsigned w,unsigned h,uint8_t *gray){
+ return opaque_image_fixture(path,w,h,gray);
+}
+static bool book_image_file_grayscale(const char *path,bool png,unsigned w,unsigned h,uint8_t *gray){
+ (void)png;return opaque_image_fixture(path,w,h,gray);
+}
+static bool book_webp_file_layer(const char *path,unsigned w,unsigned h,uint8_t *gray,uint8_t *alpha){
+ return book_png_file_layer(path,w,h,gray,alpha);
+}
+'''
+source=(r/'boards/pico/src/main/book/book_lock_bookmark.c' if board == 'pico'
+        else r/'main/book/book_lock_bookmark.c').read_text()
 source=re.sub(r'^#include[^\n]*\n','',source,flags=re.M)
 source=source.replace('#define ROOT "/sdcard/.read-pico-cache"','#define ROOT CACHE_ROOT')
 u+=function("ui_image_dither_gray",r/"main/ui/ui_image_dither.c")+"\n"
 u+=source
+if board == 'metalio47':
+ u+='#define SEAL_WHITE_MIN 250\n#define SEAL_TEST_MAGIC UINT32_C(0x53454132)\n'
+else:
+ u+='#define SEAL_TEST_MAGIC UINT32_C(0x53454133)\n'
 u+=r'''
 
 static void check_white_regions(void){
@@ -98,8 +125,8 @@ static void check_white_regions(void){
   memset(alpha,255,n);memset(reach,0,n);
   for(unsigned at=0;at<n;++at){seed=seed*1664525u+1013904223u;gray[at]=(seed>>29)<5?255:(seed&1?249:80);}
   memcpy(before,gray,n);
-  for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){unsigned at=y*w+x;if((!x||!y||x+1==w||y+1==h)&&gray[at]>=250&&!reach[at]){reach[at]=1;queue[tail++]=at;}}
-  while(head<tail){unsigned at=queue[head++],x=at%w,y=at/w,adj[4]={x?at-1:at,x+1<w?at+1:at,y?at-w:at,y+1<h?at+w:at};for(unsigned d=0;d<4;++d){unsigned next=adj[d];if(!reach[next]&&gray[next]>=250){reach[next]=1;queue[tail++]=next;}}}
+  for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){unsigned at=y*w+x;if((!x||!y||x+1==w||y+1==h)&&gray[at]>=SEAL_WHITE_MIN&&!reach[at]){reach[at]=1;queue[tail++]=at;}}
+  while(head<tail){unsigned at=queue[head++],x=at%w,y=at/w,adj[4]={x?at-1:at,x+1<w?at+1:at,y?at-w:at,y+1<h?at+w:at};for(unsigned d=0;d<4;++d){unsigned next=adj[d];if(!reach[next]&&gray[next]>=SEAL_WHITE_MIN){reach[next]=1;queue[tail++]=next;}}}
   assert(remove_white_background(gray,alpha,w,h));
   for(unsigned at=0;at<n;++at){assert(alpha[at]==(reach[at]?0:255));assert(gray[at]==(reach[at]?0:before[at]));}
  }
@@ -220,7 +247,7 @@ int main(int argc,char **argv){
  legacy_header.magic=UINT32_C(0x53454131);assert(!fseek(legacy,0,SEEK_SET)&&fwrite(&legacy_header,1,sizeof(legacy_header),legacy)==sizeof(legacy_header));fclose(legacy);
  memcpy(original,fb,BYTES);assert(!book_lock_bookmark_draw(fb,argv[3])&&!memcmp(fb,original,BYTES));
  budget=256*1024;assert(book_lock_bookmark_draw(fb,argv[3])&&used==0);
- legacy=fopen(SEAL_CACHE,"rb");assert(legacy&&fread(&legacy_header,1,sizeof(legacy_header),legacy)==sizeof(legacy_header)&&legacy_header.magic==UINT32_C(0x53454132));fclose(legacy);budget=0;
+ legacy=fopen(SEAL_CACHE,"rb");assert(legacy&&fread(&legacy_header,1,sizeof(legacy_header),legacy)==sizeof(legacy_header)&&legacy_header.magic==SEAL_TEST_MAGIC);fclose(legacy);budget=0;
  // 截断和校验损坏必须在修改底图之前被拒绝；有内存时重建。
  // Reject truncated/corrupt cache before touching the current background; rebuild when memory permits.
  FILE *cached=fopen(SEAL_CACHE,"rb+");assert(cached);assert(!fseek(cached,sizeof(seal_header_t)+10,SEEK_SET));fputc(255,cached);fclose(cached);
@@ -306,6 +333,22 @@ int main(int argc,char **argv){
  budget=0;assert(book_lock_bookmark_draw(fb,portrait));
  free(expected);
  puts("PASS: fused shadow/art is byte-identical to two passes for48 rotated/patterned cases including odd width; one compressed layer pass saved and fewer SD reads; exact row codec and FAT rollback verified; mid-draw failure does not re-overlay or retain memory");
+#if !KIIKO_BOARD_METALIO47
+ char photo[512],broken_path[512];
+ snprintf(photo,sizeof(photo),"%s/opaque.jpg",argv[1]);
+ snprintf(broken_path,sizeof(broken_path),"%s/broken.png",argv[1]);
+ assert(book_lock_bookmark_source_supported(photo));
+ assert(book_lock_bookmark_source_supported("picture.WebP"));
+ assert(book_lock_bookmark_source_supported("picture.xth"));
+ assert(!book_lock_bookmark_source_supported("picture.txt"));
+ budget=8u*1024u*1024u;fail_publish=0;
+ memset(fb,0xaa,BYTES);assert(book_lock_bookmark_prepare(photo));
+ assert(book_lock_bookmark_draw(fb,photo)&&pixel(fb,10,300)==170&&pixel(fb,342,600)==255);
+ budget=0;assert(book_lock_bookmark_prepare(photo));
+ assert(!book_lock_bookmark_prepare(broken_path)&&book_lock_bookmark_prepare(photo));
+ assert(used==0);
+ puts("PASS: PICO cover conversion validates before selection and reuses the opaque-photo cache with no allocation");
+#endif
  free(fb);free(original);
  puts("PASS: real PNG alpha/premultiplication, opaque black, aspect-fit canvas, all 16 current-page backgrounds, 400 flood/BFS comparisons, white-edge removal with enclosed whites and original alpha preserved, low-memory fallback and no internal-RAM allocation");
 }
@@ -317,6 +360,10 @@ with tempfile.TemporaryDirectory() as d:
  d=Path(d);(d/'test.c').write_text(u);(d/'fixture.png').write_bytes(png)
  white_raw=b''.join(b'\0'+b''.join(bytes((0,0,0)) if 3<=x<=28 and 3<=y<=28 and not (9<=x<=22 and 9<=y<=22) else bytes((255,255,255)) for x in range(32)) for y in range(32))
  (d/'white.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',32,32,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(white_raw))+chunk(b'IEND',b''))
+ if board == 'pico':
+  # The photo adapter uses the same opaque test pattern. A separate WebP suite runs its actual decoder.
+  (d/'opaque.jpg').write_bytes((d/'white.png').read_bytes())
+  (d/'broken.png').write_bytes(b'truncated')
  portrait=b''.join(b'\0'+b''.join(bytes((0,0,0)) if 5<=x<=26 and 5<=y<=51 else bytes((255,255,255)) for x in range(32)) for y in range(57))
  (d/'portrait.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',32,57,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(portrait))+chunk(b'IEND',b''))
  odd=b''.join(b'\0'+b''.join(bytes(((x*17)%256,(y*19)%256,((x+y)*31)%256,(x*13+y*23)%256)) for x in range(31)) for y in range(57))

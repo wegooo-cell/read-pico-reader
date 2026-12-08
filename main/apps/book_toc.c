@@ -17,6 +17,9 @@
 #include "ui_kit.h"
 #include "ui_menu.h"
 #include "ui_nav.h"
+#if !KIIKO_BOARD_METALIO47
+#include "ttf_font.h"
+#endif
 
 enum { TOC_LEFT = 36, TOC_RIGHT = 648, TOC_ROW_TOP = 252,
        TOC_ROW_STEP = 108, TOC_ROW_HEIGHT = 94 };
@@ -24,11 +27,11 @@ enum { TOC_VOLUME_HIT = -1000 };
 #if KIIKO_BOARD_METALIO47
 enum { TOC_PAGE_GRAY = 0xe0, TOC_TILE_GRAY = UI_GRAY_WHITE, TOC_CURRENT_GRAY = 0xc0,
        TOC_VOLUME_OPEN_GRAY = 0xd8, TOC_POPUP_GRAY = UI_GRAY_WHITE, TOC_TARGET_GRAY = 0xe8,
-       TOC_JUMP_HEIGHT = 74 };
+       TOC_JUMP_HEIGHT = 74, TOC_VOLUME_TITLE_PX = 29 };
 #else
 enum { TOC_TILE_GRAY = UI_GRAY_WHITE, TOC_CURRENT_GRAY = UI_GRAY_WHITE,
        TOC_VOLUME_OPEN_GRAY = UI_GRAY_WHITE, TOC_TARGET_GRAY = UI_GRAY_WHITE,
-       TOC_JUMP_HEIGHT = 58 };
+       TOC_JUMP_HEIGHT = 58, TOC_VOLUME_TITLE_PX = 30 };
 #endif
 static size_t s_open_volume=SIZE_MAX;
 static bool s_volume_picker;
@@ -148,10 +151,35 @@ static void fit_line(char *text, int px, int width) {
 // 用完整标题固定字体来源，截短后也不因缺字判断改变粗细。/ Keep the full title as the font sample so truncation cannot change the face or weight.
 static void toc_title(uint8_t *fb, EpdRect box, int preferred_px, const char *text, uint8_t background) {
     char sample[160], shown[160];
+#if !KIIKO_BOARD_METALIO47 && defined(KIIKO_UI_LOCALIZATION)
+    text = ui_tr(text);
+#endif
     one_line(sample, sizeof(sample), text);
     memcpy(shown, sample, strlen(sample) + 1);
     int px = ui_text_effective_px(preferred_px);
     if (px > box.height - 2) px = box.height - 2;
+#if !KIIKO_BOARD_METALIO47
+    if (ttf_font_ready()) {
+        // Keep one face and one pixel size throughout the TOC. Long titles ellipsize at that size.
+        if (ttf_text_width_px(px, shown) > box.width) {
+            const int available = box.width - ttf_text_width_px(px, "…");
+            size_t length = strlen(shown);
+            while (length && ttf_text_width_px(px, shown) > available) {
+                do { --length; } while (length && ((uint8_t)shown[length] & 0xc0) == 0x80);
+                shown[length] = 0;
+            }
+            if (length + sizeof("…") <= sizeof(shown)) memcpy(shown + length, "…", sizeof("…"));
+        }
+        int above, below;
+        const bool prior = ttf_get_antialias();
+        ttf_set_antialias(true);
+        ttf_measure_line_px(px, shown, &above, &below);
+        ttf_draw_text_px(fb, box.x, box.y + box.height / 2 + (above - below) / 2, px, shown,
+                         EPD_DRAW_ALIGN_LEFT, background == UI_GRAY_BLACK ? 15 : 0, background >> 4);
+        ttf_set_antialias(prior);
+        return;
+    }
+#endif
     px = ui_text_title_fit(shown, px, box.width, sample);
     if (background == UI_GRAY_BLACK)
         ui_text_fixed_context_vc(fb, box.x, box.y + box.height / 2, px, shown, sample,
@@ -310,7 +338,7 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
                 char title[160],count[32];
                 if(book_navigation_volume_title(group,title,sizeof(title))!=ESP_OK)
                     snprintf(title,sizeof(title),"第 %u 卷",(unsigned)group+1);
-                toc_title(fb,(EpdRect){r.x+54,r.y+9,416,76},29,title,background);
+                toc_title(fb,(EpdRect){r.x+54,r.y+9,416,76},TOC_VOLUME_TITLE_PX,title,background);
                 snprintf(count,sizeof(count),"%u 节",(unsigned)volume_body_count(group));
                 toc_title(fb,(EpdRect){r.x+478,r.y+9,112,76},21,count,background);
                 continue;

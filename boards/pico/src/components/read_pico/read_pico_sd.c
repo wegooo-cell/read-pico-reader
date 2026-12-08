@@ -345,6 +345,11 @@ static void probe_task(void* arg) {
 }
 
 esp_err_t read_pico_sd_start_probe(void) {
+    portENTER_CRITICAL(&state_lock);
+    const bool running = probe_state == 1;
+    portEXIT_CRITICAL(&state_lock);
+    if (running) return ESP_ERR_NOT_FINISHED;
+
     bool present = true;
     esp_err_t detect_err = read_pico_sd_detect(&present);
     portENTER_CRITICAL(&state_lock);
@@ -381,11 +386,23 @@ esp_err_t read_pico_sd_start_probe(void) {
 
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* info) {
     if (info == NULL) return ESP_ERR_INVALID_ARG;
+    // 挂载线程负责探测，前台只取快照，不在切页时争用检测总线。
+    // The mount task owns detect I/O. Foreground navigation reads only a snapshot while it runs.
+    portENTER_CRITICAL(&state_lock);
+    const bool running = probe_state == 1;
+    if (running) {
+        *info = cached_info;
+        info->mounted = false;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (running) return ESP_ERR_NOT_FINISHED;
+
     bool present = false;
     esp_err_t detect_err = read_pico_sd_detect(&present);
     portENTER_CRITICAL(&state_lock);
     observe_detect_locked(detect_err, present);
     *info = cached_info;
+    if (probe_state == 1) info->mounted = false;
     esp_err_t err = probe_state == 0 && detect_err != ESP_OK ? detect_err :
         !info->present || media_invalidated ? (info->error != ESP_OK ? info->error : ESP_ERR_INVALID_STATE) :
         probe_state == 0 ? ESP_ERR_INVALID_STATE :
@@ -412,6 +429,13 @@ static bool begin_space_refresh(void) {
     }
     portEXIT_CRITICAL(&state_lock);
     return ready;
+}
+
+bool read_pico_sd_space_busy(void) {
+    portENTER_CRITICAL(&state_lock);
+    const bool busy = space_busy;
+    portEXIT_CRITICAL(&state_lock);
+    return busy;
 }
 
 void read_pico_sd_invalidate_space(void) {

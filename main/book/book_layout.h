@@ -151,7 +151,8 @@ typedef struct {
     size_t page, offset;
     int64_t used;
 #if !KIIKO_BOARD_METALIO47
-    EpdRect previous_guide_band;
+    EpdRect previous_guide_band, last_guide_band;
+    int last_guide_pitch, last_guide_paragraph_space;
 #endif
     bool started, complete, failed;
 } book_layout_draw_cursor_t;

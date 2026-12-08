@@ -1,0 +1,12 @@
+<!-- Based on Heroicons adjustments-horizontal (MIT). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <rect x="3" y="5.25" width="9" height="1.5" rx=".75"/>
+  <rect x="18" y="5.25" width="3" height="1.5" rx=".75"/>
+  <circle cx="15" cy="6" r="2.25"/>
+  <rect x="3" y="11.25" width="3" height="1.5" rx=".75"/>
+  <rect x="12" y="11.25" width="9" height="1.5" rx=".75"/>
+  <circle cx="9" cy="12" r="2.25"/>
+  <rect x="3" y="17.25" width="9" height="1.5" rx=".75"/>
+  <rect x="18" y="17.25" width="3" height="1.5" rx=".75"/>
+  <circle cx="15" cy="18" r="2.25"/>
+</svg>

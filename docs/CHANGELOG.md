@@ -1,3 +1,12 @@
+## PICO 0.5.0 Beta 6
+
+- 底栏图标显示当前页，设置图标的滑块随页面选中状态换位。
+- 文件管理打开 TF 根目录后异步统计剩余容量、书籍和图片数量，并按卡缓存结果。
+- 阅读进度在 TF 写入失败时暂存机身，原卡挂载后自动补写。
+- 同步系统字体导入、夜间模式、阅读背景、天气地点搜索和锁屏图片选择。
+
+English: Updated navigation, background TF statistics and progress recovery, system font import, night mode, reading backgrounds, weather search, and lock-screen image selection.
+
 ## PICO 0.5.0 Beta 3
 
 - 松开阅读字号滑块后优先重排和绘制当前页，空闲时保存进度。

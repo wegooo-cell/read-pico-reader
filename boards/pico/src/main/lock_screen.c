@@ -155,7 +155,7 @@ void lock_screen_authenticate(EpdiyHighlevelState *hl,cst836u_handle_t touch,sc7
             if(!boot)app_lock_wait_key_idle(800);
             epd_poweroff();
             if(app_light_sleep_wait_timed(NULL,30u*60u*1000u)==APP_WAKE_TIMEOUT){
-                ui_pinpad_end(&pad);free(original);app_enter_host_sleep(APP_SLEEP_OFF);
+                ui_pinpad_end(&pad);free(original);app_enter_host_sleep(APP_SLEEP_DEEP);
                 // 防御性处理：电源交接意外返回也继续验证。/ Defensive: a returning power handoff still requires verification.
                 // 深睡回来 fb 是锁屏画面：先刷白让玻璃圆键重新采样，再由等待阶段恢复样式。
                 // After deep sleep fb holds the lock art: white it so the glass keys resample,

@@ -85,7 +85,12 @@ static bool image_pixels(uint8_t *fb, uint8_t *pixels, const char *path, EpdRect
     // 星瞳云壁纸为 XTH（4 级灰阶）；与 PNG/JPG 一样按原比例裁切铺满。
     // Xteink cloud wallpapers are XTH (4-level gray); crop-to-fill like PNG/JPG.
     const bool xth = ext && !strcasecmp(ext, ".xth");
-    if (!ext || (!png && !xth && strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) return false;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    const bool webp = ext && !strcasecmp(ext, ".webp");
+#else
+    const bool webp = false;
+#endif
+    if (!ext || (!png && !xth && !webp && strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) return false;
     struct stat st;
     if (stat(path, &st) || st.st_size <= 0 || (uint64_t)st.st_size > BOOK_IMAGE_FILE_MAX) return false;
     unsigned source_w = 0, source_h = 0;

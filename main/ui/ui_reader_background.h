@@ -11,3 +11,7 @@
 bool ui_reader_background_prepare(const char *path);
 void ui_reader_background_release(void);
 void ui_reader_background_paint(uint8_t *fb, EpdRect area, bool blend);
+#if KIIKO_PICO_RESCUE_LAYOUT
+// Returns layout coordinates only for the currently prepared image and its native canvas.
+bool ui_reader_background_frame(const char *path, EpdRect *frame);
+#endif

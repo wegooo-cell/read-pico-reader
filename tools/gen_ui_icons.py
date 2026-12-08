@@ -28,17 +28,28 @@ import re
 import zlib
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "tools/icons/lucide"
 ANIMATE_DIR = ROOT / "tools/icons/animateicons"
+PICO_NAV_DIR = ROOT / "tools/icons/pico-nav"
 
 NAV_ICON_SOURCES = {
     "tabler-folder-up": ROOT / "tools/icons/tabler/folder-up.svg",
     "heroicons-adjustments-horizontal": ROOT / "tools/icons/heroicons/adjustments-horizontal.svg",
     "nav-shelf-book": ROOT / "tools/icons/phosphor/book-page-edge.svg",
+    "nav-home-selected": PICO_NAV_DIR / "home-fill.svg",
+    "nav-shelf-selected": PICO_NAV_DIR / "shelf-fill.svg",
+    "nav-files-outline": PICO_NAV_DIR / "files-outline.svg",
+    "nav-files-selected": PICO_NAV_DIR / "files-outline.svg",
+    "nav-settings-selected": PICO_NAV_DIR / "settings-selected.svg",
+    "nav-settings-midpoint": PICO_NAV_DIR / "settings-midpoint.svg",
 }
+PICO_NAV_STATES = (
+    "nav-home-selected", "nav-shelf-selected", "nav-files-outline", "nav-files-selected",
+    "nav-settings-selected", "nav-settings-midpoint",
+)
 
 def icon_source(name: str) -> Path:
     if name in NAV_ICON_SOURCES:
@@ -114,9 +125,11 @@ def icons_for_board(board):
         raise ValueError('Unknown board: ' + board)
     split = COMMON_ICONS.index('pager-chevron-first')
     extra = ('sun', 'thermometer', 'lightbulb') if board == 'metalio47' else ('timer',)
-    keyboard = ('arrow-big-up', 'delete', *NAV_ICON_SOURCES) if board == 'pico' else ()
+    keyboard = ('arrow-big-up', 'delete', 'tabler-folder-up',
+                'heroicons-adjustments-horizontal', 'nav-shelf-book') if board == 'pico' else ()
     bottom_keys = ('corner-down-left', 'arrow-up', 'arrow-down') if board == 'pico' else ()
-    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:] + keyboard + bottom_keys
+    nav_states = PICO_NAV_STATES if board == 'pico' else ()
+    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:] + keyboard + bottom_keys + nav_states
 
 ICONS = icons_for_board(DEFAULT_BOARD)
 
@@ -503,10 +516,12 @@ def parse_svg(text: str) -> tuple[float, bool, list[tuple[str, dict[str, str]]]]
 
 # ---------------------------------------------------------------- 光栅化 / Rasterizing
 
-def render_icon(name: str) -> Image.Image:
+def render_svg(source: Path, *, filled: bool = False, stroke: float | None = None) -> Image.Image:
     """Rasterize stroked icons and solid icons made of independent contours."""
-    text = icon_source(name).read_text(encoding="utf-8")
-    stroke_width, solid, elements = parse_svg(text)
+    stroke_width, solid, elements = parse_svg(source.read_text(encoding="utf-8"))
+    if stroke is not None:
+        stroke_width = stroke
+    solid = solid or filled
 
     side = MASK_SIZE * SUPERSAMPLE
     scale = side / VIEWBOX
@@ -541,6 +556,23 @@ def render_icon(name: str) -> Image.Image:
                     draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=255)
 
     return canvas.resize((MASK_SIZE, MASK_SIZE), Image.Resampling.LANCZOS)
+
+
+def render_icon(name: str) -> Image.Image:
+    source = icon_source(name)
+    mask = render_svg(source)
+    if name == "nav-home-selected":
+        house = ImageChops.lighter(mask, render_svg(icon_source("house")))
+        return ImageChops.subtract(house, render_svg(PICO_NAV_DIR / "home-door.svg"))
+    if name == "nav-shelf-selected":
+        return ImageChops.lighter(mask, render_svg(icon_source("nav-shelf-book")))
+    if name in ("nav-files-outline", "nav-files-selected"):
+        if name == "nav-files-selected":
+            mask = ImageChops.lighter(mask, render_svg(source, filled=True))
+        arrow = PICO_NAV_DIR / "files-arrow.svg"
+        # 保留箭头周围一圈窄留白。/ Leave a narrow transparent gap around the arrow.
+        return ImageChops.lighter(ImageChops.subtract(mask, render_svg(arrow, stroke=3.15)), render_svg(arrow))
+    return mask
 
 
 def pack_4bpp(image: Image.Image) -> list[int]:

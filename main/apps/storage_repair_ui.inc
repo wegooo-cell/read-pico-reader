@@ -6,9 +6,7 @@
 static bool s_storage_rebuild_question;
 static bool s_storage_wait_release;
 static EpdRect storage_check_button(void) { return (EpdRect){54, 850, 576, 74}; }
-#if !KIIKO_PICO_RESCUE_LAYOUT
 static EpdRect storage_rebuild_button(void) { return (EpdRect){54, 948, 576, 74}; }
-#endif
 static const char *storage_phase_label(storage_repair_phase_t phase) {
     switch (phase) {
         case STORAGE_REPAIR_PREPARE: return STORAGE_TEXT("正在释放存储资源…","Releasing storage resources...");
@@ -38,10 +36,18 @@ static void storage_repair_draw(uint8_t *fb) {
 #endif
     ui_text_fixed(fb, 54, 386, 24, storage_phase_label(status.phase), EPD_DRAW_ALIGN_LEFT, false);
     if (s_storage_rebuild_question) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+        ui_text_fixed(fb, 54, 475, 24, STORAGE_TEXT("只重建机身字体区","Only the internal font volume is rebuilt"), EPD_DRAW_ALIGN_LEFT, false);
+#else
         ui_text_fixed(fb, 54, 475, 24, STORAGE_TEXT("重建将清空机内书籍与机内记录","Rebuild clears internal books and records"), EPD_DRAW_ALIGN_LEFT, false);
+#endif
         ui_text_fixed(fb, 54, 527, 23, STORAGE_TEXT("设置保留，TF 卡不会格式化","Settings and TF card are retained"), EPD_DRAW_ALIGN_LEFT, false);
         ui_text_fixed(fb, 54, 579, 22, STORAGE_TEXT("先备份并校验，之后还需再次确认","Backup is checked before a second confirmation"), EPD_DRAW_ALIGN_LEFT, false);
+#if KIIKO_PICO_RESCUE_LAYOUT
+        ui_text_fixed(fb, 54, 631, 21, STORAGE_TEXT("重建后请重新选择系统字体","Select the system font again after rebuilding"), EPD_DRAW_ALIGN_LEFT, false);
+#else
         ui_text_fixed(fb, 54, 631, 21, STORAGE_TEXT("原始备份不能自动还原旧文件","Raw backups do not restore files automatically"), EPD_DRAW_ALIGN_LEFT, false);
+#endif
     } else if (status.phase >= STORAGE_REPAIR_COPY) {
         char line[96];
         snprintf(line, sizeof(line), STORAGE_TEXT("TF 卡：%s","TF card: %s"), status.card_error == ESP_ERR_NOT_FINISHED ? STORAGE_TEXT("未检查","Not checked") :
@@ -66,7 +72,11 @@ static void storage_repair_draw(uint8_t *fb) {
         }
     }
     if (status.phase == STORAGE_REPAIR_BACKUP_READY) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+        ui_text_fixed(fb, 54, 630, 22, STORAGE_TEXT("下一步清空并重建机身字体区","Confirm clearing and rebuilding the font volume"), EPD_DRAW_ALIGN_LEFT, false);
+#else
         ui_text_fixed(fb, 54, 630, 22, STORAGE_TEXT("下一步会清空机内存储，请再次确认","The next step clears internal storage. Confirm."), EPD_DRAW_ALIGN_LEFT, false);
+#endif
         ui_text_fixed(fb, 54, 684, 21, "TF:/kiikoread-recovery", EPD_DRAW_ALIGN_LEFT, false);
         const char *folder = strstr(status.backup_path, "/storage-");
         if (folder) {
@@ -77,7 +87,11 @@ static void storage_repair_draw(uint8_t *fb) {
     } else if (status.phase == STORAGE_REPAIR_FAILED) {
         const char *message = status.erase_started ? STORAGE_TEXT("重建未完成，原始备份已保留","Rebuild incomplete. Original backup retained.") :
             status.error == ESP_ERR_NO_MEM ? STORAGE_TEXT("内存不足，机内原数据未清空","Low memory. Original storage was not cleared.") :
+#if KIIKO_PICO_RESCUE_LAYOUT
+            status.error == ESP_ERR_INVALID_SIZE ? STORAGE_TEXT("TF 空间不足，请至少预留 8 MB","Leave at least 8 MB free on TF.") :
+#else
             status.error == ESP_ERR_INVALID_SIZE ? STORAGE_TEXT("TF 空间不足，请至少预留 6 MB","Leave at least 6 MB free on TF.") :
+#endif
             status.error == ESP_ERR_INVALID_STATE ? STORAGE_TEXT("存储被占用或确认已失效，请重试","Storage busy or consent expired. Retry.") :
             STORAGE_TEXT("请检查 TF 卡，重新检查或重做备份","Check TF, then repeat checks or backup.");
         ui_text_box(fb, (EpdRect){54, 670, 576, 112}, 22, message, EPD_DRAW_ALIGN_LEFT, false);
@@ -93,7 +107,10 @@ static void storage_repair_draw(uint8_t *fb) {
     const bool ready = status.phase == STORAGE_REPAIR_BACKUP_READY;
     settings_button(fb, storage_check_button(), app_storage_repair_busy() ? STORAGE_TEXT("操作中，请稍候…","Working...") :
                    (ready || s_storage_rebuild_question) ? STORAGE_TEXT("取消重建","Cancel rebuild") : STORAGE_TEXT("检查并尝试恢复","Check & recover"), false);
-#if !KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT
+    settings_button(fb, storage_rebuild_button(), ready ? STORAGE_TEXT("确认重建字体区","Confirm font rebuild") :
+                   s_storage_rebuild_question ? STORAGE_TEXT("确认并开始备份","Confirm backup") : STORAGE_TEXT("备份后重建字体区","Back up & rebuild fonts"), true);
+#else
     settings_button(fb, storage_rebuild_button(), ready ? STORAGE_TEXT("确认清空并重建","Clear & rebuild") :
                    s_storage_rebuild_question ? STORAGE_TEXT("确认并开始备份","Confirm backup") : STORAGE_TEXT("备份后重建","Back up & rebuild"), true);
 #endif
@@ -118,9 +135,6 @@ static app_redraw_t storage_repair_gesture(app_ctx_t *ctx, const ui_gesture_even
         } else (void)app_storage_repair_begin(false, ctx->now_ms);
         return APP_REDRAW_PAGE;
     }
-#if KIIKO_PICO_RESCUE_LAYOUT
-    return APP_REDRAW_NONE;
-#else
     if (!ui_rect_hit(storage_rebuild_button(), event->x0, event->y0)) return APP_REDRAW_NONE;
     if (status.phase == STORAGE_REPAIR_BACKUP_READY) {
         (void)app_storage_repair_confirm(ctx->now_ms);
@@ -128,7 +142,6 @@ static app_redraw_t storage_repair_gesture(app_ctx_t *ctx, const ui_gesture_even
         (void)app_storage_repair_begin(true, ctx->now_ms); s_storage_rebuild_question = false;
     } else s_storage_rebuild_question = true;
     return APP_REDRAW_PAGE;
-#endif
 }
 
 // 只收拢入口，不在进入菜单或绘制时执行修复。/ Group entry points; entering or painting never runs a repair.

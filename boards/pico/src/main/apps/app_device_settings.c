@@ -45,7 +45,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "esp_heap_caps.h"
-#include <dirent.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -100,6 +99,7 @@
 #include "esp_system.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
+#include "ui/ui_night.h"
 #include "display.h"
 #include "display_main_waveform.h"
 #include "e0470_epaper_waveform.h"
@@ -119,16 +119,16 @@ static void settings_button(uint8_t *fb, EpdRect rect, const char *label, bool p
     ui_text_box(fb, ui_inset_rect(rect, 12), UI_PX_BTN, label, EPD_DRAW_ALIGN_CENTER, primary);
 }
 static char s_notice[96];
+static EpdRect s_settings_control_dirty;
 typedef enum { SETTINGS_MAIN, SETTINGS_TIME = 2,
                SETTINGS_TIME_EDIT, SETTINGS_SHELF_STYLE, SETTINGS_SYSTEM_FONT,
                SETTINGS_SYSTEM_SIZE, SETTINGS_MAIN_REFRESH, SETTINGS_LOCK_STYLE, SETTINGS_LOCK_STYLE_FULLSCREEN,
-               SETTINGS_WALLPAPER, SETTINGS_WALLPAPER_PREVIEW,
                SETTINGS_CONFIG, SETTINGS_UPGRADE, SETTINGS_BOOT, SETTINGS_FACTORY_RESET,
                SETTINGS_POWER_SLEEP, SETTINGS_AUTO_LOCK, SETTINGS_PROFILE, SETTINGS_AVATAR,
                SETTINGS_BLUETOOTH, SETTINGS_BLE_SCAN, SETTINGS_DEVICE_SYNC,
                SETTINGS_LOCK_PIN, SETTINGS_PIN_ENTRY, SETTINGS_TEXT_EDIT, SETTINGS_LANGUAGE,
                SETTINGS_DC_BALANCE, SETTINGS_STORAGE_REPAIR, SETTINGS_SYSTEM_REPAIR,
-               SETTINGS_PIN_GRACE, SETTINGS_NAV_STYLE } settings_page_t;
+               SETTINGS_PIN_GRACE, SETTINGS_NAV_STYLE, SETTINGS_NIGHT_THEME, SETTINGS_NIGHT_TIME } settings_page_t;
 static settings_page_t s_page;
 static bool s_shelf_style_requested,s_shelf_style_from_manage;
 void app_device_settings_request_shelf_style(void){s_shelf_style_requested=true;}
@@ -283,7 +283,7 @@ static settings_drag_t s_list_drag;
 static int s_ble_scroll, s_ble_saved_scroll, s_ble_learning;
 static char s_ble_notice[64];
 static char s_ble_feedback[64];
-static int s_font_page, s_wallpaper_page;
+static int s_font_page;
 static bool s_sync_pending;
 static bool s_font_sync_confirm;
 static char s_font_sync_path[TTF_FONT_PATH_MAX];
@@ -521,7 +521,7 @@ void app_home_request_widgets(app_ctx_t *ctx);
 
 typedef enum {
     SETTING_WIDGETS, SETTING_SHELF, SETTING_NAV_STYLE, SETTING_COVER_PROGRESS, SETTING_FONT, SETTING_SIGNATURE,
-    SETTING_BATTERY, SETTING_REFRESH, SETTING_WIFI, SETTING_BLE, SETTING_SYNC, SETTING_TIME,
+    SETTING_BATTERY, SETTING_NIGHT, SETTING_REFRESH, SETTING_WIFI, SETTING_BLE, SETTING_SYNC, SETTING_TIME,
     SETTING_LANGUAGE, SETTING_SOUND, SETTING_LOCK_STYLE, SETTING_PIN, SETTING_AUTO_LOCK,
     SETTING_DOUBLE_UNLOCK, SETTING_POWER, SETTING_UPDATE, SETTING_CONFIG, SETTING_REPAIR,
     SETTING_BOOT, SETTING_RESET
@@ -543,6 +543,7 @@ static const settings_item_t s_appearance_items[] = {
     {"系统字体", UI_ICON_TYPE, SETTING_FONT, false, NULL},
     {"状态栏签名", UI_ICON_TEXT_ALIGN_START, SETTING_SIGNATURE, false, NULL},
     {"电池百分比", UI_ICON_ZAP, SETTING_BATTERY, true, "Battery percentage"},
+    {"夜间模式", UI_ICON_CONTRAST, SETTING_NIGHT, false, "Night mode"},
     {"屏幕刷新", UI_ICON_SLIDERS_HORIZONTAL, SETTING_REFRESH, false, "Screen refresh"},
 };
 static const settings_item_t s_connection_items[] = {
@@ -674,21 +675,6 @@ static void draw_system_font_sync(uint8_t *fb) {
     }
 }
 static int s_year, s_month, s_day, s_hour, s_minute;
-#define WALLPAPER_MAX 64
-typedef struct { char path[288]; char name[96]; } wallpaper_item_t;
-// 壁纸列表放 PSRAM，理由同上。
-// The wallpaper list lives in PSRAM for the same reason.
-static wallpaper_item_t *s_wallpapers;
-
-static bool wallpapers_alloc(void) {
-    if (!s_wallpapers)
-        s_wallpapers = heap_caps_calloc(WALLPAPER_MAX, sizeof(wallpaper_item_t),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    return s_wallpapers != NULL;
-}
-static int s_wallpaper_count;
-static int s_wallpaper_selected;
-static bool s_wallpaper_confirm, s_wallpaper_preview_ok;
 static bool settings_page_keys(int *page, int *pages) {
     switch (s_page) {
     case SETTINGS_SYSTEM_FONT: {
@@ -697,14 +683,6 @@ static bool settings_page_keys(int *page, int *pages) {
         *pages = s_font_sync_confirm ? 1 : (system_font_count() + slots - 1) / slots;
         return true;
     }
-    case SETTINGS_WALLPAPER:
-        *page = s_wallpaper_page;
-        *pages = (s_wallpaper_count + 7) / 8;
-        return true;
-    case SETTINGS_WALLPAPER_PREVIEW:
-        *page = s_wallpaper_confirm ? 0 : s_wallpaper_selected;
-        *pages = s_wallpaper_confirm ? 1 : s_wallpaper_count;
-        return true;
     case SETTINGS_UPGRADE:
     case SETTINGS_BOOT:
         *page = 0;
@@ -714,10 +692,12 @@ static bool settings_page_keys(int *page, int *pages) {
         return false;
     }
 }
-static bool s_bookmark_picker;
-static uint8_t s_wallpaper_pattern;
-static uint8_t *s_bookmark_preview;
-static bool s_lock_reader = true, s_lock_style_pending;
+static bool s_lock_reader = true, s_lock_style_pending, s_resume_lock_style;
+
+void app_device_settings_resume_lock_style(void) {
+    s_resume_lock_style = true;
+}
+
 static uint8_t *s_lock_style_preview;
 static bool s_lock_style_ready;
 static const size_t s_lock_style_bytes = 684u * 1216u / 2u;
@@ -748,7 +728,7 @@ static void lock_style_draw(uint8_t *fb) {
     }
     const uint8_t saved = s_lock_reader ? app_settings_reader_lock_style() : app_settings_lock_style();
     const uint8_t first = s_lock_reader ? APP_LOCK_PNG_COVER : APP_LOCK_WALLPAPER;
-    const char *labels[] = {s_lock_reader ? "透明 PNG 书封" : "壁纸图片", "阅读票根",
+    const char *labels[] = {s_lock_reader ? "透明书封" : "壁纸图片", "阅读票根",
                             "书架拼贴", "复古波点", "水波环纹"};
     const uint8_t styles[] = {first, APP_LOCK_TICKET, APP_LOCK_COLLAGE, APP_LOCK_PRESS, APP_LOCK_RINGS};
     const int count = s_lock_reader ? 2 : 5;
@@ -804,15 +784,16 @@ static app_redraw_t lock_style_tick(app_ctx_t *ctx) {
     if (!s_lock_style_preview) s_lock_style_preview = heap_caps_malloc(s_lock_style_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_lock_style_preview) return APP_REDRAW_PAGE;
     memset(s_lock_style_preview, 0xff, s_lock_style_bytes);
-    app_lock_font_t font;
-    app_font_begin_lock(&font);
     const uint8_t style = s_lock_reader ? app_settings_reader_lock_style() : app_settings_lock_style();
+    app_lock_font_t font = {0};
+    app_font_begin_lock(&font);
     switch (style) {
     case APP_LOCK_PRESS:
     case APP_LOCK_RINGS:
         s_lock_style_ready = ui_lock_pattern_draw_selected(s_lock_style_preview, style);
         break;
     case APP_LOCK_PNG_COVER:
+        book_ticket_draw_preview_background(s_lock_style_preview);
         s_lock_style_ready = book_lock_bookmark_draw(s_lock_style_preview, app_settings_bookmark_path());
         break;
     case APP_LOCK_WALLPAPER:
@@ -831,69 +812,6 @@ static app_redraw_t lock_style_tick(app_ctx_t *ctx) {
     if (!s_lock_style_ready) lock_style_release();
     return APP_REDRAW_PAGE;
 }
-static uint8_t *s_bookmark_preview_base;
-
-static void wallpaper_scan_dir(const char *root) {
-    if (!wallpapers_alloc()) return;
-    DIR *dir = opendir(root);
-    if (!dir) return;
-    struct dirent *entry;
-    while (s_wallpaper_count < WALLPAPER_MAX && (entry = readdir(dir))) {
-        if (entry->d_name[0] == '.' || !strncmp(entry->d_name, "._", 2)) continue;
-        const char *ext = strrchr(entry->d_name, '.');
-        // 壁纸列表接受 PNG/JPG 与星瞳云下发的 XTH；透明书封仍只认 PNG。
-        // Wallpapers accept PNG/JPG and Xteink cloud XTH; transparent bookmarks stay PNG-only.
-        if (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg") && strcasecmp(ext, ".png") &&
-                     strcasecmp(ext, ".xth"))) continue;
-        if(s_bookmark_picker && strcasecmp(ext,".png"))continue;
-        wallpaper_item_t *item = &s_wallpapers[s_wallpaper_count];
-        if (snprintf(item->path, sizeof(item->path), "%s/%s", root, entry->d_name) >= sizeof(item->path)) continue;
-        struct stat st;
-        if (stat(item->path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > BOOK_IMAGE_FILE_MAX) continue;
-        size_t name_len = strnlen(entry->d_name, sizeof(item->name) - 1);
-        memcpy(item->name, entry->d_name, name_len);
-        item->name[name_len] = 0;
-        ++s_wallpaper_count;
-    }
-    closedir(dir);
-}
-static void bookmark_preview_release(void) {
-    free(s_bookmark_preview);s_bookmark_preview=NULL;
-    free(s_bookmark_preview_base);s_bookmark_preview_base=NULL;
-}
-static void bookmark_preview_prepare(const uint8_t *background) {
-    free(s_bookmark_preview);s_bookmark_preview=NULL;
-    if (s_wallpaper_selected < 0 || s_wallpaper_selected >= s_wallpaper_count) return;
-    if (s_wallpaper_pattern) {
-        uint8_t *canvas = heap_caps_malloc(s_lock_style_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (canvas && ui_lock_pattern_draw(canvas, s_wallpaper_pattern, APP_LOCK_ART_IMAGE,
-                                          s_wallpapers[s_wallpaper_selected].path)) s_bookmark_preview = canvas;
-        else free(canvas);
-        return;
-    }
-    if (!s_bookmark_picker) return;
-    const size_t bytes=684u*1216u/2u;
-    if(!background || heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<(s_bookmark_preview_base?bytes:2*bytes)+2304u*1024u)return;
-    // 一次保存目录画面，切换PNG预览时不反复叠加上一张；离开预览即释放。
-    // Save the directory frame once so swiping never nests old PNG previews; release on leaving preview.
-    if(!s_bookmark_preview_base){
-        s_bookmark_preview_base=heap_caps_malloc(bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-        if(s_bookmark_preview_base)memcpy(s_bookmark_preview_base,background,bytes);
-    }
-    if(!s_bookmark_preview_base)return;
-    uint8_t *canvas=heap_caps_malloc(bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    if(canvas)memcpy(canvas,s_bookmark_preview_base,bytes);
-    if(canvas && book_lock_bookmark_draw(canvas,s_wallpapers[s_wallpaper_selected].path))s_bookmark_preview=canvas;
-    else free(canvas);
-}
-static void wallpaper_scan(void) {
-    s_wallpaper_count = s_wallpaper_page = 0;
-    wallpaper_scan_dir("/sdcard/pictures");
-    wallpaper_scan_dir("/sdcard/images");
-    wallpaper_scan_dir("/sdcard");
-}
-
-
 static void profile_editor_open(bool signature) {
     s_editor_signature = signature;
     snprintf(s_editor, sizeof(s_editor), "%s", signature ? app_settings_status_signature() : app_settings_device_name());
@@ -1328,8 +1246,12 @@ static void settings_fit_text(char *value, int px, int width) {
 }
 static void fit_value(char *value, int width) { settings_fit_text(value,20,width); }
 
+static EpdRect settings_switch_rect(int center_y) {
+    return (EpdRect){555, center_y - 19, 69, 39};
+}
+
 static void settings_switch(uint8_t *fb, int center_y, bool active) {
-    EpdRect track = {555, center_y - 19, 69, 39};
+    const EpdRect track = settings_switch_rect(center_y);
     ui_fill_round_rect_aa(fb, track, 19, active ? UI_GRAY_BLACK : UI_MAIN_SURFACE_GRAY);
     const int cx = track.x + (active ? 49 : 20);
     ui_fill_round_rect_aa(fb, (EpdRect){cx - 16, center_y - 16, 33, 33}, 16, UI_GRAY_WHITE);
@@ -1365,6 +1287,21 @@ static const char *nav_style_label(app_nav_style_t style) {
     case APP_NAV_MINIMAL: return PICO_SETTINGS_TEXT("极简", "Minimal");
     default: return PICO_SETTINGS_TEXT("圆润", "Rounded");
     }
+}
+
+static const char *night_mode_label(app_night_mode_t mode) {
+    if (mode == APP_NIGHT_AUTO) return PICO_SETTINGS_TEXT("自动", "Automatic");
+    if (mode == APP_NIGHT_ON) return PICO_SETTINGS_TEXT("开启", "On");
+    return PICO_SETTINGS_TEXT("关闭", "Off");
+}
+
+static bool s_night_edit_end;
+static unsigned s_night_edit_value;
+static const EpdRect night_save_button = {124, 705, 436, 70};
+enum { NIGHT_SETTINGS_HOURS_Y = 538 };
+
+static EpdRect night_step_rect(bool minute, bool increase) {
+    return (EpdRect){minute ? 392 : 172, increase ? 384 : 566, 120, 60};
 }
 
 static const char *main_setting_value(settings_item_id_t id, char *buffer) {
@@ -1403,7 +1340,9 @@ static const char *main_setting_value(settings_item_id_t id, char *buffer) {
         for (int i = 0; i < 3; ++i)
             if (s_auto_lock_minutes[i] == app_settings_auto_lock_minutes()) return s_auto_lock_choices[i];
         return s_auto_lock_choices[3];
-    case SETTING_POWER: return app_settings_staged_shutdown() ? PICO_SETTINGS_TEXT("30 分钟", "30 minutes") : "彻底关机";
+    case SETTING_NIGHT: return night_mode_label(app_settings_night_preference());
+    case SETTING_POWER: return app_settings_staged_shutdown() ? PICO_SETTINGS_TEXT("30 分钟", "30 minutes")
+        : PICO_SETTINGS_TEXT("立即关机", "Shut down now");
     case SETTING_UPDATE: return PICO_SETTINGS_TEXT("维护模式", "Maintenance");
     default: return NULL;
     }
@@ -1672,6 +1611,43 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         if (s_notice[0]) ui_text_vc(fb, 342, 540, 23, s_notice, EPD_DRAW_ALIGN_CENTER, false);
         return;
     }
+    if (s_page == SETTINGS_NIGHT_THEME) {
+        back_header(fb, PICO_SETTINGS_TEXT("夜间模式", "Night mode"));
+        const char *const choices[] = {
+            night_mode_label(APP_NIGHT_OFF), night_mode_label(APP_NIGHT_ON), night_mode_label(APP_NIGHT_AUTO)
+        };
+        settings_choices(fb, choices, 3, app_settings_night_preference());
+        settings_group_frame(fb, NIGHT_SETTINGS_HOURS_Y, 2, SETTINGS_ROW_H);
+        for (int i = 0; i < 2; ++i) {
+            const unsigned start = app_settings_night_start(i != 0);
+            char value[8];
+            snprintf(value, sizeof(value), "%02u:%02u", start / 60, start % 60);
+            settings_menu_line(fb, 60, NIGHT_SETTINGS_HOURS_Y + i * SETTINGS_ROW_H + SETTINGS_ROW_H / 2,
+                               i ? PICO_SETTINGS_TEXT("夜间开始", "Night starts")
+                                 : PICO_SETTINGS_TEXT("白天开始", "Day starts"), value, true);
+        }
+        if (s_notice[0]) ui_text_vc(fb, 342, 760, 22, s_notice, EPD_DRAW_ALIGN_CENTER, false);
+        return;
+    }
+    if (s_page == SETTINGS_NIGHT_TIME) {
+        back_header(fb, s_night_edit_end ? PICO_SETTINGS_TEXT("夜间开始", "Night starts")
+                                         : PICO_SETTINGS_TEXT("白天开始", "Day starts"));
+        char hour[8], minute[8];
+        snprintf(hour, sizeof(hour), "%02u", s_night_edit_value / 60);
+        snprintf(minute, sizeof(minute), "%02u", s_night_edit_value % 60);
+        for (int column = 0; column < 2; ++column) {
+            EpdRect up = night_step_rect(column, true), down = night_step_rect(column, false);
+            settings_card(fb, up, 22); settings_card(fb, down, 22);
+            ui_draw_icon(fb, up.x + 60, up.y + 30, 31, UI_ICON_ARROW_UP, UI_GRAY_BLACK);
+            ui_draw_icon(fb, down.x + 60, down.y + 30, 31, UI_ICON_ARROW_DOWN, UI_GRAY_BLACK);
+            ui_text_vc(fb, up.x + 60, 507, 64, column ? minute : hour, EPD_DRAW_ALIGN_CENTER, false);
+        }
+        ui_text_vc(fb, 342, 507, 50, ":", EPD_DRAW_ALIGN_CENTER, false);
+        ui_fill_round_rect_aa(fb, night_save_button, 23, UI_GRAY_BLACK);
+        ui_text_box(fb, night_save_button, 26, PICO_SETTINGS_TEXT("保存", "Save"), EPD_DRAW_ALIGN_CENTER, true);
+        if (s_notice[0]) ui_text_vc(fb, 342, 828, 21, s_notice, EPD_DRAW_ALIGN_CENTER, false);
+        return;
+    }
     if (s_page == SETTINGS_MAIN_REFRESH) {
         back_header(fb, PICO_SETTINGS_TEXT("屏幕刷新", "Screen refresh"));
         settings_choices(fb, s_refresh_choices, 2,
@@ -1682,70 +1658,13 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     }
     if (s_page == SETTINGS_LOCK_STYLE_FULLSCREEN && s_lock_style_ready) {
         memcpy(fb, s_lock_style_preview, s_lock_style_bytes);
+        if (app_settings_night_mode())
+            ui_night_invert_rows(fb, epd_width() / 2, 0, 0, epd_width(), epd_height());
         return;
     }
     if (s_page == SETTINGS_LOCK_STYLE || s_page == SETTINGS_LOCK_STYLE_FULLSCREEN) {
         back_header(fb, "锁屏样式");
         lock_style_draw(fb);
-        return;
-    }
-    if (s_page == SETTINGS_WALLPAPER) {
-        back_header(fb,s_bookmark_picker?"选择透明书封":"选择壁纸");
-        section(fb,244,s_bookmark_picker?"pictures · 透明 PNG · 保留整张画布":"TF 卡图片 · JPG / PNG · 不超过 50 MB");
-        if (!s_wallpaper_count)
-            ui_text(fb, 54, 325, 25, "未找到图片，请放入 TF 卡的 pictures 文件夹", EPD_DRAW_ALIGN_LEFT, false);
-        const int remaining = s_wallpaper_count - s_wallpaper_page * 8;
-        settings_group_frame(fb, 292, remaining < 8 ? remaining : 8, 92);
-        for (int i = 0; i < 8; ++i) {
-            int index = s_wallpaper_page * 8 + i;
-            if (index >= s_wallpaper_count) break;
-            const int cy = 292 + i * 92 + 46;
-            bool active = !strcmp(s_wallpapers[index].path,s_bookmark_picker?app_settings_bookmark_path():app_settings_wallpaper_path());
-            char name[96]; snprintf(name, sizeof(name), "%s", s_wallpapers[index].name);
-            fit_value(name, 490);
-            settings_menu_line(fb, 60, cy, name, NULL, !active);
-            if (active) settings_selected(fb, 609, cy);
-        }
-        const int pages = (s_wallpaper_count + 7) / 8;
-        if (pages > 1) ui_number_pager_draw(fb, settings_picker_pager(), s_wallpaper_page, pages, -1);
-        return;
-    }
-    if (s_page == SETTINGS_WALLPAPER_PREVIEW) {
-        back_header(fb,s_bookmark_picker?"预览透明书封":"预览壁纸");
-        EpdRect image = {166, 194, 352, 626};
-        settings_card(fb, image, 8);
-        s_wallpaper_preview_ok = s_wallpaper_selected >= 0 && s_wallpaper_selected < s_wallpaper_count &&
-            (s_bookmark_picker || s_wallpaper_pattern ? s_bookmark_preview != NULL :
-             ui_wallpaper_draw(fb, s_wallpapers[s_wallpaper_selected].path, image));
-        if ((s_bookmark_picker || s_wallpaper_pattern) && s_bookmark_preview)
-            book_lock_bookmark_preview_paint(fb, s_bookmark_preview, image);
-        if (!s_wallpaper_preview_ok)
-            ui_text_vc(fb, 342, 507, 23, s_bookmark_picker?"PNG无法加载，请更换图片":"图片无法预览", EPD_DRAW_ALIGN_CENTER, false);
-        if (s_wallpaper_selected >= 0 && s_wallpaper_selected < s_wallpaper_count) {
-            char name[96]; snprintf(name, sizeof(name), "%s", s_wallpapers[s_wallpaper_selected].name);
-            fit_value(name, 570);
-            ui_text_vc(fb, 342, 859, 24, name, EPD_DRAW_ALIGN_CENTER, false);
-            char position[40];
-            snprintf(position, sizeof(position), "%d / %d · 上下滑动切换", s_wallpaper_selected + 1, s_wallpaper_count);
-            ui_text_vc(fb, 342, 908, 20, position, EPD_DRAW_ALIGN_CENTER, false);
-        }
-        if (s_wallpaper_preview_ok) {
-            EpdRect button = {94, 962, 496, 70};
-            ui_fill_round_rect(fb, button, 22, 0x30);
-            ui_text_vc(fb, 342, 997, 25, s_bookmark_picker?"使用透明书封":s_wallpaper_pattern?"使用此图源":"设为锁屏壁纸", EPD_DRAW_ALIGN_CENTER, true);
-        }
-        if (s_notice[0]) ui_text_box(fb, (EpdRect){36, 1036, 612, 40}, 22, s_notice, EPD_DRAW_ALIGN_CENTER, false);
-        if (s_wallpaper_confirm) {
-            EpdRect dialog = {68, 435, 548, 306};
-            settings_card(fb, dialog, 26);
-            ui_text_vc(fb, 342, 503, 31, s_bookmark_picker?"开启透明书封锁屏？":s_wallpaper_pattern?"使用此图源？":"设为壁纸锁屏？", EPD_DRAW_ALIGN_CENTER, false);
-            ui_text_vc(fb, 342, 565, 20, s_bookmark_picker?"以锁屏前当前页面为背景":"确认后，短按电源键将显示此图片", EPD_DRAW_ALIGN_CENTER, false);
-            EpdRect cancel = {94, 643, 232, 68}, confirm = {358, 643, 232, 68};
-            ui_fill_round_rect_aa(fb, cancel, 18, UI_MAIN_SURFACE_GRAY);
-            ui_fill_round_rect_aa(fb, confirm, 18, UI_GRAY_BLACK);
-            ui_text_vc(fb, 210, 677, 24, "取消", EPD_DRAW_ALIGN_CENTER, false);
-            ui_text_vc(fb, 474, 677, 24, "确认", EPD_DRAW_ALIGN_CENTER, true);
-        }
         return;
     }
     if (s_page == SETTINGS_TIME) {
@@ -1785,7 +1704,8 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     if (s_page == SETTINGS_POWER_SLEEP) {
         back_header(fb, "关机睡眠");
         const char *const choices[] = {
-            PICO_SETTINGS_TEXT("睡眠30分钟后关机", "Power off after 30 min of sleep"), "彻底关机"
+            PICO_SETTINGS_TEXT("30 分钟后关机", "Shut down after 30 min"),
+            PICO_SETTINGS_TEXT("立即关机", "Shut down now")
         };
         settings_choices(fb, choices, 2, !app_settings_staged_shutdown());
         return;
@@ -2094,7 +2014,7 @@ static bool settings_drag_cache(app_ctx_t *ctx) {
     *drag->offset=saved;
     // 捕获借用front，恢复真实已显示back；顶部/底栏逐字节保持原样。
     // Restore the actually displayed back after borrowing front, preserving chrome byte-for-byte.
-    memcpy(ctx->fb,ctx->hl->back_fb,(size_t)width*height/2);
+    display_copy_visible_canvas(ctx->hl);
     drag->bits=bits;
     return true;
 }
@@ -2109,7 +2029,7 @@ static void settings_drag_warm(app_ctx_t *ctx,int *offset,int limit) {
     const int width=epd_width(),height=epd_height();
     if(!ctx->hl||!ctx->fb||!ctx->hl->back_fb||width<=0||height<=0||
        (size_t)width*height!=(size_t)UI_LOCK_WIDTH*UI_LOCK_HEIGHT||
-       memcmp(ctx->fb,ctx->hl->back_fb,(size_t)width*height/2))return;
+       (!display_night_active() && memcmp(ctx->fb,ctx->hl->back_fb,(size_t)width*height/2)))return;
     const int top=s_page==SETTINGS_MAIN?160:190;
     drag->page=s_page;drag->offset=offset;drag->limit=limit;
     drag->area=(EpdRect){0,top,UI_LOCK_WIDTH,settings_content_end()-top};
@@ -2138,7 +2058,7 @@ static void settings_drag_blit(app_ctx_t *ctx) {
         // Shift committed BW pixels and expand only exposed edges; odd shifts/first frames retain the full path.
         int first=0,end=drag->area.height;
         const int delta=*drag->offset-drag->shown_offset;
-        const bool reuse=drag->active&&drag->shown_offset>=0&&ctx->hl&&ctx->hl->back_fb&&
+        const bool reuse=!display_night_active()&&drag->active&&drag->shown_offset>=0&&ctx->hl&&ctx->hl->back_fb&&
             ctx->fb!=ctx->hl->back_fb&&delta&&!(delta%2)&&abs(delta)<drag->area.height;
         const int copy_y=delta>0?0:-delta,copy_count=drag->area.height-abs(delta);
         if(reuse) {
@@ -2371,14 +2291,15 @@ static void on_enter(app_ctx_t *ctx) {
     s_notice[0] = 0;
     s_ble_feedback[0] = 0;
     s_page = SETTINGS_MAIN;
-    s_wallpaper_pattern = 0;
     s_shelf_style_from_manage=s_shelf_style_requested;s_shelf_style_requested=false;
     if(s_shelf_style_from_manage)s_page=SETTINGS_SHELF_STYLE;
-    s_style_scroll = s_main_scroll = s_font_page = s_wallpaper_page = 0;
+    if (s_resume_lock_style) {
+        s_resume_lock_style = false;
+        s_page = SETTINGS_LOCK_STYLE;
+        lock_style_refresh();
+    }
+    s_style_scroll = s_main_scroll = s_font_page = 0;
     s_scroll_drag_consumed = s_scroll_present_pending = false;
-    s_wallpaper_selected = -1;
-    s_bookmark_picker=false;bookmark_preview_release();
-    s_wallpaper_confirm = s_wallpaper_preview_ok = false;
     s_sync_pending = false;
     s_font_sync_confirm = false; s_font_sync_path[0] = 0;
     s_config_confirm = false;
@@ -2731,6 +2652,7 @@ static app_redraw_t settings_open_item(app_ctx_t *ctx, settings_item_id_t id) {
         if (!app_settings_set_battery_percent(!app_settings_battery_percent()))
             snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
         break;
+    case SETTING_NIGHT: s_page = SETTINGS_NIGHT_THEME; break;
     case SETTING_REFRESH: s_page = SETTINGS_MAIN_REFRESH; break;
     case SETTING_WIFI: {
         extern const app_desc_t app_transfer;
@@ -2805,12 +2727,11 @@ static app_redraw_t settings_picker_page_gesture(const ui_gesture_event_t *ev, i
     return settings_picker_page_set(page, next, pages);
 }
 
-static app_redraw_t wallpaper_preview_step(app_ctx_t *ctx, int next) {
-    if (next < 0 || next >= s_wallpaper_count || next == s_wallpaper_selected) return APP_REDRAW_NONE;
-    s_wallpaper_selected = next;
-    bookmark_preview_prepare(ctx->fb);
-    s_wallpaper_page = next / 8;
-    return APP_REDRAW_PAGE;
+static app_redraw_t settings_open_lock_image(app_ctx_t *ctx, uint8_t style) {
+    extern const app_desc_t app_files;
+    app_files_request_image_picker(style);
+    ctx->request_app = &app_files;
+    return APP_REDRAW_NONE;
 }
 
 static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
@@ -2985,54 +2906,13 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         if (handled) return redraw;
     }
 
-    if (s_page == SETTINGS_AVATAR && (ev->type == UI_GESTURE_SWIPE_U || ev->type == UI_GESTURE_SWIPE_D)) {
-        int pages = (s_wallpaper_count + 6) / 7;
-        int old = s_wallpaper_page;
-        if (ev->type == UI_GESTURE_SWIPE_U && s_wallpaper_page + 1 < pages) ++s_wallpaper_page;
-        if (ev->type == UI_GESTURE_SWIPE_D && s_wallpaper_page > 0) --s_wallpaper_page;
-        if (s_wallpaper_page == old) return APP_REDRAW_NONE;
-        s_scroll_present_pending = true;
-        return APP_REDRAW_AREA;
-    }
-    if (s_page == SETTINGS_WALLPAPER_PREVIEW && !s_wallpaper_confirm &&
-        (ev->type == UI_GESTURE_SWIPE_U || ev->type == UI_GESTURE_SWIPE_D)) {
-        return wallpaper_preview_step(ctx, s_wallpaper_selected + (ev->type == UI_GESTURE_SWIPE_U ? 1 : -1));
-    }
-    if (s_page == SETTINGS_SYSTEM_FONT || s_page == SETTINGS_WALLPAPER) {
-        int *page = s_page == SETTINGS_SYSTEM_FONT ? &s_font_page : &s_wallpaper_page;
-        const int count = s_page == SETTINGS_SYSTEM_FONT ? system_font_count() : s_wallpaper_count;
-        const int slots = s_page == SETTINGS_SYSTEM_FONT ? system_font_layout().slots : 8;
-        const int pages = (count + slots - 1) / slots;
-        const app_redraw_t redraw = settings_picker_page_gesture(ev, page, pages);
+    if (s_page == SETTINGS_SYSTEM_FONT) {
+        const int slots = system_font_layout().slots;
+        const int pages = (system_font_count() + slots - 1) / slots;
+        const app_redraw_t redraw = settings_picker_page_gesture(ev, &s_font_page, pages);
         if (redraw != APP_REDRAW_NONE) return redraw;
     }
     if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
-    if (s_page == SETTINGS_WALLPAPER_PREVIEW && s_wallpaper_confirm) {
-        if (ev->y0 >= 643 && ev->y0 < 711 && ev->x0 >= 358 && ev->x0 < 590) {
-            const char *path = s_wallpapers[s_wallpaper_selected].path;
-            bool saved;
-            if (s_wallpaper_pattern) {
-                saved = app_settings_set_lock_art_source(s_wallpaper_pattern, APP_LOCK_ART_IMAGE, path);
-            } else if (s_bookmark_picker) {
-                app_settings_set_bookmark_path(path);
-                saved = !strcmp(app_settings_bookmark_path(), path) && app_settings_set_reader_lock_style(APP_LOCK_PNG_COVER);
-            } else {
-                app_settings_set_wallpaper_path(path);
-                if (!strcmp(app_settings_wallpaper_path(), path)) app_settings_set_lock_style(APP_LOCK_WALLPAPER);
-                saved = app_settings_lock_style() == APP_LOCK_WALLPAPER && !strcmp(app_settings_wallpaper_path(), path);
-            }
-            if (saved) {
-                s_wallpaper_pattern = 0;
-                s_page = SETTINGS_LOCK_STYLE;
-                lock_style_refresh();
-                bookmark_preview_release();
-            } else {
-                snprintf(s_notice, sizeof(s_notice), "图源保存失败");
-            }
-        }
-        s_wallpaper_confirm = false;
-        return APP_REDRAW_PAGE;
-    }
     if (s_page == SETTINGS_LANGUAGE) {
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
         if (choice < 0) return APP_REDRAW_NONE;
@@ -3059,13 +2939,6 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     int tab = settings_nav_hit(ev->x0, ev->y0);
     if (tab >= 0) { ui_nav_request(ctx, tab); return APP_REDRAW_NONE; }
     int y = ev->y0;
-    if (s_page == SETTINGS_WALLPAPER_PREVIEW) {
-        if (s_wallpaper_preview_ok && y >= 194 && y < 1032) {
-            s_wallpaper_confirm = true;
-            return APP_REDRAW_PAGE;
-        }
-        return APP_REDRAW_NONE;
-    }
     if (s_page == SETTINGS_SHELF_STYLE) {
         for (int i = 0; i < SHELF_STYLE_CHOICES; ++i) {
             if (y >= 242 && y >= 263 + i * 253 - s_style_scroll && y < 493 + i * 253 - s_style_scroll && y < settings_viewport_end() && ev->x0 >= 36 && ev->x0 < 648) {
@@ -3115,6 +2988,59 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         else s_notice[0] = 0;
         return APP_REDRAW_PAGE;
     }
+    if (s_page == SETTINGS_NIGHT_THEME) {
+        const int mode = settings_group_hit(ev, SETTINGS_GROUP_Y, 3, SETTINGS_ROW_H);
+        if (mode >= 0) {
+            const bool previous = app_settings_night_mode();
+            if (!app_settings_set_night_preference((app_night_mode_t)mode))
+                snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
+            else s_notice[0] = 0;
+            if (previous != app_settings_night_mode()) {
+                display_request_full_refresh();
+                return APP_REDRAW_FULL;
+            }
+            return APP_REDRAW_PAGE;
+        }
+        const int row = settings_group_hit(ev, NIGHT_SETTINGS_HOURS_Y, 2, SETTINGS_ROW_H);
+        if (row < 0) return APP_REDRAW_NONE;
+        s_night_edit_end = row != 0;
+        s_night_edit_value = app_settings_night_start(s_night_edit_end);
+        s_notice[0] = 0;
+        s_page = SETTINGS_NIGHT_TIME;
+        return APP_REDRAW_PAGE;
+    }
+    if (s_page == SETTINGS_NIGHT_TIME) {
+        if (ui_rect_hit(night_save_button, ev->x0, ev->y0) && ui_rect_hit(night_save_button, ev->x, ev->y)) {
+            if (s_night_edit_value == app_settings_night_start(!s_night_edit_end)) {
+                snprintf(s_notice, sizeof(s_notice), "%s", PICO_SETTINGS_TEXT("两段开始时间不能相同", "Choose different start times"));
+                return APP_REDRAW_PAGE;
+            }
+            const bool previous = app_settings_night_mode();
+            if (!app_settings_set_night_start(s_night_edit_end, s_night_edit_value)) {
+                snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
+                return APP_REDRAW_PAGE;
+            }
+            s_notice[0] = 0;
+            s_page = SETTINGS_NIGHT_THEME;
+            if (previous != app_settings_night_mode()) {
+                display_request_full_refresh();
+                return APP_REDRAW_FULL;
+            }
+            return APP_REDRAW_PAGE;
+        }
+        for (int i = 0; i < 4; ++i) {
+            const EpdRect key = night_step_rect(i >= 2, i % 2 == 0);
+            if (!ui_rect_hit(key, ev->x0, ev->y0) || !ui_rect_hit(key, ev->x, ev->y)) continue;
+            unsigned hour = s_night_edit_value / 60, minute = s_night_edit_value % 60;
+            if (i >= 2) minute = (minute + (i % 2 ? 59 : 1)) % 60;
+            else hour = (hour + (i % 2 ? 23 : 1)) % 24;
+            s_night_edit_value = hour * 60 + minute;
+            // Imported system fonts can use wider digits than the adjustment button.
+            s_settings_control_dirty = (EpdRect){84, 440, 516, 134};
+            return APP_REDRAW_AREA;
+        }
+        return APP_REDRAW_NONE;
+    }
     if (s_page == SETTINGS_MAIN_REFRESH) {
         const int mode = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
         if (mode >= 0) {
@@ -3124,7 +3050,8 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         const int toggle = settings_group_hit(ev, SETTINGS_REFRESH_SWITCH_Y, 1, SETTINGS_ROW_H);
         if (toggle < 0) return APP_REDRAW_NONE;
         app_settings_set_home_full_refresh(!app_settings_home_full_refresh());
-        return APP_REDRAW_PAGE;
+        s_settings_control_dirty = settings_switch_rect(SETTINGS_REFRESH_SWITCH_Y + SETTINGS_ROW_H / 2);
+        return APP_REDRAW_AREA;
     }
     if (s_page == SETTINGS_SYSTEM_SIZE) {
         for (int index = 0; index < 11; ++index) {
@@ -3156,14 +3083,8 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         }
         const uint8_t selected = app_settings_lock_style();
         if (!s_lock_reader && ui_lock_pattern_style(selected)) {
-            if (ui_rect_hit(lock_pattern_source_rect(0), ev->x0, y)) {
-                s_wallpaper_pattern = selected;
-                s_bookmark_picker = false;
-                lock_style_release();
-                wallpaper_scan();
-                s_page = SETTINGS_WALLPAPER;
-                return APP_REDRAW_PAGE;
-            }
+            if (ui_rect_hit(lock_pattern_source_rect(0), ev->x0, y))
+                return settings_open_lock_image(ctx, selected);
             if (ui_rect_hit(lock_pattern_source_rect(1), ev->x0, y)) {
                 s_notice[0] = 0;
                 if (app_settings_set_lock_art_source(selected, APP_LOCK_ART_BOOK, NULL))
@@ -3173,14 +3094,8 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
                 return APP_REDRAW_PAGE;
             }
         }
-        if (ui_rect_hit(lock_style_choice(0), ev->x0, y)) {
-            s_wallpaper_pattern = 0;
-            s_bookmark_picker = s_lock_reader;
-            lock_style_release();
-            wallpaper_scan();
-            s_page = SETTINGS_WALLPAPER;
-            return APP_REDRAW_PAGE;
-        }
+        if (ui_rect_hit(lock_style_choice(0), ev->x0, y))
+            return settings_open_lock_image(ctx, s_lock_reader ? APP_LOCK_PNG_COVER : APP_LOCK_WALLPAPER);
         uint8_t style;
         if (ui_rect_hit(lock_style_choice(1), ev->x0, y)) style = APP_LOCK_TICKET;
         else if (!s_lock_reader && ui_rect_hit(lock_style_choice(2), ev->x0, y)) style = APP_LOCK_COLLAGE;
@@ -3193,18 +3108,6 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         if ((s_lock_reader ? app_settings_reader_lock_style() : app_settings_lock_style()) != style)
             snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
         lock_style_refresh();
-        return APP_REDRAW_PAGE;
-    }
-    if (s_page == SETTINGS_WALLPAPER) {
-        if (y < 292 || y >= 1028) return APP_REDRAW_NONE;
-        const int choice = settings_group_hit(ev, 292, 8, 92);
-        int index = s_wallpaper_page * 8 + choice;
-        if (choice < 0 || index >= s_wallpaper_count) return APP_REDRAW_NONE;
-        s_wallpaper_selected = index;
-        s_notice[0] = 0;
-        bookmark_preview_prepare(ctx->fb);
-        s_wallpaper_confirm = false;
-        s_page = SETTINGS_WALLPAPER_PREVIEW;
         return APP_REDRAW_PAGE;
     }
     if (s_page == SETTINGS_TIME) {
@@ -3333,9 +3236,10 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
             s_page = SETTINGS_BLE_SCAN;
             return APP_REDRAW_PAGE;
         }
-        if (ev->x0 >= 36 && ev->x0 < 648 && ty >= l.reverse_top && ty < l.reverse_top + BLE_ROW_H) {
+        if (settings_group_hit(ev, l.reverse_top, 1, BLE_ROW_H) == 0) {
             app_settings_set_ble_reverse(!app_settings_ble_reverse());
-            return APP_REDRAW_PAGE;
+            s_settings_control_dirty = settings_switch_rect(l.reverse_top + BLE_ROW_H / 2);
+            return APP_REDRAW_AREA;
         }
         for (int i = 0; i < 2; ++i) {
             const EpdRect btn = ble_button_rect(l.learn_top[i]);
@@ -3407,7 +3311,15 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     const settings_group_t *group = &s_settings_groups[s_index_page];
     const int index = settings_group_hit(ev, SETTINGS_MAIN_Y, group->count, SETTINGS_ROW_H);
     if (index < 0) return APP_REDRAW_NONE;
-    return settings_open_item(ctx, group->items[index].id);
+    const settings_item_t *item = &group->items[index];
+    const bool had_notice = s_notice[0] != 0;
+    const app_redraw_t redraw = settings_open_item(ctx, item->id);
+    if (item->toggle && redraw == APP_REDRAW_PAGE && s_page == SETTINGS_MAIN &&
+        !had_notice && !s_notice[0]) {
+        s_settings_control_dirty = settings_switch_rect(SETTINGS_MAIN_Y + index * SETTINGS_ROW_H + SETTINGS_ROW_H / 2);
+        return APP_REDRAW_AREA;
+    }
+    return redraw;
 }
 
 static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
@@ -3427,9 +3339,7 @@ static app_redraw_t on_key(app_ctx_t *ctx, int key) {
         if (key != UI_KEY_2) {
             const int next = ui_nav_page_key_step(key, page, pages);
             if (next == page) return APP_REDRAW_NONE;
-            if (s_page == SETTINGS_WALLPAPER_PREVIEW) return wallpaper_preview_step(ctx, next);
-            int *cursor = s_page == SETTINGS_SYSTEM_FONT ? &s_font_page : &s_wallpaper_page;
-            return settings_picker_page_set(cursor, next, pages);
+            return s_page == SETTINGS_SYSTEM_FONT ? settings_picker_page_set(&s_font_page, next, pages) : APP_REDRAW_NONE;
         }
         // Reuse the secondary page's back action, including dismissing any open confirmation.
         key = UI_KEY_3;
@@ -3470,17 +3380,12 @@ static app_redraw_t on_key(app_ctx_t *ctx, int key) {
     }
     if (s_page == SETTINGS_SYSTEM_REPAIR) { s_panel_repair_pending=s_dc_recover_pending=false; s_notice[0]=0; }
     if(s_page==SETTINGS_SHELF_STYLE&&s_shelf_style_from_manage)return shelf_style_finish(ctx);
-    if (s_page == SETTINGS_WALLPAPER_PREVIEW) {
-        if (s_wallpaper_confirm) s_wallpaper_confirm = false;
-        else { bookmark_preview_release(); s_page = SETTINGS_WALLPAPER; }
-        return APP_REDRAW_PAGE;
-    }
     if (s_page == SETTINGS_LOCK_STYLE_FULLSCREEN) { s_page = SETTINGS_LOCK_STYLE; return APP_REDRAW_PAGE; }
-    if (s_page == SETTINGS_WALLPAPER) { s_wallpaper_pattern = 0; s_page = SETTINGS_LOCK_STYLE; lock_style_refresh(); return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_AVATAR) { s_page = SETTINGS_PROFILE; return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_TEXT_EDIT) { ui_keyboard_end(); s_page = s_editor_signature ? SETTINGS_MAIN : SETTINGS_PROFILE; return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_PROFILE) { s_page = SETTINGS_MAIN; (void)read_pico_transfer_get_saved_wifi(s_main_wifi,&s_main_wifi_saved); return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_TIME_EDIT) { s_page = SETTINGS_TIME; return APP_REDRAW_PAGE; }
+    if (s_page == SETTINGS_NIGHT_TIME) { s_notice[0] = 0; s_page = SETTINGS_NIGHT_THEME; return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_SYSTEM_SIZE || s_page == SETTINGS_PIN_GRACE) {
         s_notice[0] = 0;
         s_page = s_page == SETTINGS_SYSTEM_SIZE ? SETTINGS_SYSTEM_FONT : SETTINGS_LOCK_PIN;
@@ -3496,7 +3401,6 @@ static void settings_exit(app_ctx_t *ctx) {
     s_shelf_style_from_manage=false;s_shelf_style_requested=false;
     settings_drag_reset();
     s_reset_confirm=s_reset_pending=false;
-    bookmark_preview_release();s_bookmark_picker=false;
     lock_style_release();
     s_font_sync_confirm=false;s_font_sync_path[0]=0;
     pin_setup_close();
@@ -3520,7 +3424,6 @@ static void on_before_lock(app_ctx_t *ctx) {
 static bool no_menu_handle(app_ctx_t *ctx) { (void)ctx; return false; }
 static void settings_media_lost(app_ctx_t *ctx) {
     settings_drag_reset();
-    bookmark_preview_release();
     lock_style_release();
     if (s_page == SETTINGS_LOCK_STYLE_FULLSCREEN) s_page = SETTINGS_LOCK_STYLE;
     if (s_page == SETTINGS_LOCK_STYLE) lock_style_refresh();
@@ -3532,17 +3435,44 @@ static bool settings_navigation_enabled(app_ctx_t *ctx) {
     (void)ctx;
     return !app_storage_repair_busy() && !s_reset_pending && !s_local_pending && !s_upgrade_restart && !s_pin_pending && !s_boot_pending;
 }
+static void settings_present_frame(app_ctx_t *ctx, bool group_only) {
+    if (group_only) {
+        const EpdRect pager = settings_index_pager();
+        const EpdRect body_and_pager = {0, 0, UI_LOCK_WIDTH, pager.y + pager.height};
+        guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, body_and_pager));
+    } else {
+        // View changes can replace the pager and the navigation style. Their changed pixels
+        // settle in the same pass as the content, without reconditioning the footer background.
+        const EpdRect frame = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
+        guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, frame));
+    }
+}
+
 static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
     static bool keyboard_seen, confirm_seen;
-    static int page_seen = -1;
+    static int page_seen = -1, group_seen = -1;
+    if (s_settings_control_dirty.width) {
+        const EpdRect dirty = s_settings_control_dirty;
+        s_settings_control_dirty = (EpdRect){0};
+        if (redraw == APP_REDRAW_AREA && !ctx->request_app) {
+            display_main_transition_cancel();
+            render(ctx, ctx->fb);
+            EpdRect regions[1 + UI_STATUS_REGION_COUNT] = {dirty};
+            ui_nav_status_regions(regions + 1);
+            guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, regions, 1 + UI_STATUS_REGION_COUNT, false));
+            return true;
+        }
+    }
     if ((redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) && !ctx->request_app) {
         const bool keyboard = s_page == SETTINGS_TEXT_EDIT;
         const bool confirm = (s_page == SETTINGS_UPGRADE && s_upgrade_confirm) ||
             (s_page == SETTINGS_CONFIG && s_config_confirm) ||
             (s_page == SETTINGS_FACTORY_RESET && s_reset_confirm);
-        const bool animate = keyboard != keyboard_seen ||
-            (redraw == APP_REDRAW_PAGE && confirm != confirm_seen && !s_reset_pending && !s_local_pending);
+        const bool confirm_changed = confirm != confirm_seen;
+        const bool animate_keyboard = keyboard != keyboard_seen;
         const bool page_changed = page_seen >= 0 && page_seen != (int)s_page;
+        const bool group_changed = s_page == SETTINGS_MAIN && group_seen != (int)s_index_page;
+        if (group_changed) group_seen = s_index_page;
         page_seen = s_page;
         keyboard_seen = keyboard;
         confirm_seen = confirm;
@@ -3550,20 +3480,33 @@ static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
             settings_drag_reset();
             return false;
         }
-        if (redraw == APP_REDRAW_PAGE && (page_changed || (s_page == SETTINGS_MAIN && !animate))) {
+        if (redraw == APP_REDRAW_PAGE && (page_changed || (s_page == SETTINGS_MAIN && !animate_keyboard))) {
             settings_drag_reset();
             display_main_transition_cancel();
             render(ctx, ctx->fb);
-            const EpdRect area = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
-            guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, area));
+            settings_present_frame(ctx, !page_changed && group_changed);
             return true;
         }
-        if (animate) {
+        if (redraw == APP_REDRAW_PAGE && confirm_changed && !s_reset_pending && !s_local_pending && confirm) {
+            EpdRect panel;
+            switch (s_page) {
+            case SETTINGS_FACTORY_RESET: panel = (EpdRect){36, 631, 612, 307}; break;
+            case SETTINGS_CONFIG: panel = (EpdRect){36, SETTINGS_GROUP_Y + SETTINGS_ROW_H, 612, 218}; break;
+            default: panel = (EpdRect){36, 326, 612, 664}; break;
+            }
             display_main_transition_cancel();
             render(ctx, ctx->fb);
-            const EpdRect area = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
-            guard_draw_result(ctx->hl, update_display_clean_main_turn(ctx->hl, area,
-                (keyboard || confirm) ? E0470_TURN_BTT : E0470_TURN_TTB));
+            EpdRect areas[1 + UI_STATUS_REGION_COUNT] = {panel};
+            ui_nav_status_regions(areas + 1);
+            guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, areas, 1 + UI_STATUS_REGION_COUNT, false));
+            return true;
+        }
+        if (animate_keyboard && redraw == APP_REDRAW_PAGE) {
+            display_main_transition_cancel();
+            render(ctx, ctx->fb);
+            const EpdRect area = {0, UI_SYSTEM_KEYBOARD_TOP, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - UI_SYSTEM_KEYBOARD_TOP};
+            guard_draw_result(ctx->hl, update_display_main_turn(ctx->hl, area,
+                keyboard ? E0470_TURN_BTT : E0470_TURN_TTB));
             return true;
         }
     }
@@ -3587,15 +3530,15 @@ static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
     if (redraw == APP_REDRAW_AREA && s_scroll_present_pending &&
         (s_page == SETTINGS_MAIN || s_page == SETTINGS_BLUETOOTH || s_page == SETTINGS_BLE_SCAN ||
          s_page == SETTINGS_SHELF_STYLE || s_page == SETTINGS_SYSTEM_FONT ||
-         s_page == SETTINGS_WALLPAPER || s_page == SETTINGS_AVATAR)) {
+         s_page == SETTINGS_AVATAR)) {
         s_scroll_present_pending = false;
         render(ctx, ctx->fb);
         const int top = s_page == SETTINGS_SYSTEM_FONT ? system_font_layout().font_title :
             s_page == SETTINGS_MAIN ? 160 : s_page == SETTINGS_SHELF_STYLE ? 242 : 190;
         display_main_transition_cancel();
-        if (s_page == SETTINGS_SYSTEM_FONT || s_page == SETTINGS_WALLPAPER) {
-            guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl,
-                (EpdRect){0, top, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - top}));
+        if (s_page == SETTINGS_SYSTEM_FONT) {
+            const EpdRect frame = {0, top, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - top};
+            guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, frame));
         } else if (s_page != SETTINGS_SHELF_STYLE && ctx->touch && ctx->touch->touched) {
             // 内存不足时仍只跟手刷新变化像素。
             // Keep the low-memory drag fallback differential.

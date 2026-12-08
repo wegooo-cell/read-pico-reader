@@ -16,6 +16,12 @@ typedef struct {const char *zh,*en;} ui_locale_pair_t;
 #include "ui_locale_catalog.inc"
 void ui_locale_set_english(bool value){atomic_store_explicit(&s_english,value,memory_order_relaxed);}
 bool ui_locale_english(void){return atomic_load_explicit(&s_english,memory_order_relaxed);}
+void ui_locale_visit_labels(void (*visit)(const char *, void *), void *context) {
+    for (size_t i = 0; i < sizeof(s_pairs) / sizeof(*s_pairs); ++i) {
+        visit(s_pairs[i].zh, context);
+        visit(s_pairs[i].en, context);
+    }
+}
 const char *ui_tr(const char *text){
     if(!text||!ui_locale_english())return text;
 #ifdef ESP_PLATFORM

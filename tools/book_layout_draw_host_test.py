@@ -6,11 +6,14 @@ SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import subprocess
 import tempfile
+from home_cover_cache_host_test import function
 
 root = Path(__file__).resolve().parents[1]
-source = (root / 'main/book/book_layout.c').read_text()
-guide_start = source.index('#if !KIIKO_BOARD_METALIO47\n// Put guides')
-guide_end = source.index('// 画一列：', guide_start)
+layout = root / 'main/book/book_layout.c'
+source = layout.read_text()
+guides = '\n'.join(function(name, layout) for name in (
+    'horizontal_guide_tail_room', 'draw_guide_gap', 'draw_guide_between', 'draw_horizontal_guide_tail',
+))
 start = source.index('void book_layout_draw_page(')
 end = source.index("\nint book_layout_draw_slice(", start)
 unit = r'''
@@ -23,6 +26,7 @@ unit = r'''
 static const char *s_text="IMG\ntail";
 static size_t s_count=1,s_len=8,s_pages[]={0};
 static int s_px=10,s_lead_height,s_reading_line,s_tracking_px;
+enum { READING_LINE_TAIL = 6 };
 static EpdRect s_rect={0,0,100,100};
 static bool s_reading_line_full,s_vertical;
 static book_layout_draw_cursor_t *s_idle_draw;
@@ -76,7 +80,7 @@ static void ttf_draw_text_px(uint8_t *fb,int x,int y,int px,const char *text,int
 }
 static void ttf_draw_text_px_spaced(uint8_t *fb,int x,int y,int px,const char *text,int tracking,int fg,int bg){(void)tracking;ttf_draw_text_px(fb,x,y,px,text,0,fg,bg);}
 static void ttf_draw_text_px_fitted(uint8_t *fb,int x,int y,int px,const char *text,int tracking,int target,int fg,int bg){(void)target;ttf_draw_text_px_spaced(fb,x,y,px,text,tracking,fg,bg);}
-'''+source[guide_start:guide_end]+source[start:end]+r'''
+'''+guides+'\n'+source[start:end]+r'''
 int main(void){
  uint8_t fb=0;
  for(int full=0;full<2;++full)for(int style=0;style<3;++style){

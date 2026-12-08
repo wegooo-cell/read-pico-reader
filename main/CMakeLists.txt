@@ -151,7 +151,7 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
 # and leave the 5 MB app partition some headroom.
 if(NOT CMAKE_SCRIPT_MODE_FILE)
 foreach(kiiko_source IN LISTS kiiko_selected_sources)
-    if(kiiko_source MATCHES "(app_device_settings|app_onboarding|settings|ota_online|ota_release|book_epub|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files)\\.c$")
+    if(kiiko_source MATCHES "(app_device_settings|book_epub|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files)\\.c$")
         set_source_files_properties("${kiiko_source}" PROPERTIES COMPILE_OPTIONS "-Os")
     endif()
 endforeach()

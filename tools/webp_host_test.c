@@ -83,6 +83,33 @@ static void expect_rgb565(const char *path, unsigned width, unsigned height, boo
     free(data);
 }
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+static void expect_rgba(const char *path, const char *animated) {
+    size_t size;
+    uint8_t *data = read_file(path, &size);
+    uint8_t *plane = NULL;
+    unsigned w, h;
+    assert(read_pico_webp_rgba(data, size, 0, &plane, &w, &h));
+    assert(w == 32 && h == 24);
+    unsigned min_alpha = 255, max_alpha = 0;
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        const uint8_t a = plane[4*i+3];
+        if (a < min_alpha) min_alpha = a;
+        if (a > max_alpha) max_alpha = a;
+    }
+    assert(min_alpha < 128 && max_alpha > min_alpha);
+    free(plane);
+    assert(read_pico_webp_rgba(data, size, 192, &plane, &w, &h));
+    assert(w && h && w*h <= 192);
+    free(plane);
+    free(data);
+    data = read_file(animated, &size);
+    assert(!read_pico_webp_rgba(data, size, 0, &plane, &w, &h));
+    assert(!plane && !w && !h);
+    free(data);
+}
+#endif
+
 static void expect_scaled(const char *path) {
     size_t size = 0;
     uint8_t *data = read_file(path, &size);
@@ -148,6 +175,10 @@ int main(int argc, char **argv) {
     expect_rgb565(argv[3], 32, 24, true);
     expect_rgb565(argv[4], 16, 16, false);          // animation is rejected, not half-decoded
     expect_scaled(argv[1]);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    expect_rgba(argv[3], argv[4]);
+    puts("PASS: PICO WebP cover RGBA retains the alpha range; scaling and animation limits hold");
+#endif
     expect_epub(argv[5], "../Images/photo.webp", argv[1]);
     expect_exact_rgb565(argv[6]);
     puts("PASS: WebP header, RGB565 decode, animation rejection, pixel-cap scaling and EPUB image paths");

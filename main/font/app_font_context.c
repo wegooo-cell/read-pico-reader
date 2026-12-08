@@ -33,6 +33,7 @@
 #include "pico_mfpk.h"
 #include "esp_vfs_fat.h"
 #include "esp_log.h"
+#include "setup_state.h"
 #endif
 #endif
 
@@ -101,7 +102,7 @@ static bool activate(const char* path) {
     const bool had_builtin=ttf_font_ready()&&ttf_font_is_builtin();
 #else
     if ((app_font_is_internal(path) && book_store_prepare_flash() != ESP_OK) ||
-        (!strncmp(path, "/sdcard/", 8) && !read_pico_sd_io_ready()))
+        (!strncmp(path, "/sdcard/", 8) && (read_pico_sd_space_busy() || !read_pico_sd_io_ready())))
         path = TTF_FONT_BUILTIN;
 #endif
     struct stat st = {0};
@@ -198,13 +199,41 @@ static bool validate_system_font(void *unused) {
     return ttf_font_slot_ready(ttf_font_selected());
 }
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+enum { APP_FONT_ERR_VOLUME_UNAVAILABLE = 0x7f01 };
+static esp_err_t install_system_pack(const char *source, const char *destination,
+                                     size_t available, pico_mfpk_progress_fn progress) {
+    // 精简 TTF 暂放未使用的字体目录，给成品包的索引和 FAT 分配留余量。
+    // Stage the subset in the inactive bank, allowing space for the final index and FAT allocation.
+    const size_t overhead = 16 * 1024;
+    if (available <= 2 * overhead) return PICO_MFPK_ERR_NO_SPACE;
+    char staging[TTF_FONT_PATH_MAX];
+    const size_t bank_len = strrchr(destination, '/') - destination + 1;
+    snprintf(staging, sizeof(staging), "%.*s.ui-subset.ttf", (int)bank_len, destination);
+
+    esp_err_t status = ttf_font_convert_system(source, staging, available - 2 * overhead);
+    if (status == ESP_ERR_INVALID_SIZE) status = PICO_MFPK_ERR_NO_SPACE;
+    if (status == ESP_OK) {
+        struct stat subset;
+        if (!font_file(staging, &subset)) status = ESP_FAIL;
+        else status = pico_mfpk_install_ui_subset(source, staging, destination,
+                                                  available - (size_t)subset.st_size - overhead, progress);
+    }
+    (void)unlink(staging);
+    uint32_t media, mount;
+    if (status == ESP_OK && (!read_pico_sd_cover_identity(&media, &mount) ||
+        !pico_mfpk_ui_origin_save(destination, source, media))) status = ESP_FAIL;
+    return status;
+}
+#endif
+
 static esp_err_t install_system_font(const char *source, const char *destination,
                                      size_t available, const char *prior, bool show_progress) {
     const bool installing = source && destination[0];
     if (installing) {
 #if KIIKO_PICO_RESCUE_LAYOUT
-        const esp_err_t status = pico_mfpk_install_with_progress(source, destination, available,
-                                                                show_progress ? ui_loading_centered_report : NULL);
+        const esp_err_t status = install_system_pack(source, destination, available,
+                                                      show_progress ? ui_loading_centered_report : NULL);
 #else
         (void)show_progress;
         const esp_err_t status = ttf_font_convert_system(source, destination, available);
@@ -243,23 +272,17 @@ static esp_err_t install_system_font(const char *source, const char *destination
 #if KIIKO_PICO_RESCUE_LAYOUT
         || !pico_mfpk_name(reader)
 #endif
-        )) (void)unlink(prior);
+        )) {
+        (void)unlink(prior);
+#if KIIKO_PICO_RESCUE_LAYOUT
+        pico_mfpk_ui_origin_remove(prior);
+#endif
+    }
 #if KIIKO_PICO_RESCUE_LAYOUT
     if (show_progress) ui_loading_centered_report(96);
 #endif
     return ESP_OK;
 }
-
-#if KIIKO_PICO_RESCUE_LAYOUT
-static bool same_font_name(const char *installed, const char *source) {
-    if (!app_font_is_internal(installed) || !pico_mfpk_name(installed)) return false;
-    const char *old = strrchr(installed, '/') + 1;
-    const char *name = strrchr(source, '/') + 1;
-    const char *extension = strrchr(name, '.');
-    const size_t base = strlen(old) - 5;
-    return extension && (size_t)(extension - name) == base && !strncmp(old, name, base);
-}
-#endif
 
 esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl) {
     if (!source) source = "";
@@ -275,17 +298,18 @@ esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl) {
     if (source[0]) {
         if (!font_file(source, &input)) return ESP_ERR_INVALID_STATE;
         esp_err_t status = book_store_prepare_flash();
+#if KIIKO_PICO_RESCUE_LAYOUT
+        if (status != ESP_OK && status != ESP_ERR_NO_MEM) return APP_FONT_ERR_VOLUME_UNAVAILABLE;
+#endif
         if (status != ESP_OK) return status;
         const char *reader = app_settings_font_path();
 #if KIIKO_PICO_RESCUE_LAYOUT
         s_font_available = 0;
-        const char *const candidates[] = {prior, reader};
-        for (unsigned i = 0; i < sizeof(candidates) / sizeof(*candidates); ++i) {
-            const char *candidate = candidates[i];
-            if (i && !strcmp(candidate, prior)) continue;
-            if (same_font_name(candidate, source) && pico_mfpk_matches_source(candidate, source))
-                return install_system_font(NULL, candidate, 0, prior, false);
-        }
+        uint32_t media, mount;
+        char current_source[TTF_FONT_PATH_MAX];
+        if (app_font_is_internal(prior) && read_pico_sd_cover_identity(&media, &mount) &&
+            pico_mfpk_ui_origin_read(prior, media, current_source, sizeof(current_source)) &&
+            !strcmp(source, current_source) && pico_mfpk_matches_source(prior, source)) return ESP_OK;
         // Legacy installed subsets could only be the interface font.
         if (!pico_mfpk_name(reader)) reader = NULL;
 #endif
@@ -331,7 +355,10 @@ esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl) {
 
     if (hl) {
 #if KIIKO_PICO_RESCUE_LAYOUT
-        ui_loading_centered_start(hl);
+        const bool english = app_setup_english();
+        const char *label = source[0] ? (english ? "Converting font" : "正在转换字体")
+                                      : (english ? "Loading font" : "正在加载字体");
+        ui_loading_centered_start(hl, label);
 #else
         ui_loading_centered_start_labeled(hl, NULL);
 #endif
@@ -344,6 +371,7 @@ esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl) {
 const char *app_font_import_error(esp_err_t status) {
     switch (status) {
 #if KIIKO_PICO_RESCUE_LAYOUT
+    case APP_FONT_ERR_VOLUME_UNAVAILABLE: return "机身字体区不可用，请到「系统修复」检查";
     case PICO_MFPK_ERR_NO_SPACE: {
         static char notice[100];
         // 用 KiB 保留可安装容量的精度。/ Report the actual remaining install budget.

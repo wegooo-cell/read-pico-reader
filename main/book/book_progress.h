@@ -98,6 +98,16 @@ esp_err_t book_progress_list(book_progress_visit_fn visit, void* ctx);
 /// 保存 v2 进度，忽略输入 last_open_s 并预留持久单调序号；路径最长 287 字节，碰撞拒绝覆盖。
 /// Save v2 progress, replacing input last_open_s with a reserved persistent sequence; paths up to 287 bytes, reject collision overwrites.
 esp_err_t book_progress_save(const char* path, const book_progress_t* progress);
+#if KIIKO_PICO_RESCUE_LAYOUT
+/// PICO 的机内待写进度，绑定原卡和书籍版本。/ Persistent PICO checkpoint bound to the source card and file revision.
+esp_err_t book_progress_stage(const char *path, uint32_t media, int64_t modified,
+                              const book_progress_t *progress, bool latest);
+/// 仅为对应原卡读取暂存位置。/ Read the staged position for the matching card only.
+bool book_progress_staged(const char *path, uint32_t media, int64_t modified,
+                          uint32_t size, book_progress_t *out);
+/// 空闲时重放一条记录，成功后再清除机内副本。/ Replay one entry while idle and remove it after verified writes.
+void book_progress_sync_staged(void);
+#endif
 /// 清除此路径的进度，不删除碰撞记录。/ Clear this path without deleting colliding records.
 #define BOOK_PROGRESS_MOVE_CONFLICT ((esp_err_t)0x6b01)
 /// Copy progress without advancing recent order; preserve source and refuse conflicting target history.

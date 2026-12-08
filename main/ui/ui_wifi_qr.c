@@ -7,6 +7,7 @@
 #ifdef ESP_PLATFORM
 #include "ui_locale_format.h"
 #endif
+#include "settings.h"
 #include "ui_wifi_qr.h"
 #include <string.h>
 #include "qrcode.h"
@@ -118,7 +119,11 @@ bool ui_wifi_qr_prepare_text(const char* text) {
 }
 
 void ui_wifi_qr_draw(uint8_t* fb, EpdRect area) {
-    epd_fill_rect(area, 0xff, fb);
+    uint8_t ink = 0;
+#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+    if (app_settings_night_mode()) ink = 0xff;
+#endif
+    epd_fill_rect(area, (uint8_t)(255 - ink), fb);
     if (!s_side || !s_modules) return;
     int width = area.width < area.height ? area.width : area.height;
     int scale = width / (s_side + 8);
@@ -129,6 +134,6 @@ void ui_wifi_qr_draw(uint8_t* fb, EpdRect area) {
         for (int x = 0; x < s_side; ++x) {
             int bit = y * s_side + x;
             if (s_modules[bit / 8] & (1u << (bit % 8)))
-                epd_fill_rect((EpdRect){x0 + x * scale, y0 + y * scale, scale, scale}, 0, fb);
+                epd_fill_rect((EpdRect){x0 + x * scale, y0 + y * scale, scale, scale}, ink, fb);
         }
 }

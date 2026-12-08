@@ -591,6 +591,43 @@ static bool webp_gray(const uint8_t *data, size_t size, unsigned out_width, unsi
     return ok;
 }
 
+#if KIIKO_PICO_RESCUE_LAYOUT
+bool book_webp_file_layer(const char *path, unsigned width, unsigned height, uint8_t *gray, uint8_t *alpha) {
+    if (!path || !width || !height || width > 684 || height > 1216 || !gray || !alpha) return false;
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > 12u * 1024u * 1024u) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    const size_t bytes = (size_t)st.st_size;
+    uint8_t *source = cover_alloc(bytes);
+    const bool read = source && fread(source, 1, bytes, file) == bytes;
+    fclose(file);
+
+    uint8_t *rgba = NULL;
+    unsigned sw, sh;
+    const size_t budget = image_work_budget(6u * 1024u * 1024u);
+    const bool decoded = read && budget >= 8 &&
+        read_pico_webp_rgba(source, bytes, budget / 8, &rgba, &sw, &sh);
+    free(source);
+    if (!decoded) return false;
+    const book_crop_t crop = book_cover_crop(sw, sh, width, height);
+    for (unsigned y = 0; y < height; ++y) {
+        const unsigned sy = crop.y + (uint64_t)y * crop.height / height;
+        for (unsigned x = 0; x < width; ++x) {
+            const unsigned sx = crop.x + (uint64_t)x * crop.width / width;
+            const uint8_t *p = rgba + ((size_t)sy * sw + sx) * 4;
+            const size_t at = (size_t)y * width + x;
+            const unsigned light = (77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8;
+            alpha[at] = p[3];
+            gray[at] = (light * p[3] + 127u) / 255u;
+        }
+    }
+    free(rgba);
+    return true;
+}
+#endif
+
 // GIF：只解第一帧（书内小图标/内嵌插图常是 GIF，动图也只显示首帧）；
 // 透明像素保留白底，调色板亮度直接进灰度。
 // GIF: decode only the first frame (inline book icons/illustrations are often GIF; animated
@@ -2035,6 +2072,33 @@ bool book_cover_load_gray(const char *p,const char *t,const char *a,uint8_t out[
 bool book_cover_load_list_gray(const char *p,const char *t,const char *a,uint8_t out[BOOK_COVER_W * BOOK_COVER_H],bool decode,bool *pending,unsigned *w,unsigned *h) {
     return book_cover_load_list_gray_impl(p,t,a,out,decode,pending,w,h,true,NULL);
 }
+#if KIIKO_PICO_RESCUE_LAYOUT
+bool book_cover_read_lock_cached(const char *path, const char *title, const char *author,
+        uint8_t *out, unsigned *width, unsigned *height) {
+    if (!path || !out || !width || !height) return false;
+    // The same real cover may have been cached before EPUB author metadata was read.
+    char name[256], file_author[128] = {0}, metadata_author[128] = {0};
+    const char *authors[] = {author ? author : "", file_author, metadata_author, ""};
+    for (unsigned i = 0; i < sizeof(authors) / sizeof(authors[0]); ++i) {
+        if (i == 1 && !book_name_from_path(path, name, sizeof(name), file_author, sizeof(file_author)))
+            file_author[0] = 0;
+        if (i == 2 && book_epub_metadata_cached(path, name, sizeof(name), metadata_author,
+                                                sizeof(metadata_author)) != ESP_OK)
+            metadata_author[0] = 0;
+        bool duplicate = false;
+        for (unsigned j = 0; j < i; ++j)
+            if (!strcmp(authors[i], authors[j])) { duplicate = true; break; }
+        if (duplicate) continue;
+        if (book_cover_load_list_gray(path, title, authors[i], out, false, NULL, width, height)) return true;
+        if (book_cover_load_gray(path, title, authors[i], out, false, NULL)) {
+            *width = BOOK_COVER_W;
+            *height = BOOK_COVER_H;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 int book_cover_load_io(const char *p,const char *t,const char *a,uint8_t *out,bool list,unsigned *w,unsigned *h,bool *auto_cache) {
     bool automatic=false;*w=BOOK_COVER_W;*h=BOOK_COVER_H;
     bool ready=list?book_cover_load_list_gray_impl(p,t,a,out,true,&automatic,w,h,false,auto_cache):

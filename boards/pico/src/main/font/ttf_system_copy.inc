@@ -35,25 +35,89 @@ static bool system_copy_add(uint8_t *keep, uint16_t *queue, size_t *count, int i
     return true;
 }
 
-static bool system_copy_collect(uint8_t *keep, uint16_t *queue, uint8_t *scratch, bool reader) {
+static void system_copy_yield(size_t index) {
+#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+    if (index % 256 == 255) vTaskDelay(1);
+#else
+    (void)index;
+#endif
+}
+
+typedef struct {
+    uint8_t *keep;
+    uint16_t *queue;
+    size_t count, budget;
+    bool valid;
+} system_glyphs_t;
+
+static void system_copy_try_glyph(system_glyphs_t *glyphs, uint32_t cp, bool required) {
+    if (!glyphs->valid) return;
+    const int id = stbtt_FindGlyphIndex(&font_info, (int)cp);
+    if (!id) return;
+    if (id < 0 || id >= num_glyphs) {
+        glyphs->valid = false;
+        return;
+    }
+    if (glyphs->keep[id]) return;
+    // 为轮廓、映射和度量留空间，复合子字形另在成品检查时计入。
+    // Budget the outline, cmap and metrics. The final size check includes composite dependencies.
+    const size_t cost = file_glyph_len(id) + 20;
+    if (!required && cost > glyphs->budget) return;
+    glyphs->budget -= cost < glyphs->budget ? cost : glyphs->budget;
+    glyphs->valid = system_copy_add(glyphs->keep, glyphs->queue, &glyphs->count, id);
+}
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+static void system_copy_visit_label(const char *label, void *context) {
+    system_glyphs_t *glyphs = context;
+    while (*label) system_copy_try_glyph(glyphs, decode_utf8(&label), true);
+}
+#endif
+
+static bool system_copy_collect(uint8_t *keep, uint16_t *queue, uint8_t *scratch,
+                                bool include_common, size_t budget) {
+#if !KIIKO_PICO_RESCUE_LAYOUT
     const stbtt_fontinfo *common = reader_builtin_fallback();
     if (!common) return false;
+#endif
     size_t count = 0;
     if (!system_copy_add(keep, queue, &count, 0)) return false;
-    // 内置字库和补字位图分别提供界面必需字及普通阅读覆盖。
-    // The bundled outlines define UI coverage; the bitmap repertoire adds common reading glyphs.
-    for (int cp = 0x20; cp <= 0x2ffff; ++cp) {
+    system_glyphs_t glyphs = {keep, queue, count, budget > 1024 ? budget - 1024 : 0, true};
+    for (uint32_t cp = 0x20; cp <= 0x7e; ++cp) system_copy_try_glyph(&glyphs, cp, true);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    (void)include_common;
+    ui_locale_visit_labels(system_copy_visit_label, &glyphs);
+    system_copy_visit_label("夜间模式电池状态栏签名首页最近阅读继续书架文件管理传输个性化锁屏与电源连接通用维护"
+                            "设置保存失败请重试字体加载转换机身空间不足存储卡闪退恢复配置进度书签年月日周基础界面字已保存仅转换些交午协古另己护拒极核池润程端绝被角送错匹国决迁值批"
+                            "，。！？、：；（）《》〈〉【】「」『』“”‘’—…·℃°×←→□", &glyphs);
+#else
+    // Legacy layouts retain the larger local fallback repertoire.
+    // Prioritize labels, then the bundled outline and bitmap repertoires for titles, filenames and IME.
+    for (int cp = 0x7f; cp <= 0x2ffff && glyphs.budget; ++cp) {
         if (cp == 0x10000) cp = 0x20000;
-        if (!stbtt_FindGlyphIndex(common, cp) && !(reader && ui_hanzi_has(cp))) continue;
-        const int id = stbtt_FindGlyphIndex(&font_info, cp);
-        if (!system_copy_add(keep, queue, &count, id)) return false;
+        if (stbtt_FindGlyphIndex(common, cp)) system_copy_try_glyph(&glyphs, cp, false);
     }
-    if (count <= 1) return false;
+    if (include_common) {
+        for (int cp = 0x4e00; cp <= 0x9fff && glyphs.budget; ++cp)
+            if (ui_hanzi_has(cp)) system_copy_try_glyph(&glyphs, cp, false);
+    }
+#endif
+    if (!glyphs.valid || glyphs.count <= 1) return false;
+    count = glyphs.count;
+    // 按原字形顺序读取，减少从 TF 反复跳读。/ Scan glyph headers in source order to avoid repeatedly seeking on TF.
+    size_t ordered = 0;
+    for (int id = 0; id < num_glyphs; ++id)
+        if (keep[id]) queue[ordered++] = (uint16_t)id;
     for (size_t i = 0; i < count; ++i) {
         const int id = queue[i];
         const uint32_t length = file_glyph_len(id);
-        if (length > TTF_GLYF_ARENA ||
-            (length && !file_read_at(file_glyf_off + file_glyph_off(id), scratch, length))) return false;
+        if (length > TTF_GLYF_ARENA) return false;
+        system_copy_yield(i);
+        if (length < 10) continue;
+        const uint32_t at = file_glyf_off + file_glyph_off(id);
+        if (!file_read_at(at, scratch, 2)) return false;
+        if ((int16_t)be16(scratch) >= 0) continue;
+        if (!file_read_at(at + 2, scratch + 2, length - 2)) return false;
         int children[TTF_TREE_MAX], child_count = 0;
         if (!enqueue_composite_children(scratch, length, children, &child_count)) return false;
         for (int index = 0; index < child_count; ++index)
@@ -62,8 +126,7 @@ static bool system_copy_collect(uint8_t *keep, uint16_t *queue, uint8_t *scratch
     return true;
 }
 
-// 格式 12 同时覆盖常用字和扩展区。相邻字形编号合成一段；未复制的字留给内建回退。
-// Format 12 includes supplementary characters. Coalesce consecutive glyph IDs, leaving omitted glyphs to the built-in fallback.
+// Format 12 supports supplementary characters and coalesces consecutive glyph IDs.
 static bool system_copy_group(FILE *out, system_copy_table_t *table, uint32_t index,
                               uint32_t first, uint32_t last, int glyph) {
     if (!out) return true;
@@ -162,6 +225,7 @@ static bool system_copy_emit(FILE *out, system_copy_table_t *tables, size_t tabl
         } else if (!strcmp(t->tag, "glyf")) {
             uint32_t offset = 0;
             for (int id = 0; id < num_glyphs; ++id) {
+                system_copy_yield((size_t)id);
                 uint32_t len = keep[id] ? file_glyph_len(id) : 0;
                 if (!len) continue;
                 if (!file_read_at(file_glyf_off + file_glyph_off(id), scratch, len) ||
@@ -224,15 +288,24 @@ static bool system_copy_current(void *context) {
     struct stat source, opened;
     uint8_t header[12 + 32 * 16];
     job->result = ESP_ERR_INVALID_RESPONSE;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (cff_outline || pico_mfpk_is_ui_subset(s_cur->f_pack)) {
+        job->result = ESP_ERR_NOT_SUPPORTED;
+        return false;
+    }
+#endif
     if (cff_outline || font_fd < 0 || num_glyphs < 2 || num_glyphs > UINT16_MAX ||
         stat(job->source, &source) != 0 || fstat(font_fd, &opened) != 0 ||
         source.st_size != opened.st_size || source.st_size < (off_t)sizeof(header) ||
         (uint64_t)source.st_size > UINT32_MAX || !file_read_at(0, header, sizeof(header))) return false;
+    uint32_t source_size = (uint32_t)source.st_size;
+#if KIIKO_PICO_RESCUE_LAYOUT
+    if (s_cur->f_pack) source_size = pico_mfpk_length(s_cur->f_pack);
+#endif
 
     const uint32_t loca_width = loca_long ? 4 : 2;
     const uint32_t loca_size = (num_glyphs + 1u) * loca_width;
-    if (file_loca_len < loca_size || file_glyf_off > (uint32_t)source.st_size ||
-        file_glyf_len > (uint32_t)source.st_size - file_glyf_off) return false;
+    if (file_loca_len < loca_size || file_glyf_off > source_size || file_glyf_len > source_size - file_glyf_off) return false;
     uint32_t previous = 0;
     for (int id = 0; id <= num_glyphs; ++id) {
         const uint32_t offset = file_glyph_off(id);
@@ -248,7 +321,7 @@ static bool system_copy_current(void *context) {
         system_copy_table_t *t = &tables[i];
         if (i < 2 || t->size) continue;
         if (!find_sfnt_table(header, sizeof(header), t->tag, &t->source, &t->size) ||
-            t->source > (uint32_t)source.st_size || t->size > (uint32_t)source.st_size - t->source) return false;
+            t->source > source_size || t->size > source_size - t->source) return false;
     }
     enum { HEAD = 2, HHEA, HMTX, LOCA, MAXP };
     uint8_t count_bytes[2];
@@ -268,11 +341,16 @@ static bool system_copy_current(void *context) {
     const size_t table_count = sizeof(tables) / sizeof(tables[0]);
     bool fits = false;
     unsigned glyphs = 0, metrics = 0;
-    for (int reader = 1; reader >= 0 && !fits; --reader) {
+    for (int common = !KIIKO_PICO_RESCUE_LAYOUT; common >= 0 && !fits; --common) {
         memset(keep, 0, (size_t)num_glyphs);
         job->result = ESP_ERR_INVALID_RESPONSE;
-        if (!system_copy_collect(keep, queue, scratch, reader != 0)) {
-            if (reader) continue;
+#if KIIKO_PICO_RESCUE_LAYOUT
+        const size_t budget = common ? job->max_bytes : job->max_bytes - job->max_bytes / 12;
+#else
+        const size_t budget = SIZE_MAX;
+#endif
+        if (!system_copy_collect(keep, queue, scratch, common != 0, budget)) {
+            if (common) continue;
             goto cleanup;
         }
         // 收集完成后复用队列空间保存旧编号到新编号的映射。/ Reuse the collection queue for the old-to-new glyph map.

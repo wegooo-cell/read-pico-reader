@@ -20,11 +20,13 @@
 #include "app.h"
 #include "../ui/ui_root_raw.h"
 #include "app_content_open.h"
+#include "ui/ui_night.h"
 #include "book_cover.h"
 #include "book_cover_auto.h"
 #include "book_cover_jobs.h"
 #include "book_epub.h"
 #include "book_file_path.h"
+#include "book_library.h"
 #include "book_progress.h"
 #include "book_store.h"
 #include "book_title.h"
@@ -45,6 +47,8 @@
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "kiiko_board_config.h"
+#include "nvs.h"
 #include "read_pico_sd.h"
 #include "read_pico_transfer.h"
 #include "settings.h"
@@ -67,13 +71,12 @@ bool app_home_weather_busy(void) {
 
 void app_home_weather_poll(int64_t now, const app_desc_t *current, bool allow_start) {
     const bool preview = current == &s_home_widget_settings && s_widget_menu == HOME_WIDGET_LAYOUT;
-    const app_home_widget_mode_t mode = preview ? s_widget_draft : app_settings_home_widget_mode();
-    const uint32_t revision = home_widget_has(mode, HOME_ELEMENT_WEATHER) &&
-        app_settings_home_weather_location()->province[0] ? app_settings_home_weather_revision() : 0;
-    if (!revision && !s_weather_schedule_revision && !s_weather_job_pending) return;
-    const int64_t slot = home_weather_slot(ui_nav_clock_minute());
+    const bool city_picker = current == &s_home_widget_settings && s_widget_menu == HOME_WIDGET_CITIES;
+    const app_home_widget_mode_t mode = preview || city_picker ? s_widget_draft : app_settings_home_widget_mode();
+    const bool active = city_picker || home_widget_has(mode, HOME_ELEMENT_WEATHER);
+    if (!active && !app_home_weather_busy()) return;
     const bool start = allow_start && (preview || current == &app_dashboard);
-    if (home_weather_tick(now, slot, revision, start)) s_weather_dirty = true;
+    if (home_weather_tick(now, active, start, false)) s_weather_dirty = true;
 }
 
 enum { HOME_RECENT_LIMIT = 4, HOME_BOOK_LIMIT = HOME_RECENT_LIMIT + 1, HOME_COVER_WAIT_MS = 120 };
@@ -118,7 +121,7 @@ static uint8_t *s_widget_preview_fb;
 static int64_t s_retry_at_ms;
 static unsigned s_cover_failed, s_cover_changed;
 static int64_t s_cover_paint_at;
-static EpdRect s_cover_dirty;
+static unsigned s_cover_refresh_mask, s_widget_dirty_slots;
 static const EpdRect s_hero = {203, 86, 278, 412};
 
 static EpdRect home_continue_rect(void) {
@@ -132,11 +135,6 @@ static EpdRect home_recent_rect(void) {
 static EpdRect home_recent_covers_rect(EpdRect recent) {
     return (EpdRect){68, recent.y + recent.height - HOME_MINI_AREA_HEIGHT,
                      UI_LOCK_WIDTH - 136, HOME_MINI_AREA_HEIGHT};
-}
-
-static EpdRect home_recent_refresh_rect(void) {
-    const EpdRect recent = home_recent_rect();
-    return (EpdRect){0, recent.y, UI_LOCK_WIDTH, recent.height};
 }
 
 typedef struct {
@@ -318,7 +316,7 @@ typedef struct {
 
 static bool collect_recent(const char *path, const book_progress_t *progress, void *context) {
     recent_scan_t *scan = context;
-    if (!book_file_path_supported(path)) return true;
+    if (!book_file_path_supported(path) || !app_book_shelf_contains_prepared(path)) return true;
     struct stat st;
     if (stat(path, &st)) {
         if (errno != ENOENT && errno != ENOTDIR) scan->transient_error = true;
@@ -351,6 +349,10 @@ static bool collect_recent(const char *path, const book_progress_t *progress, vo
 // Resolve the opened book first, even if the complete history cannot be enumerated.
 static void collect_featured(recent_scan_t *scan) {
     (void)book_progress_last_path(scan->last_path, sizeof(scan->last_path));
+    if (scan->last_path[0] && !app_book_shelf_contains_prepared(scan->last_path))
+        scan->last_path[0] = 0;
+    if (s_opened_path[0] && !app_book_shelf_contains_prepared(s_opened_path))
+        s_opened_path[0] = 0;
     struct stat st;
     bool live = false, saved_latest = false;
     if (s_opened_path[0]) {
@@ -382,21 +384,32 @@ static void collect_featured(recent_scan_t *scan) {
 
 static bool reload_books(void) {
     s_refresh_pending = true;
+    if (read_pico_sd_space_busy()) return false;
     read_pico_sd_info_t card;
     if (read_pico_sd_get_info(&card) == ESP_ERR_NOT_FINISHED) return false;
     memset(s_incoming, 0, sizeof(s_incoming));
     bool complete = true;
     const bool library_pending = app_setup_library_pending();
     if (!library_pending) {
+        if (book_library_prepare(NULL, NULL) != ESP_OK) return false;
         recent_scan_t scan = {0};
         collect_featured(&scan);
         complete = book_progress_list(collect_recent, &scan) == ESP_OK && !scan.transient_error;
         if (!complete) {
-            if (!s_incoming[0].path[0] || strcmp(s_incoming[0].path, scan.last_path) ||
-                (s_book_count && !strcmp(s_incoming[0].path, s_books[0].path) &&
-                 s_incoming[0].progress.pct == s_books[0].progress.pct)) return false;
-            // 保留上次可读的历史，等待完整扫描重试。/ Retain the last readable history while a rescan is pending.
-            memset(s_incoming + 1, 0, sizeof(s_incoming) - sizeof(s_incoming[0]));
+            bool shelf_changed = false;
+            for (unsigned i = 0; i < s_book_count; ++i) {
+                if (!app_book_shelf_contains_prepared(s_books[i].path)) {
+                    shelf_changed = true;
+                    break;
+                }
+            }
+            if (!shelf_changed) {
+                if (!s_incoming[0].path[0] || strcmp(s_incoming[0].path, scan.last_path) ||
+                    (s_book_count && !strcmp(s_incoming[0].path, s_books[0].path) &&
+                     s_incoming[0].progress.pct == s_books[0].progress.pct)) return false;
+                memset(s_incoming + 1, 0, sizeof(s_incoming) - sizeof(s_incoming[0]));
+            }
+            // Retry the history scan later, but immediately drop entries that left the shelf.
             for (unsigned i = 0; i < s_book_count; ++i)
                 collect_recent(s_books[i].path, &s_books[i].progress, &scan);
         }
@@ -443,6 +456,8 @@ static void draw_cover(uint8_t *fb, const home_book_t *book, EpdRect box) {
     if (book->cover && !book->cover_generated && book->cover_width && book->cover_height) {
         const unsigned w = book->cover_width, h = book->cover_height;
         const book_crop_t crop = book_cover_crop(w, h, (unsigned)box.width, (unsigned)box.height);
+        const bool preserve = app_settings_night_mode() &&
+            !ui_cover_is_light(book->cover, book->cover_fast ? (w + 7) / 8 : w, book->cover_fast, crop);
         uint8_t *scaled = NULL;
         if (!book->cover_fast && (w != (unsigned)box.width || h != (unsigned)box.height)) {
             scaled = heap_caps_malloc((size_t)box.width * box.height, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -460,7 +475,7 @@ static void draw_cover(uint8_t *fb, const home_book_t *book, EpdRect box) {
                     : ui_image_dither_gray(ui_contrast_gray(scaled ? scaled[(size_t)y * box.width + x]
                                                                     : book->cover[sy * w + sx]),
                                            box.x + x, box.y + y);
-                epd_draw_pixel(box.x + x, box.y + y, gray, fb);
+                epd_draw_pixel(box.x + x, box.y + y, preserve ? (uint8_t)(255 - gray) : gray, fb);
             }
         }
         free(scaled);
@@ -534,6 +549,8 @@ static void draw_mini(uint8_t *fb, EpdRect recent, EpdRect covers,
     const bool ready = cover_ready(book);
     const unsigned w = book->cover_width, h = book->cover_height;
     const book_crop_t crop = ready ? book_cover_crop(w, h, HOME_MINI_WIDTH, HOME_MINI_HEIGHT) : (book_crop_t){0};
+    const bool preserve = ready && !book->cover_generated && app_settings_night_mode() &&
+        !ui_cover_is_light(book->cover, book->cover_fast ? (w + 7) / 8 : w, book->cover_fast, crop);
     const int min_x = covers.x, max_x = min_x + covers.width;
     const int reach = (int)(slot->cosine * (HOME_MINI_WIDTH / 2 + HOME_MINI_STROKE) +
                            fabsf(slot->sine) * (HOME_MINI_HEIGHT / 2 + HOME_MINI_STROKE) + 1.f);
@@ -563,6 +580,7 @@ static void draw_mini(uint8_t *fb, EpdRect recent, EpdRect covers,
                 gray = book->cover_fast
                     ? (book->cover[sy * ((w + 7) / 8) + sx / 8] & (1u << (sx & 7)) ? 255 : 0)
                     : ui_contrast_gray(book->cover[sy * w + sx]);
+                if (preserve) gray = 255 - gray;
             }
             if (distance > -.5f) gray = (uint8_t)(255.f - (255u - gray) * (.5f - distance) + .5f);
             epd_draw_pixel(x, y, gray, fb);
@@ -601,7 +619,7 @@ static void draw_recent(uint8_t *fb, EpdRect card) {
     draw_recent_pose(fb, card, 0);
 }
 
-static void present_recent_lift(app_ctx_t *ctx, EpdRect card, EpdRect covers, unsigned index) {
+static EpdRect home_mini_bounds(EpdRect covers, unsigned index, bool lifted) {
     const home_mini_t *slot = &s_mini[index - 1];
     const int half_w = HOME_MINI_WIDTH / 2 + HOME_MINI_STROKE;
     const int half_h = HOME_MINI_HEIGHT / 2 + HOME_MINI_STROKE;
@@ -610,14 +628,18 @@ static void present_recent_lift(app_ctx_t *ctx, EpdRect card, EpdRect covers, un
     int x0 = slot->x - dx, x1 = slot->x + dx;
     const int bottom = covers.y + covers.height;
     const int center = bottom - slot->above_bottom;
-    int y0 = center - dy - HOME_MINI_LIFT, y1 = center + dy;
+    int y0 = center - dy - (lifted ? HOME_MINI_LIFT : 0), y1 = center + dy;
     if (x0 < covers.x) x0 = covers.x;
     if (x1 > covers.x + covers.width) x1 = covers.x + covers.width;
     if (y0 < covers.y) y0 = covers.y;
     if (y1 > bottom) y1 = bottom;
+    return (EpdRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+static void present_recent_lift(app_ctx_t *ctx, EpdRect card, EpdRect covers, unsigned index) {
     draw_recent_pose(ctx->fb, card, index);
-    guard_draw_result(ctx->hl, update_display_reader_area(ctx->hl, display_main_shelf_waveform(MODE_GL16),
-                                                          MODE_GL16, (EpdRect){x0,y0,x1-x0,y1-y0}, false));
+    guard_draw_result(ctx->hl,
+        update_display_ui_surface(ctx->hl, home_mini_bounds(covers, index, true)));
 }
 
 static EpdRect hero_cover_bounds(app_home_widget_mode_t mode, int slot) {
@@ -651,7 +673,11 @@ static void draw_home_cover_widget(uint8_t *fb, app_home_widget_mode_t mode, int
 }
 
 static void draw_home_elements(uint8_t *fb, app_home_widget_mode_t mode, bool background,
-                               home_clock_style_t clock, bool dot_weather, int64_t minute, bool static_ready) {
+                               home_clock_style_t clock, bool dot_weather, int64_t minute, bool static_ready,
+                               unsigned slots) {
+    if (!slots) return;
+    if (home_widget_has(mode, HOME_ELEMENT_WEATHER))
+        (void)home_weather_sync_selection(esp_timer_get_time() / 1000);
     if (static_ready) background = false;
     if (mode == APP_HOME_WIDGET_WEATHER_WIDE) {
         draw_home_weather_wide(fb, home_widget_card(mode, 0), background);
@@ -662,6 +688,7 @@ static void draw_home_elements(uint8_t *fb, app_home_widget_mode_t mode, bool ba
         return;
     }
     for (int slot = 0; slot < (home_widget_pair(mode) ? 2 : 1); ++slot) {
+        if (!(slots & (1u << slot))) continue;
         const EpdRect card = home_widget_card(mode, slot);
         switch (s_widget_elements[mode][slot]) {
             case HOME_ELEMENT_COVER:
@@ -690,7 +717,7 @@ static void draw_home_elements(uint8_t *fb, app_home_widget_mode_t mode, bool ba
 
 static void draw_home_content(uint8_t *fb, app_home_widget_mode_t mode, bool background,
                               home_clock_style_t clock, bool dot_weather, int64_t minute) {
-    draw_home_elements(fb, mode, background, clock, dot_weather, minute, false);
+    draw_home_elements(fb, mode, background, clock, dot_weather, minute, false, 3u);
     if (s_book_count) {
         draw_continue_base(fb, home_continue_rect());
         draw_continue_progress(fb, home_continue_rect(), &s_books[0]);
@@ -700,12 +727,6 @@ static void draw_home_content(uint8_t *fb, app_home_widget_mode_t mode, bool bac
                     s_refresh_pending ? "正在读取阅读记录" : "还没有阅读记录",
                     EPD_DRAW_ALIGN_CENTER, false);
     }
-}
-
-static void draw_hero_area(uint8_t *fb) {
-    s_widget_clock_minute = ui_nav_clock_minute();
-    draw_home_elements(fb, app_settings_home_widget_mode(), app_settings_home_widget_background(),
-                       app_settings_home_compact_clock(), app_settings_home_dot_weather(), s_widget_clock_minute, false);
 }
 
 static void draw_home_art_step(uint8_t *fb, unsigned id, unsigned step) {
@@ -752,7 +773,7 @@ static ui_root_raw_art_t home_art(void) {
     const uint32_t style = (unsigned)app_settings_home_widget_mode() |
         ((unsigned)app_settings_home_compact_clock() << 8) |
         ((unsigned)app_settings_home_widget_background() << 16) |
-        ((unsigned)app_settings_home_dot_weather() << 17) | ((unsigned)s_refresh_pending << 18);
+        ((unsigned)app_settings_home_dot_weather() << 17) | ((unsigned)s_refresh_pending << 18) | ((unsigned)app_settings_night_mode() << 19);
     return (ui_root_raw_art_t){
         .id = UI_ROOT_RAW_HOME_ART, .area = {0,80,UI_LOCK_WIDTH,HOME_RECENT_BOTTOM-80},
         .steps = 3 + (s_book_count > 1 ? s_book_count : 0),
@@ -775,7 +796,7 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
     s_widget_clock_minute = ui_nav_clock_minute();
     const app_home_widget_mode_t mode = app_settings_home_widget_mode();
     draw_home_elements(fb, mode, false, app_settings_home_compact_clock(),
-                       app_settings_home_dot_weather(), s_widget_clock_minute, true);
+                       app_settings_home_dot_weather(), s_widget_clock_minute, true, 3u);
     if (s_book_count) draw_continue_progress(fb, home_continue_rect(), &s_books[0]);
     else if (!home_widget_has(mode, HOME_ELEMENT_COVER))
         ui_text_box(fb, home_continue_rect(), 24,
@@ -791,7 +812,7 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
         home_widget_clock_style(mode, app_settings_home_compact_clock()) == HOME_CLOCK_DOT;
     const bool dot_weather = app_settings_home_dot_weather() && mode != APP_HOME_WIDGET_WEATHER_WIDE;
     if (redraw == APP_REDRAW_PAGE && display_main_root_switch_active()) {
-        const EpdRect artwork = s_book_count ? ui_rect_union(widget, home_recent_refresh_rect()) : widget;
+        const EpdRect artwork = s_book_count ? ui_rect_union(widget, home_recent_rect()) : widget;
         display_main_transition_gray_bands(&artwork, 1);
     }
     if (s_dot_clock_pending) {
@@ -812,43 +833,48 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
             return true;
         }
     }
-    if (s_widget_dirty) {
-        s_widget_dirty = false;
+    if (s_widget_dirty_slots) {
+        const unsigned dirty_slots = s_widget_dirty_slots;
+        s_widget_dirty_slots = 0;
         if (redraw == APP_REDRAW_AREA && !ctx->request_app) {
-            EpdRect area = widget;
-            if (home_widget_has(mode, HOME_ELEMENT_WEATHER) &&
-                (dot_clock || (dot_weather && !home_widget_has(mode, HOME_ELEMENT_CLOCK)))) {
-                area = home_widget_card(mode, s_widget_elements[mode][1] == HOME_ELEMENT_WEATHER);
-                if (dot_weather) area = home_widget_dot_square(area);
-                ui_fill_rect_fast(area, UI_GRAY_WHITE, ctx->fb);
-                if (dot_weather) draw_home_dot_weather(ctx->fb, area, app_settings_home_widget_background());
-                else draw_home_weather(ctx->fb, area, true, app_settings_home_widget_background());
-            } else {
-                ui_fill_rect_fast(widget, UI_GRAY_WHITE, ctx->fb);
-                draw_hero_area(ctx->fb);
+            const bool background = app_settings_home_widget_background();
+            const home_clock_style_t clock = app_settings_home_compact_clock();
+            EpdRect areas[2];
+            unsigned count = 0;
+            for (int slot = 0; slot < 2; ++slot) {
+                if (!(dirty_slots & (1u << slot))) continue;
+                const EpdRect card = home_widget_card(mode, slot);
+                ui_fill_rect_fast(card, UI_GRAY_WHITE, ctx->fb);
+                draw_home_elements(ctx->fb, mode, background, clock, dot_weather,
+                                   s_widget_clock_minute, false, 1u << slot);
+                areas[count++] = card;
             }
-            guard_draw_result(ctx->hl, update_display_area_full_with(ctx->hl, &E0470_FULL_WAVEFORM,
-                                                                    MODE_GC16, area));
+            guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, areas, count, false));
             return true;
         }
     }
-    if (redraw == APP_REDRAW_AREA && s_cover_dirty.height) {
-        const EpdRect area = s_cover_dirty;
-        s_cover_dirty.height = 0;
-        const EpdRect recent_refresh = home_recent_refresh_rect();
-        if (area.y == widget.y) {
-            ui_fill_rect_fast(widget, UI_GRAY_WHITE, ctx->fb);
-            draw_hero_area(ctx->fb);
+    if (redraw == APP_REDRAW_AREA && s_cover_refresh_mask) {
+        EpdRect areas[sizeof(s_books) / sizeof(s_books[0])];
+        unsigned count = 0;
+        if ((s_cover_refresh_mask & 1u) && home_widget_has(mode, HOME_ELEMENT_COVER)) {
+            const int slot = s_widget_elements[mode][1] == HOME_ELEMENT_COVER;
+            draw_home_cover_widget(ctx->fb, mode, slot, false);
+            areas[count++] = hero_cover_bounds(mode, slot);
         }
-        if (area.y + area.height > recent_refresh.y) {
-            ui_fill_rect_fast(recent_refresh, UI_GRAY_WHITE, ctx->fb);
-            draw_recent(ctx->fb, home_recent_rect());
+        if ((s_cover_refresh_mask & ~1u) && s_book_count > 1) {
+            const EpdRect recent = home_recent_rect();
+            const EpdRect covers = home_recent_covers_rect(recent);
+            draw_recent(ctx->fb, recent);
+            for (unsigned i = 1; i < s_book_count; ++i) {
+                if (s_cover_refresh_mask & (1u << i))
+                    areas[count++] = home_mini_bounds(covers, i, false);
+            }
         }
-        guard_draw_result(ctx->hl, update_display_area_diff_with(ctx->hl,
-            display_main_shelf_waveform(MODE_GL16), MODE_GL16, area));
+        s_cover_refresh_mask = 0;
+        guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, areas, count, false));
         return true;
     }
-    s_cover_dirty.height = 0;
+    s_cover_refresh_mask = 0;
     if ((redraw == APP_REDRAW_PAGE && s_force_full_once) ||
         ((redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) && s_widget_return_full)) {
         const bool returning_from_widgets = s_widget_return_full;
@@ -870,7 +896,7 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
 
 static void on_enter(app_ctx_t *ctx) {
     s_widget_menu = HOME_WIDGET_CLOSED;
-    s_widget_dirty = false;
+    s_widget_dirty_slots = 0;
     s_dot_clock_pending = false;
     s_widget_clock_minute = ui_nav_clock_minute();
     s_force_full_once = app_settings_home_full_refresh();
@@ -893,7 +919,7 @@ static void home_exit(app_ctx_t *ctx) {
     app_book_shelf_prefetch_cancel();
     book_cover_jobs_cancel(s_cover_generation);
     s_cover_generation = 0;
-    s_widget_dirty = false;
+    s_widget_dirty_slots = 0;
     s_dot_clock_pending = false;
 }
 
@@ -933,8 +959,12 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         s_weather_dirty = false;
         s_widget_clock_minute = minute;
         if (time_changed || weather_changed) {
-            s_widget_dirty = true;
-            return APP_REDRAW_AREA;
+            for (int slot = 0; slot < (home_widget_pair(mode) ? 2 : 1); ++slot) {
+                const home_element_t element = s_widget_elements[mode][slot];
+                if ((element == HOME_ELEMENT_CLOCK && time_changed) ||
+                    (element == HOME_ELEMENT_WEATHER && weather_changed)) s_widget_dirty_slots |= 1u << slot;
+            }
+            if (s_widget_dirty_slots) return APP_REDRAW_AREA;
         }
     }
     const bool show_hero = home_widget_has(mode, HOME_ELEMENT_COVER);
@@ -942,10 +972,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
     if (loaded && !s_cover_changed) s_cover_paint_at = ctx->now_ms + HOME_COVER_WAIT_MS;
     s_cover_changed |= loaded;
     if (s_cover_changed && (!covers_pending(show_hero) || ctx->now_ms >= s_cover_paint_at)) {
-        const bool hero = (s_cover_changed & 1u) != 0;
-        const bool recent = (s_cover_changed & ~1u) != 0;
-        s_cover_dirty = hero ? home_widget_region(mode) : home_recent_refresh_rect();
-        if (hero && recent) s_cover_dirty = ui_rect_union(s_cover_dirty, home_recent_refresh_rect());
+        s_cover_refresh_mask = s_cover_changed;
         s_cover_changed = 0;
         return APP_REDRAW_AREA;
     }
@@ -993,6 +1020,8 @@ static void draw_widget_home_preview(uint8_t *fb, int64_t minute) {
 static const EpdRect s_city_field = {36, 189, 464, 72};
 static const EpdRect s_city_save_button = {516, 189, 132, 72};
 static const EpdRect s_city_retry_button = {516, 277, 132, 54};
+static char s_city_submitted[sizeof(s_city_query)];
+static app_weather_location_t s_city_failed_choice;
 static app_redraw_t widget_settings_back(app_ctx_t *ctx, int key);
 
 static EpdRect home_city_result_rect(unsigned row) {
@@ -1000,8 +1029,15 @@ static EpdRect home_city_result_rect(unsigned row) {
 }
 
 static void home_city_open(void) {
-    snprintf(s_city_query, sizeof(s_city_query), "%s", home_weather_place());
+    s_city_query[0] = 0;
+    s_city_submitted[0] = 0;
+    if (!app_settings_home_weather_location()->province[0]) {
+        snprintf(s_city_query, sizeof(s_city_query), "%s", home_weather_place());
+        snprintf(s_city_submitted, sizeof(s_city_submitted), "%s", s_city_query);
+    }
     s_city_matches = (home_city_matches_t){0};
+    s_city_failed_choice = (app_weather_location_t){0};
+    s_widget_notice = NULL;
     ui_text_edit_init(&s_city_input, s_city_query, sizeof(s_city_query));
     ui_keyboard_begin(&s_city_input, false);
 }
@@ -1010,30 +1046,49 @@ static void home_city_close(void) {
     ui_keyboard_end();
 }
 
+static bool home_city_show_matches(void) {
+    return s_city_submitted[0] && !strcmp(s_city_submitted, s_city_query);
+}
+
 static bool home_city_can_retry(void) {
-    const app_weather_location_t *saved = app_settings_home_weather_location();
-    return !ui_keyboard_visible() && !saved->province[0] && saved->city[0] &&
-        !strcmp(saved->city, s_city_query);
+    return !ui_keyboard_visible() && (s_city_failed_choice.city[0] || home_city_show_matches() ||
+        (app_settings_home_weather_location()->province[0] && !app_home_weather_busy()));
+}
+
+static const app_weather_location_t *home_city_visible_places(unsigned *count) {
+    if (home_city_show_matches() && s_city_matches.count) {
+        *count = s_city_matches.count;
+        return s_city_matches.places;
+    }
+    return app_settings_home_weather_recents(count);
 }
 
 static void draw_home_city_search(uint8_t *fb) {
+    (void)home_weather_sync_selection(esp_timer_get_time() / 1000);
     ui_keyboard_draw_field(fb, &s_city_input, s_city_field, 27, false, NULL);
     if (!s_city_query[0] && !ui_keyboard_visible())
         ui_text_fixed_ink_vc(fb, s_city_field.x + 22, s_city_field.y + s_city_field.height / 2,
-                             25, "输入城市名", EPD_DRAW_ALIGN_LEFT, UI_GRAY_LIGHT);
-    draw_home_widget_choice(fb, s_city_save_button, "保存", true);
+                             25, "城市、区县或拼音", EPD_DRAW_ALIGN_LEFT, UI_GRAY_LIGHT);
+    draw_home_widget_choice(fb, s_city_save_button, "搜索", true);
 
     const app_weather_location_t *selected = app_settings_home_weather_location();
     const bool retry = home_city_can_retry();
-    for (unsigned i = 0; retry && i < s_city_matches.count; ++i) {
-        const app_weather_location_t *place = &s_city_matches.places[i];
+    unsigned count = 0;
+    const app_weather_location_t *places = home_city_visible_places(&count);
+    for (unsigned i = 0; !ui_keyboard_visible() && i < count; ++i) {
+        const app_weather_location_t *place = &places[i];
         char label[3 * sizeof(place->city) + 16];
         const bool distinct = strcmp(place->province, place->city) != 0;
         snprintf(label, sizeof(label), "%s%s%s%s%s", place->province, distinct ? " · " : "",
                  distinct ? place->city : "", place->county[0] ? " · " : "", place->county);
         draw_home_widget_choice(fb, home_city_result_rect(i), label, home_city_same(selected, place));
     }
-    const char *notice = s_widget_notice ? s_widget_notice : retry ? "已保存，城市待识别" : NULL;
+    const char *notice = s_widget_notice;
+    if (!notice && home_city_show_matches()) notice = "地点待识别";
+    if (!notice && selected->province[0] && (app_home_weather_busy() ||
+        (s_weather_schedule_revision == app_settings_home_weather_revision() && s_weather_state != HOME_WEATHER_READY)))
+        notice = home_weather_status();
+    if (!notice && count) notice = "最近使用";
     if (notice) ui_text_box(fb, (EpdRect){36, 277, retry ? 464 : 612, 54}, 22, notice, EPD_DRAW_ALIGN_CENTER, false);
     if (retry) draw_home_widget_choice(fb, s_city_retry_button, "重试", false);
     ui_text_box(fb, (EpdRect){36, 897, 612, 42}, 18, "天气数据 · 中国天气网", EPD_DRAW_ALIGN_CENTER, false);
@@ -1043,6 +1098,14 @@ static void draw_home_city_search(uint8_t *fb) {
 static app_redraw_t home_city_paint(app_ctx_t *ctx, bool field) {
     s_city_input_update = ui_keyboard_update(ctx->fb, UI_SYSTEM_KEYBOARD_TOP, s_city_field, 27, false, NULL, field);
     return ui_keyboard_update_pending(&s_city_input_update) ? APP_REDRAW_AREA : APP_REDRAW_NONE;
+}
+
+static app_redraw_t home_city_choose(app_ctx_t *ctx, const app_weather_location_t *place) {
+    if (app_settings_set_home_weather_location(place))
+        return widget_settings_back(ctx, UI_KEY_3);
+    s_city_failed_choice = *place;
+    s_widget_notice = "保存地点失败";
+    return APP_REDRAW_PAGE;
 }
 
 static app_redraw_t home_city_submit(app_ctx_t *ctx) {
@@ -1055,33 +1118,36 @@ static app_redraw_t home_city_submit(app_ctx_t *ctx) {
     size_t length = strlen(start);
     while (length && start[length - 1] == ' ') --length;
     if (!length) {
-        s_widget_notice = "请输入城市名";
+        s_widget_notice = "请输入地点";
         return APP_REDRAW_PAGE;
     }
     app_weather_location_t pending = {0};
     memcpy(pending.city, start, length);
-    const app_weather_location_t *saved = app_settings_home_weather_location();
-    const bool already_resolved = saved->province[0] && !strcmp(home_weather_place(), pending.city);
-    s_city_matches = (home_city_matches_t){0};
-    if (!already_resolved && !app_settings_set_home_weather_location(&pending)) {
-        s_widget_notice = "保存城市失败";
-        return APP_REDRAW_PAGE;
-    }
+    s_city_failed_choice = (app_weather_location_t){0};
     ui_keyboard_end();
     memcpy(s_city_query, pending.city, sizeof(s_city_query));
+    memcpy(s_city_submitted, pending.city, sizeof(s_city_submitted));
     ui_text_edit_init(&s_city_input, s_city_query, sizeof(s_city_query));
     ui_keyboard_begin(&s_city_input, false);
-    if (already_resolved) return widget_settings_back(ctx, UI_KEY_3);
 
     const bool found = home_city_lookup(s_city_query, &s_city_matches);
-    if (found && s_city_matches.exact_count == 1) {
-        if (app_settings_set_home_weather_location(&s_city_matches.places[0]))
-            return widget_settings_back(ctx, UI_KEY_3);
-        s_widget_notice = "识别成功，写入失败";
-    } else {
-        s_widget_notice = !found ? "已保存，城市列表暂不可用" :
-            s_city_matches.count ? "已保存，请选择匹配城市" : "已保存，暂未识别城市";
+    if (found && s_city_matches.exact_count == 1)
+        return home_city_choose(ctx, &s_city_matches.places[0]);
+    if (found && s_city_matches.count) {
+        s_widget_notice = s_city_matches.more ? "匹配较多，可补充城市或区名" : "选择地点";
+        return APP_REDRAW_PAGE;
     }
+    if (!app_settings_home_weather_location()->province[0] &&
+        !app_settings_set_home_weather_location(&pending)) s_widget_notice = "保存地点失败";
+    else s_widget_notice = found ? "未找到地点" : "地点列表暂不可用";
+    return APP_REDRAW_PAGE;
+}
+
+static app_redraw_t home_city_retry(app_ctx_t *ctx) {
+    if (s_city_failed_choice.city[0]) return home_city_choose(ctx, &s_city_failed_choice);
+    if (home_city_show_matches()) return home_city_submit(ctx);
+    s_widget_notice = NULL;
+    (void)home_weather_tick(ctx->now_ms, true, true, true);
     return APP_REDRAW_PAGE;
 }
 
@@ -1110,11 +1176,14 @@ static app_redraw_t widget_settings_tick(app_ctx_t *ctx) {
                                   touching ? ctx->touch->y : 0, ctx->now_ms) == UI_KEYBOARD_CHANGED ||
             ui_keyboard_idle_tick(touching, ctx->now_ms) == UI_KEYBOARD_CHANGED)
             return home_city_paint(ctx, false);
+        if (s_weather_dirty && !touching && !ui_keyboard_visible()) {
+            s_weather_dirty = false;
+            return APP_REDRAW_PAGE;
+        }
         return APP_REDRAW_NONE;
     }
     if (s_widget_menu != HOME_WIDGET_LAYOUT || ctx->consumed || app_touch_input_pending(ctx)) return APP_REDRAW_NONE;
     const bool books_changed = s_refresh_pending && ctx->now_ms >= s_retry_at_ms && reload_books();
-    if (books_changed) s_refresh_pending = false;
     if (s_refresh_pending && ctx->now_ms >= s_retry_at_ms) s_retry_at_ms = ctx->now_ms + 1200;
     const bool weather_changed = home_widget_has(s_widget_draft, HOME_ELEMENT_WEATHER) && s_weather_dirty;
     s_weather_dirty = false;
@@ -1155,11 +1224,9 @@ static bool widget_settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
         status = update_display_main_turn(ctx->hl, area, ui_keyboard_visible() ? E0470_TURN_BTT : E0470_TURN_TTB);
     } else if (s_widget_refresh == WIDGET_REFRESH_CONTENT) {
         const EpdRect controls_and_preview = {0, 152, UI_LOCK_WIDTH, 869};
-        status = update_display_area_full_with(ctx->hl, &E0470_FULL_WAVEFORM, MODE_GC16, controls_and_preview);
-    } else if (s_widget_refresh == WIDGET_REFRESH_DOTS) {
+        status = update_display_ui_surface(ctx->hl, controls_and_preview);
+    } else if (s_widget_refresh == WIDGET_REFRESH_DOTS || s_widget_menu == HOME_WIDGET_LAYOUT) {
         status = update_display_ui_surface(ctx->hl, home_widget_preview_card());
-    } else if (s_widget_menu == HOME_WIDGET_LAYOUT) {
-        status = update_display_area_full_with(ctx->hl, &E0470_FULL_WAVEFORM, MODE_GC16, home_widget_preview_card());
     } else {
         status = update_display_ui_surface(ctx->hl, (EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT});
     }
@@ -1199,21 +1266,21 @@ static app_redraw_t home_city_gesture(app_ctx_t *ctx, const ui_gesture_event_t *
         return page ? home_city_paint(ctx, false) : APP_REDRAW_NONE;
     }
     if (event->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
-    if (ui_rect_hit(s_city_save_button, x, y) ||
-        (home_city_can_retry() && ui_rect_hit(s_city_retry_button, x, y))) return home_city_submit(ctx);
-    if (ui_keyboard_field_tap(&s_city_input, s_city_field, 27, false, NULL, x, y))
+    if (ui_rect_hit(s_city_save_button, x, y)) return home_city_submit(ctx);
+    if (home_city_can_retry() && ui_rect_hit(s_city_retry_button, x, y)) return home_city_retry(ctx);
+    if (ui_keyboard_field_tap(&s_city_input, s_city_field, 27, false, NULL, x, y)) {
+        s_city_failed_choice = (app_weather_location_t){0};
         return home_city_paint(ctx, true);
+    }
     if (ui_keyboard_visible()) {
         const ui_keyboard_result_t result = ui_keyboard_tap(x, y, UI_SYSTEM_KEYBOARD_TOP, ctx->now_ms);
         if (result == UI_KEYBOARD_DONE) return home_city_submit(ctx);
         return result == UI_KEYBOARD_CHANGED ? home_city_paint(ctx, false) : APP_REDRAW_NONE;
     }
-    for (unsigned i = 0; home_city_can_retry() && i < s_city_matches.count; ++i) {
-        if (!ui_rect_hit(home_city_result_rect(i), x, y)) continue;
-        if (app_settings_set_home_weather_location(&s_city_matches.places[i]))
-            return widget_settings_back(ctx, UI_KEY_3);
-        s_widget_notice = "保存城市失败";
-        return APP_REDRAW_PAGE;
+    unsigned count;
+    const app_weather_location_t *places = home_city_visible_places(&count);
+    for (unsigned i = 0; i < count; ++i) {
+        if (ui_rect_hit(home_city_result_rect(i), x, y)) return home_city_choose(ctx, &places[i]);
     }
     return APP_REDRAW_NONE;
 }

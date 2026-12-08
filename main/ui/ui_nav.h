@@ -33,13 +33,22 @@ void ui_nav_wifi_icon(uint8_t *fb, int cx, int cy, int size, uint8_t gray);
 #if !KIIKO_BOARD_METALIO47
 #include "../assets/ui_icons.h"
 bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed);
-ui_icon_t ui_nav_tab_icon(int tab);
-EpdRect ui_nav_draw_selection(uint8_t *fb, int active);
+#if KIIKO_PICO_RESCUE_LAYOUT
+/// 在返回页状态栏短暂提示已暂存。/ Briefly show the staged checkpoint in the destination status bar.
+void ui_nav_show_staged_progress(int64_t now_ms);
+#endif
+bool ui_nav_status_power_changed(const uint8_t *fb);
+enum { UI_STATUS_REGION_COUNT = 3 };
+void ui_nav_status_regions(EpdRect areas[UI_STATUS_REGION_COUNT]);
+ui_icon_t ui_nav_tab_icon(int tab, bool selected);
+/// 只画设置滑块换位的中间姿态。/ Draw only the intermediate pose of the Settings sliders.
+EpdRect ui_nav_draw_settings_midpoint(uint8_t *fb);
 void ui_nav_frame_begin(void);
 void ui_nav_draw_back_hint(uint8_t *fb);
 void ui_nav_draw_reader_back_hint(uint8_t *fb);
 void ui_nav_draw_return_icon(uint8_t *fb, int center_x, int center_y);
 void ui_nav_draw_page_keys(uint8_t *fb, int page, int pages);
+void ui_nav_draw_image_keys(uint8_t *fb, int page, int pages);
 int ui_nav_page_key_hit(uint16_t x, uint16_t y);
 int ui_nav_page_key_step(int key, int page, int pages);
 void ui_nav_draw_reader_back_key(uint8_t *fb);

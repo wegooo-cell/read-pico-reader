@@ -97,21 +97,20 @@ void ui_loading_ring_draw(uint8_t *fb, int cx, int cy, int radius, uint8_t backg
                          UI_GRAY_BLACK, 0);
 }
 
-static enum EpdDrawError show_centered(EpdiyHighlevelState *hl, const char *label) {
-    const EpdRect ring = ring_bounds();
+static void draw_centered_track(EpdiyHighlevelState *hl, EpdRect ring, const char *label) {
     ui_clear_page(hl->front_fb);
     if (label) ui_text_fixed_vc(hl->front_fb, ring.x + RING_RADIUS, ring.y - 35, 23,
                                 label, EPD_DRAW_ALIGN_CENTER, false);
     draw_ring_track(hl->front_fb, ring.x + RING_RADIUS, ring.y + RING_RADIUS);
+}
+
+enum EpdDrawError ui_loading_centered_show(EpdiyHighlevelState *hl, const char *label) {
+    draw_centered_track(hl, ring_bounds(), label);
     const EpdRect screen = {0, 0, epd_rotated_display_width(), epd_rotated_display_height()};
     const enum EpdDrawError error =
         update_display_area_diff_with(hl, display_main_ui_waveform(), MODE_GL16, screen);
     guard_draw_result(hl, error);
     return error;
-}
-
-enum EpdDrawError ui_loading_centered_show(EpdiyHighlevelState *hl) {
-    return show_centered(hl, NULL);
 }
 
 // Short, labeled warm-ups have no byte count, so keep their original timed sweep.
@@ -124,7 +123,12 @@ static enum EpdDrawError animate_ring(EpdiyHighlevelState *hl, int cx, int cy, i
                                      bool during_conversion) {
     const EpdRect bounds = ui_loading_ring_rect(cx, cy, radius);
     const EpdRect physical = continuous_du_rect_from_logical(bounds);
-    const int dark_phases = continuous_du_dark_phases();
+    bool night = false;
+#if !KIIKO_BOARD_METALIO47
+    night = display_night_active();
+#endif
+    const int phases = night ? -continuous_du_light_phases() : continuous_du_dark_phases();
+    const uint8_t committed_ink = night ? UI_GRAY_WHITE : UI_GRAY_BLACK;
     const int prefill = epd_lcd_prefill_lines();
     const int pclk = read_pico_epd_pclk_mhz();
     // Prefill the line queues before starting each fast panel scan.
@@ -158,7 +162,7 @@ static enum EpdDrawError animate_ring(EpdiyHighlevelState *hl, int cx, int cy, i
         }
         while (step < stop) {
             const unsigned next = stop - step > RING_SUBSTEPS ? step + RING_SUBSTEPS : stop;
-            draw_ring_sector(hl->front_fb, cx, cy, radius, step, next, UI_GRAY_BLACK, dark_phases);
+            draw_ring_sector(hl->front_fb, cx, cy, radius, step, next, UI_GRAY_BLACK, phases);
             step = next;
         }
         if (continuous_du_busy()) {
@@ -190,7 +194,7 @@ static enum EpdDrawError animate_ring(EpdiyHighlevelState *hl, int cx, int cy, i
         // Continuous DU bypasses high-level tracking. Commit the pixels driven by this ring only.
         for (int y = bounds.y; y < bounds.y + bounds.height; ++y)
             for (int x = bounds.x; x < bounds.x + bounds.width; ++x)
-                if (!ui_read_pixel(hl->front_fb, x, y)) epd_draw_pixel(x, y, UI_GRAY_BLACK, hl->back_fb);
+                if (!ui_read_pixel(hl->front_fb, x, y)) epd_draw_pixel(x, y, committed_ink, hl->back_fb);
         ESP_LOGI(TAG, "%s: %u steps, %u scans, mean interval %lld us",
                  step == RING_ARC_STEPS ? "ring complete" : "ring cancelled",
                  step / RING_SUBSTEPS, scans, (long long)(intervals ? interval_us / intervals : 0));
@@ -204,11 +208,15 @@ static enum EpdDrawError animate_ring(EpdiyHighlevelState *hl, int cx, int cy, i
     return error;
 }
 
+static bool ring_can_use_direct_du(void) {
+    return epd_get_rotation() == EPD_ROT_INVERTED_PORTRAIT && continuous_du_init() && !continuous_du_busy();
+}
+
 enum EpdDrawError ui_loading_ring_present(EpdiyHighlevelState *hl, int cx, int cy, int radius,
                                           bool (*finish_now)(void *), void *context) {
     const EpdRect bounds = ui_loading_ring_rect(cx, cy, radius);
     enum EpdDrawError scan = EPD_DRAW_SUCCESS;
-    if (epd_get_rotation() == EPD_ROT_INVERTED_PORTRAIT && continuous_du_init() && !continuous_du_busy()) {
+    if (ring_can_use_direct_du()) {
         scan = animate_ring(hl, cx, cy, radius, 2, finish_now, context, false);
         if (scan == EPD_DRAW_SUCCESS) return scan;
     }
@@ -220,10 +228,8 @@ enum EpdDrawError ui_loading_ring_present(EpdiyHighlevelState *hl, int cx, int c
     return update_display_area_diff_with(hl, display_main_ui_waveform(), MODE_GL16, bounds);
 }
 
-void ui_boot_progress_show(EpdiyHighlevelState *hl, bool animate) {
-    const EpdRect bounds = ring_bounds();
-    ui_clear_page(hl->front_fb);
-    draw_ring_track(hl->front_fb, bounds.x + RING_RADIUS, bounds.y + RING_RADIUS);
+void ui_boot_progress_show(EpdiyHighlevelState *hl, bool animate, const char *label) {
+    draw_centered_track(hl, ring_bounds(), label);
     s_track_error = update_display_from_white(hl);
     guard_draw_result(hl, s_track_error);
     s_finish_pending = animate;
@@ -232,8 +238,7 @@ void ui_boot_progress_show(EpdiyHighlevelState *hl, bool animate) {
 static void finish_centered_ring(EpdiyHighlevelState *hl, enum EpdDrawError error) {
     const EpdRect bounds = ring_bounds();
     const int cx = bounds.x + RING_RADIUS, cy = bounds.y + RING_RADIUS;
-    if (error == EPD_DRAW_SUCCESS && epd_get_rotation() == EPD_ROT_INVERTED_PORTRAIT &&
-        continuous_du_init() && !continuous_du_busy()) {
+    if (error == EPD_DRAW_SUCCESS && ring_can_use_direct_du()) {
         error = animate_ring(hl, cx, cy, RING_RADIUS, 1, NULL, NULL, false);
         if (error == EPD_DRAW_SUCCESS) return;
         guard_draw_result(hl, error);
@@ -256,12 +261,12 @@ static void font_ring_task(void *context) {
 }
 
 static void start_loading(EpdiyHighlevelState *hl, const char *label, int initial_progress) {
-    s_font_ring_error = show_centered(hl, label);
+    s_font_ring_error = ui_loading_centered_show(hl, label);
     if (!s_font_ring_done) s_font_ring_done = xSemaphoreCreateBinaryStatic(&s_font_ring_done_storage);
     atomic_store(&s_font_ring_state, FONT_RING_CONVERTING);
     atomic_store(&s_font_ring_progress, initial_progress);
     s_font_ring_started = s_font_ring_error == EPD_DRAW_SUCCESS &&
-        epd_get_rotation() == EPD_ROT_INVERTED_PORTRAIT && continuous_du_init() && !continuous_du_busy() &&
+        ring_can_use_direct_du() &&
         xTaskCreatePinnedToCore(font_ring_task, "font_ring", 4096, hl, 3, NULL,
                                 CONFIG_FREERTOS_NUMBER_OF_CORES - 1) == pdPASS;
     if (!s_font_ring_started) ESP_LOGW(TAG, "live font ring unavailable");
@@ -271,8 +276,8 @@ void ui_loading_centered_start_labeled(EpdiyHighlevelState *hl, const char *labe
     start_loading(hl, label, -1);
 }
 
-void ui_loading_centered_start(EpdiyHighlevelState *hl) {
-    start_loading(hl, NULL, 0);
+void ui_loading_centered_start(EpdiyHighlevelState *hl, const char *label) {
+    start_loading(hl, label, 0);
 }
 
 void ui_loading_centered_report(unsigned percent) {

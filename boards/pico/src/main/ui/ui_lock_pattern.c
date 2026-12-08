@@ -30,7 +30,8 @@ static uint8_t *wallpaper_pixels(const char *path, unsigned *width, unsigned *he
     if (!ext) return NULL;
     const bool png = !strcasecmp(ext, ".png");
     const bool xth = !strcasecmp(ext, ".xth");
-    if (!png && !xth && strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg")) return NULL;
+    if (!png && !xth && strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg") && strcasecmp(ext, ".webp"))
+        return NULL;
     *width = PICO_DOT_LOCK_WIDTH;
     *height = PICO_DOT_LOCK_HEIGHT;
     uint8_t *gray = heap_caps_malloc((size_t)*width * *height, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -97,9 +98,12 @@ bool ui_lock_pattern_draw(uint8_t *frame, uint8_t style, app_lock_art_source_t s
 
 uint8_t ui_lock_pattern_effective_style(bool reader) {
     const uint8_t style = app_settings_lock_style();
-    if (!reader || (ui_lock_pattern_style(style) && app_settings_lock_art_source(style) == APP_LOCK_ART_BOOK))
+    if (!reader) return style;
+    const uint8_t reader_style = app_settings_reader_lock_style();
+    if (reader_style == APP_LOCK_PNG_COVER && app_settings_bookmark_path()[0]) return reader_style;
+    if (ui_lock_pattern_style(style) && app_settings_lock_art_source(style) == APP_LOCK_ART_BOOK)
         return style;
-    return app_settings_reader_lock_style();
+    return reader_style;
 }
 
 bool ui_lock_pattern_source_path(uint8_t style, app_lock_art_source_t *source, char *path, size_t capacity) {

@@ -20,6 +20,16 @@ bool app_book_resume_context(char *path, size_t capacity, bool *fullscreen);
 /// 锁屏保存后，当前书的位置已落盘。/ The current book position is durable after the lock save.
 bool app_book_checkpoint_ready(void);
 bool app_image_request_open(const char *path);
+#if !KIIKO_BOARD_METALIO47
+/// Check a prepared shelf index and any legacy removal record.
+bool app_book_shelf_contains_prepared(const char *path);
+typedef const char *(*app_image_path_at_t)(size_t index);
+bool app_image_request_gallery(const char *selected, uint8_t lock_style,
+                               size_t count, app_image_path_at_t path_at);
+void app_files_request_image_picker(uint8_t lock_style);
+void app_files_resume_image_folder(void);
+void app_device_settings_resume_lock_style(void);
+#endif
 void app_files_request_folder(int folder);
 bool app_files_request_book_action(const char *path,bool move);
 bool app_book_copy_file_identity(const char *old_path,const char *new_path);
@@ -31,6 +41,9 @@ void app_book_return_from_shelf_style(void);
 bool app_book_reader_body_visible(void);
 void app_book_quick_status(char *chapter, size_t chapter_cap, char *page, size_t page_cap);
 bool app_book_reading_active(void);
+#if !KIIKO_BOARD_METALIO47
+bool app_book_margin_drag_active(void);
+#endif
 void app_book_ticket_sample(int64_t now_ms, bool exposed);
 /// 系统覆盖层延后计时，不关闭用户自动翻页开关。/ Defer timed turns during overlays without disabling the user switch.
 void app_book_pause_auto(void);

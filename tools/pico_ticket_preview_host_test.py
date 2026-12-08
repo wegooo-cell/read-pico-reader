@@ -29,7 +29,9 @@ enum { EPD_DRAW_ALIGN_LEFT, EPD_DRAW_ALIGN_CENTER, EPD_DRAW_ALIGN_RIGHT };
 typedef struct { int x, y, width, height; } EpdRect;
 static uint8_t pixels[UI_LOCK_WIDTH * UI_LOCK_HEIGHT];
 static bool force_oom;
-static unsigned body_lines, wallpaper_calls, covers, tickets;
+static unsigned body_lines, wallpaper_calls, covers, tickets, latest_tickets;
+static bool has_latest;
+typedef struct {char path[288];} ticket_book_t;
 static uint8_t pixel(int x, int y) { return pixels[y * UI_LOCK_WIDTH + x]; }
 static void *heap_caps_malloc(size_t size, int caps) {
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -72,6 +74,18 @@ static bool book_ticket_draw(uint8_t *fb, bool reader_background) {
     memset(fb, 0xaa, sizeof(pixels));
     return true;
 }
+static bool ticket_select_book(ticket_book_t *book, bool live) {
+    assert(!live);
+    if (has_latest) strcpy(book->path, "/sdcard/books/latest.epub");
+    return has_latest;
+}
+static bool ticket_draw_book(uint8_t *fb, const ticket_book_t *book, bool background, bool live) {
+    assert(!strcmp(book->path, "/sdcard/books/latest.epub") && background && !live);
+    assert(pixel(0, 0) == 255 && pixel(32, 144) == 0x40);
+    ++latest_tickets;
+    epd_draw_pixel(342, 400, 0x50, fb);
+    return true;
+}
 static void book_auto_cover_draw_placeholder(uint8_t *fb, EpdRect rect, const char *path, const char *title) {
     assert(!strcmp(title, "河边记事") && strstr(path, ".epub"));
     ++covers;
@@ -96,7 +110,7 @@ static void ticket_details_draw(uint8_t *fb, const ticket_details_t *sample, tic
     ++tickets;
 }
 '''
-for name in ('ticket_preview_page', 'book_ticket_draw_preview'):
+for name in ('book_ticket_draw_preview_background', 'book_ticket_draw_preview'):
     unit += function(name, SOURCE) + '\n'
 unit += r'''
 int main(void) {
@@ -104,14 +118,19 @@ int main(void) {
     assert(book_ticket_draw_preview(pixels, false) && wallpaper_calls == 1 && pixel(0, 0) == 0xaa);
     assert(!body_lines && !covers && !tickets);
     force_oom = true;
-    assert(!book_ticket_draw_preview(pixels, true) && pixel(0, 0) == 0xaa);
+    assert(!book_ticket_draw_preview(pixels, true));
+    assert(pixel(0, 0) == 255 && body_lines == 24 && !covers);
     force_oom = false;
+    body_lines = 0;
     assert(book_ticket_draw_preview(pixels, true));
     assert(wallpaper_calls == 1 && covers == 1 && tickets == 1 && body_lines == 24);
     assert(pixel(0, 0) == 255 && pixel(32, 53) == 0x40 && pixel(32, 144) == 0x40);
     assert(pixel(342, 400) == 0x70 && pixel(342, 710) == UI_MAIN_MODULE_GRAY);
     assert(pixel(342, 1173) == 0x60);
-    puts("PASS: Pico reader ticket preview paints a sample book page behind the paper; wallpaper preview uses its existing route");
+    has_latest = true;
+    assert(book_ticket_draw_preview(pixels, true));
+    assert(latest_tickets == 1 && covers == 1 && tickets == 1 && pixel(342, 400) == 0x50);
+    puts("PASS: Pico ticket preview shares the sample background, uses recent book artwork when available, and falls back without reading history");
 }
 '''
 

@@ -129,7 +129,12 @@ static void cloud_enter(app_ctx_t* ctx) {
 
 static void cloud_exit(app_ctx_t* ctx) {
     cloud_wifi_close(ctx);s_wifi_stage=false;
-    if(xteink_sync_import_count()!=s_seen_imports)book_store_notify_changed();
+    if (xteink_sync_import_count() != s_seen_imports) {
+#if !KIIKO_BOARD_METALIO47
+        app_files_counts_changed();
+#endif
+        book_store_notify_changed();
+    }
     s_selected=0;xteink_sync_close();
     ui_wifi_qr_clear();
     s_qr[0] = 0;
@@ -320,6 +325,9 @@ static app_redraw_t cloud_tick(app_ctx_t* ctx) {
     unsigned imported = xteink_sync_import_count();
     if (imported != s_seen_imports) {
         s_seen_imports = imported;
+#if !KIIKO_BOARD_METALIO47
+        app_files_counts_changed();
+#endif
         book_store_notify_changed();
     }
     if (status.revision == s_seen_revision) return APP_REDRAW_NONE;

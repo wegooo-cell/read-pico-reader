@@ -37,8 +37,17 @@
 #define STORAGE_REPAIR_ROOT "/sdcard/kiikoread-recovery"
 #endif
 #define REPAIR_CHUNK 8192u
+#if KIIKO_PICO_RESCUE_LAYOUT
+#define REPAIR_LABEL BOOK_STORE_FONT_LABEL
+#define REPAIR_SUBTYPE BOOK_STORE_FONT_SUBTYPE
+#define REPAIR_ADDRESS BOOK_STORE_FONT_ADDRESS
+#define REPAIR_SIZE BOOK_STORE_FONT_SIZE
+#else
+#define REPAIR_LABEL "storage"
+#define REPAIR_SUBTYPE ESP_PARTITION_SUBTYPE_DATA_FAT
 #define REPAIR_ADDRESS 0x410000u
 #define REPAIR_SIZE 0x500000u
+#endif
 static storage_repair_status_t s_status;
 static const esp_partition_t *s_partition;
 static FILE *s_file;
@@ -70,8 +79,7 @@ static bool settle_owner(void) {
     return !owner_busy();
 }
 static bool partition_valid(void) {
-    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                                         ESP_PARTITION_SUBTYPE_DATA_FAT, "storage");
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, REPAIR_SUBTYPE, REPAIR_LABEL);
     if (!part || part->address != REPAIR_ADDRESS || part->size != REPAIR_SIZE ||
         part->encrypted || part->readonly) return false;
     if (s_partition && part != s_partition) return false;
@@ -149,9 +157,6 @@ static bool progress_redraw(void) {
     s_painted_percent = percent; return true;
 }
 esp_err_t app_storage_repair_begin(bool backup, int64_t now_ms) {
-#if KIIKO_PICO_RESCUE_LAYOUT
-    if (backup) return ESP_ERR_NOT_SUPPORTED;
-#endif
     if (app_storage_repair_busy()) return ESP_ERR_INVALID_STATE;
     if (!settle_owner()) {
         s_status = (storage_repair_status_t){.phase = STORAGE_REPAIR_FAILED,
@@ -217,7 +222,7 @@ bool app_storage_repair_tick(int64_t now_ms) {
             if (root_errors & BOOK_STORE_ROOT_ERROR_CARD) s_status.card_error = ESP_FAIL;
 #if KIIKO_PICO_RESCUE_LAYOUT
             (void)mounts;
-            s_status.flash_error = book_store_prepare_flash();
+            s_status.flash_error = book_store_retry_flash();
 #else
             s_status.flash_error = book_store_flash_ready() && !(root_errors & BOOK_STORE_ROOT_ERROR_FLASH) ?
                 ESP_OK : mounts != ESP_OK ? mounts : ESP_FAIL;
@@ -235,6 +240,14 @@ bool app_storage_repair_tick(int64_t now_ms) {
         if (book_store_flash_ready()) return finish(STORAGE_REPAIR_DONE, ESP_OK);
         if (s_status.card_error != ESP_OK || !partition_valid())
             return fail(ESP_ERR_INVALID_STATE);
+#if KIIKO_PICO_RESCUE_LAYOUT
+        if (!s_recheck) {
+            // Check before reading the snapshot: mounting can update wear-levelling metadata.
+            s_status.flash_error = book_store_retry_flash();
+            if (s_status.flash_error == ESP_OK) return finish(STORAGE_REPAIR_DONE, ESP_OK);
+            if (s_status.flash_error != ESP_FAIL) return fail(s_status.flash_error);
+        }
+#endif
         s_buffer = malloc(REPAIR_CHUNK * 2);
         if (!s_buffer) return fail(ESP_ERR_NO_MEM);
         s_status.done = 0; s_status.total = s_partition->size; s_painted_percent = 0;
@@ -292,13 +305,23 @@ bool app_storage_repair_tick(int64_t now_ms) {
     s_status.erase_started = true;
     esp_err_t erased = esp_partition_erase_range(s_partition, 0, s_partition->size);
     if (erased != ESP_OK) return fail(erased);
+#if KIIKO_PICO_RESCUE_LAYOUT
+    // The previous failed mount may still be within its normal retry interval.
+    s_status.flash_error = book_store_retry_flash();
+    if (s_status.flash_error != ESP_OK) return fail(s_status.flash_error);
+#else
     book_store_root_t roots[BOOK_STORE_ROOT_MAX]; int count = 0;
     esp_err_t mounted = book_store_roots(roots, &count);
     if (mounted != ESP_OK || !book_store_flash_ready()) return fail(mounted != ESP_OK ? mounted : ESP_FAIL);
     s_status.flash_error = ESP_OK;
+#endif
     s_status.progress_error = book_progress_prepare_storage();
     s_status.card_progress = book_progress_using_card_storage();
     book_store_notify_changed(); book_library_invalidate();
+#if KIIKO_PICO_RESCUE_LAYOUT
+    return finish(STORAGE_REPAIR_DONE, ESP_OK);
+#else
     return finish(s_status.progress_error == ESP_OK ? STORAGE_REPAIR_DONE : STORAGE_REPAIR_FAILED,
                   s_status.progress_error);
+#endif
 }

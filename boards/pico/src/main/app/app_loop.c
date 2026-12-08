@@ -54,6 +54,7 @@
 
 #include "app_registry.h"
 #include "app_content_open.h"
+#include "book_progress.h"
 #include "boot_state.h"
 #include "ble_page_turner.h"
 #include "ota_online.h"
@@ -143,8 +144,10 @@ static unsigned quick_status(void) {
     read_pico_transfer_status_t status;
     read_pico_transfer_get_status(&status);
     bool wifi = status.wifi_enabled;
-    return (wifi ? 1u : 0u) | (app_settings_ble_turner() ? 2u : 0u);
+    return (wifi ? 1u : 0u) | (app_settings_ble_turner() ? 2u : 0u) |
+           (app_settings_night_mode() ? 8u : 0u);
 }
+static int64_t s_quick_minute = -1;
 
 // 同步输出完再接收下一条触摸，不安排旧层回放；错误时关闭层并可靠全刷当前页。
 // Complete presentation before accepting another contact, with no stale replay; close and full-refresh the current page on error.
@@ -157,7 +160,7 @@ static void quick_present(app_ctx_t *ctx, const app_desc_t *current, bool full) 
     bool restored = true;
     if(full&&s_quick.open){
         // 复用合成帧，只还原按压键；不重排底页或重算玻璃。/ Reuse the composed frame, restoring pressed keys without re-rendering or reblurring.
-        static const unsigned bits[]={1u,2u,0u,0u};
+        static const unsigned bits[]={1u,2u,0u,8u};
         for(int i=0;i<4;++i){
             bool active=(status&bits[i])!=0,was_active=(s_quick_status&bits[i])!=0;
             if(i==s_quick_pressed||active!=was_active){
@@ -179,9 +182,9 @@ static void quick_present(app_ctx_t *ctx, const app_desc_t *current, bool full) 
         }
     }
     s_quick_status=status;s_quick_pressed=-1;
+    s_quick_minute = ui_nav_clock_minute();
     const int64_t composed=esp_timer_get_time();
     (void)started;(void)composed;
-    layer.height = (layer.height + 15) & ~15;
     enum EpdDrawError error = full || !restored ? update_display_full(ctx->hl) :
         update_display_main_turn(ctx->hl, layer, s_quick.open ? E0470_TURN_TTB : E0470_TURN_BTT);
     guard_draw_result(ctx->hl,error);
@@ -215,28 +218,29 @@ static void quick_buttons_present(app_ctx_t *ctx,const app_desc_t *current) {
     if(!s_quick.open)return;
     unsigned status=quick_status();
     int pressed=ui_quick_menu_pressed(&s_quick);
-    enum EpdDrawError error=EPD_DRAW_SUCCESS;
+    EpdRect dirty[4 + UI_STATUS_REGION_COUNT];
+    unsigned count = 0;
     for(int i=0;i<4;++i){
-        bool active=i<2&&(status&(1u<<i));
-        bool was_active=i<2&&(s_quick_status&(1u<<i));
+        bool active=(status&(1u<<i))!=0;
+        bool was_active=(s_quick_status&(1u<<i))!=0;
         if(active==was_active&&(pressed==i)==(s_quick_pressed==i))continue;
-        EpdRect dirty;
-        if(ui_quick_menu_draw_button(ctx->fb,i,active,pressed==i,&dirty)){
-            error = pressed == i
-                ? update_display_area_diff_with(ctx->hl, display_main_ui_waveform(), MODE_GL16, dirty)
-                : update_display_ui_control(ctx->hl, dirty);
-            guard_draw_result(ctx->hl,error);
-            if(error!=EPD_DRAW_SUCCESS)break;
+        if (ui_quick_menu_draw_button(ctx->fb, i, active, pressed == i, &dirty[count])) ++count;
+    }
+    const int64_t minute = ui_nav_clock_minute();
+    if (minute != s_quick_minute || ((status ^ s_quick_status) & 3u) ||
+        ui_nav_status_power_changed(ctx->fb)) {
+        ui_quick_menu_draw_status(ctx->fb);
+        ui_nav_status_regions(dirty + count);
+        count += UI_STATUS_REGION_COUNT;
+    }
+    if (count) {
+        const enum EpdDrawError error = update_display_ui_rects(ctx->hl, dirty, count, false);
+        guard_draw_result(ctx->hl, error);
+        if (error != EPD_DRAW_SUCCESS) {
+            quick_reset();app_present(ctx,current,APP_REDRAW_FULL);return;
         }
     }
-    if(error==EPD_DRAW_SUCCESS&&((status^s_quick_status)&3u)){
-        ui_quick_menu_draw_status(ctx->fb);
-        error=update_display_area_diff_with(ctx->hl,display_main_gray_waveform(),MODE_GL16,ui_nav_status_area());
-        guard_draw_result(ctx->hl,error);
-    }
-    if(error!=EPD_DRAW_SUCCESS){
-        quick_reset();app_present(ctx,current,APP_REDRAW_FULL);return;
-    }
+    s_quick_minute = minute;
     s_quick_status=status;s_quick_pressed=pressed;
 }
 
@@ -279,13 +283,9 @@ static int64_t refresh_idle_status(app_ctx_t *ctx, bool track_clock, int64_t sho
     const bool minute_changed = minute != shown_minute;
     if (!ui_nav_refresh_status(ctx->fb, minute_changed)) return shown_minute;
 
-    const bool fast = app_settings_main_refresh_mode() == APP_MAIN_REFRESH_FAST;
-    const EpdRect area = ui_nav_status_area();
-    const enum EpdDrawError result = minute_changed
-        ? update_display_reader_area(ctx->hl, display_main_gray_waveform(), MODE_GL16, area, false)
-        : update_display_area_diff_with(ctx->hl,
-            fast ? &E0470_FOLLOW_WAVEFORM : display_main_gray_waveform(),
-            fast ? MODE_DU : MODE_GL16, area);
+    EpdRect areas[UI_STATUS_REGION_COUNT];
+    ui_nav_status_regions(areas);
+    const enum EpdDrawError result = update_display_ui_rects(ctx->hl, areas, UI_STATUS_REGION_COUNT, false);
     guard_draw_result(ctx->hl, result);
     return result == EPD_DRAW_SUCCESS ? minute : shown_minute;
 }
@@ -441,6 +441,16 @@ void app_present(app_ctx_t* ctx,const app_desc_t* app,app_redraw_t redraw) {
         transition = s_presented_root == &app_files && app == &app_device_settings
             ? DISPLAY_MAIN_SWITCH_FILES_TO_SETTINGS : DISPLAY_MAIN_SWITCH_ROOT;
     }
+    if (transition != DISPLAY_MAIN_SWITCH_NONE && s_presented_main == s_presented_root &&
+        !s_quick.open && !s_power_dismiss_ripple &&
+        (s_presented_root == &app_device_settings || app == &app_device_settings)) {
+        // 中间帧只刷新设置图标。旧页和目标页各由原有流程绘制。
+        // The midpoint refresh touches only the Settings icon. Existing page rendering settles the destination.
+        const EpdRect area = ui_nav_draw_settings_midpoint(ctx->fb);
+        const enum EpdDrawError error = update_display_nav_feedback(ctx->hl, area);
+        guard_draw_result(ctx->hl, error);
+        if (error != EPD_DRAW_SUCCESS) display_request_full_refresh();
+    }
     const display_main_switch_t previous = display_main_root_switch_set(transition);
     app_present_impl(ctx,app,redraw);
     display_main_root_switch_set(previous);
@@ -542,8 +552,7 @@ static void menu_feedback(app_ctx_t* ctx, const app_desc_t* current,
     }
     feedback->updates++;
     feedback->last_ms = ctx->now_ms;
-    guard_draw_result(ctx->hl, update_display_area_with(
-        ctx->hl, &E0470_WAVEFORM, APP_DYNAMIC_REFRESH_MODE, area));
+    guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, &area, 1, true));
     if (feedback->updates >= UI_SETTLE_DU_MAX) {
         guard_draw_result(ctx->hl, update_display_ui_control(ctx->hl, feedback->area));
         feedback->updates = 0;
@@ -604,6 +613,7 @@ static void switch_to(
     bool main_source = navigation_page_ready(ctx, *current);
     bool shelf_source = main_source && app_index_of(*current) == 1;
     app_book_shelf_prefetch_cancel();
+    app_files_counts_pause();
     if (next == &app_transfer) ui_root_raw_release();
     else ui_root_raw_stop();
     display_main_transition_cancel();
@@ -676,6 +686,7 @@ static void debounce_touch(
 }
 
 static bool try_load_saved_sd_font(bool allow_probe) {
+    if (read_pico_sd_space_busy()) return false;
     read_pico_sd_info_t info;
     esp_err_t err = read_pico_sd_get_info(&info);
     if (err == ESP_ERR_NOT_FINISHED) return false;
@@ -712,8 +723,10 @@ static void recover_media(app_ctx_t *ctx, const read_pico_sd_info_t *info) {
 // Stop page/font consumers first; Pico waits for worker release on later polls before asynchronous remount.
 static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
                        bool* mounted, bool* invalidated) {
+    static int64_t progress_sync_at;
     if (usb_storage_active()) {
         s_media_recovery_attempts = 0; s_media_recovery_after_ms = 0;
+        progress_sync_at = 0;
         *mounted = false; *invalidated = false; return false;
     }
     read_pico_sd_poll_health();
@@ -726,10 +739,11 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (err == ESP_ERR_NOT_FINISHED) return false;
     if ((err != ESP_OK || !info.mounted) && app_sleep_media_settling()) return false;
     bool ready = err == ESP_OK && info.mounted;
+    const bool space_busy = read_pico_sd_space_busy();
 #ifdef ESP_PLATFORM
     static bool restore_checked;static int64_t restore_retry_at;
     if(!ready){restore_checked=false;restore_retry_at=0;}
-    if(ready&&!restore_checked&&ctx->now_ms>=restore_retry_at){
+    if(ready&&!space_busy&&!restore_checked&&ctx->now_ms>=restore_retry_at){
         restore_retry_at=ctx->now_ms+10000;
         esp_err_t recovery=app_settings_restore_recover();
         restore_checked=recovery==ESP_OK||recovery==ESP_ERR_NOT_FOUND;
@@ -742,11 +756,19 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
     if (ready) *invalidated = false;
     if (ready) { s_media_recovery_attempts = 0; s_media_recovery_after_ms = 0; }
     if (gained || lost) {
+        app_files_counts_pause();
         ui_root_raw_release();
         app_book_shelf_prefetch_reset();
         ui_avatar_invalidate(); (void)book_cover_jobs_quiesce(0); book_lock_collage_invalidate();
     }
     if (gained && current->on_media_ready) current->on_media_ready(ctx);
+    if (!ready) progress_sync_at = 0;
+    else if (!progress_sync_at) progress_sync_at = ctx->now_ms + 1200;
+    else if (!space_busy && ctx->now_ms >= progress_sync_at && (!ctx->touch || !ctx->touch->touched) &&
+             current != &app_transfer && current != &app_cloud_sync && !pico_online_busy()) {
+        progress_sync_at = ctx->now_ms + 5000;
+        book_progress_sync_staged();
+    }
     if (!lost) {
         if (!ready) recover_media(ctx,&info);
         return false;
@@ -763,6 +785,7 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
 // Flush page progress before persisting one lock checkpoint; never write it on page turns or taps.
 static bool prepare_lock(app_ctx_t *ctx, const app_desc_t *current, bool feedback) {
     app_book_shelf_prefetch_cancel();
+    app_files_counts_pause();
     if (feedback) app_lock_feedback(ctx->hl);
     if (current->on_before_lock) current->on_before_lock(ctx);
     int tab = app_index_of(current);
@@ -784,7 +807,7 @@ static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool res
         return;
     }
     if (restart) {
-        (void)ui_loading_centered_show(ctx->hl);
+        (void)ui_loading_centered_show(ctx->hl, app_setup_english() ? "Restarting" : "正在重启");
     } else {
         ui_power_final_draw(ctx->fb, false);
         guard_draw_result(ctx->hl, update_display_full(ctx->hl));
@@ -796,8 +819,8 @@ static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool res
     // instead of resuming the lock screen or the previous page.
     pico_boot_clear_resume();
     if (restart) app_restart_host();
-    esp_err_t error = app_enter_host_sleep(APP_SLEEP_OFF);
-    if (error != ESP_OK) ESP_LOGW(TAG, "power off failed: %s", esp_err_to_name(error));
+    esp_err_t error = app_enter_host_sleep(APP_SLEEP_DEEP);
+    if (error != ESP_OK) ESP_LOGW(TAG, "soft sleep failed: %s", esp_err_to_name(error));
     // 关机交接失败时回到可操作原页；不关闭书籍后再重新自动开书。/ A failed shutdown returns to the operable current page without closing/reopening the book.
     pico_boot_clear_resume();
     app_present(ctx, current, APP_REDRAW_PAGE);
@@ -920,6 +943,7 @@ void app_loop_run(const app_loop_config_t* config) {
     poll_media(&ctx, current, &media_mounted, &media_invalidated);
     ui_boot_progress_finish(ctx.hl);
     // 首帧用整屏 GC16 清除开机或恢复画面。/ The first frame clears the startup or retained screen with GC16.
+    (void)app_settings_night_tick(ui_nav_clock_minute());
     app_present(&ctx, current, APP_REDRAW_FULL);
     rp_boot_mark("frame");
     pico_boot_ready();
@@ -931,6 +955,7 @@ void app_loop_run(const app_loop_config_t* config) {
     local_latency_init();
 #endif
 
+    int64_t next_night_poll = 0;
     while (true) {
         unsigned requested_cover_policy = (unsigned)app_settings_main_refresh_mode() | ((unsigned)app_settings_system_contrast() << 8);
         if (requested_cover_policy != cover_policy) {
@@ -982,7 +1007,6 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.request_return = false;
         ctx.request_back_ripple = false;
         const bool power_input_owned = power_dialog_open;
-        bool quick_lock_requested = false;
         bool quick_input_owned = false;
 
         // 存储维护独占文件与闪存；暂停重挂、字体重试、导航和休眠，保留本页进度显示。
@@ -998,7 +1022,18 @@ void app_loop_run(const app_loop_config_t* config) {
             continue;
         }
 
-        if (ctx.now_ms - last_media_poll_ms >= MEDIA_POLL_INTERVAL_MS) {
+        if (ctx.now_ms >= next_night_poll && !touch.touched && !released && !s_quick.open &&
+            !power_dialog_open && !menu_open && !ui_keyboard_visible() && !current->holds_pmu &&
+            !usb_storage_active() && !pico_online_busy() && !ctx.request_app &&
+            (current != &app_book || !app_book_reading_active() || app_book_reader_body_visible())) {
+            next_night_poll = ctx.now_ms + 1000;
+            if (app_settings_night_tick(ui_nav_clock_minute())) {
+                display_request_full_refresh();
+                app_present(&ctx, current, APP_REDRAW_FULL);
+            }
+        }
+
+        if (!pressed && !released && !ctx.request_app && ctx.now_ms - last_media_poll_ms >= MEDIA_POLL_INTERVAL_MS) {
             last_media_poll_ms = ctx.now_ms;
             if (poll_media(&ctx, current, &media_mounted, &media_invalidated)) {
                 power_dialog_open = false;
@@ -1024,7 +1059,9 @@ void app_loop_run(const app_loop_config_t* config) {
         pinch_input_owned = pinch_drain;
         bool pinch_ready = err == ESP_OK && !power_input_owned && !s_quick.open && !menu_open &&
             !ctx.request_app && current->wants_pinch && current->on_pinch && current->wants_pinch(&ctx);
-        if (pinching && (!pinch_ready || touch.count < 2)) {
+        const bool two_contacts = touch.count >= 2 &&
+            touch.points[0].active && touch.points[1].active && touch.points[0].id != touch.points[1].id;
+        if (pinching && (!pinch_ready || !touch.touched)) {
             pinching = false;
             if (!power_input_owned && !s_quick.open && !menu_open && !ctx.request_app &&
                 current->wants_pinch && current->on_pinch && current->wants_pinch(&ctx)) {
@@ -1035,7 +1072,7 @@ void app_loop_run(const app_loop_config_t* config) {
             ui_gesture_reset(&gesture);
             pinch_input_owned = true;
             pinch_drain = touch.touched;
-        } else if (pinch_ready && touch.count >= 2) {
+        } else if (pinch_ready && two_contacts) {
             if (!pinching) {
                 held_key = -1; cancel_gesture(&ctx, current, &gesture); pinching = true;
             }
@@ -1044,6 +1081,10 @@ void app_loop_run(const app_loop_config_t* config) {
                 .bx = touch.points[1].x, .by = touch.points[1].y};
             app_redraw_t redraw = current->on_pinch(&ctx, &pinch);
             if (redraw != APP_REDRAW_NONE) app_present(&ctx, current, redraw);
+            pinch_input_owned = true;
+        } else if (pinching) {
+            // 第一根手指抬起时保留缩放状态，直到最后一根抬起才定稿。
+            // Keep the pinch active until the last contact leaves before settling the panel.
             pinch_input_owned = true;
         }
         // 双指只占输入，不跳过电源、媒体、后台任务与页面请求。
@@ -1065,7 +1106,7 @@ void app_loop_run(const app_loop_config_t* config) {
                     cancel_gesture(&ctx, current, &gesture);
                     ctx.consumed = true;
                 }
-                if (action >= UI_QUICK_WIFI && action <= UI_QUICK_LOCK && app_settings_sound_feedback())
+                if (action >= UI_QUICK_WIFI && action <= UI_QUICK_NIGHT && app_settings_sound_feedback())
                     read_pico_buzzer_feedback_play(READ_PICO_BUZZER_BUTTON);
                 if (action == UI_QUICK_OPEN) app_book_pause_auto();
                 if (action == UI_QUICK_OPEN || action == UI_QUICK_CLOSE) quick_present(&ctx, current, false);
@@ -1077,7 +1118,13 @@ void app_loop_run(const app_loop_config_t* config) {
                     if(enable)ble_pt_reconnect_recent();
                     else {ble_pt_cancel_recent();ble_pt_sync(false);}
                 } else if (action == UI_QUICK_FULL) quick_dismiss(&ctx, current, true);
-                else if (action == UI_QUICK_LOCK) quick_lock_requested = true;
+                else if (action == UI_QUICK_NIGHT && app_settings_set_night_preference(
+                             app_settings_night_mode() ? APP_NIGHT_OFF : APP_NIGHT_ON)) {
+                    // Re-render the page and its artwork in the new palette in one presentation.
+                    quick_reset();
+                    display_request_full_refresh();
+                    app_present(&ctx, current, APP_REDRAW_FULL);
+                }
             }
             quick_buttons_present(&ctx,current);
         }
@@ -1261,7 +1308,10 @@ void app_loop_run(const app_loop_config_t* config) {
         }
         if (!pinch_input_owned && !power_input_owned && !quick_input_owned && !menu_open && current->on_gesture && err == ESP_OK) {
             ui_gesture_event_t event;
-            if (ui_gesture_feed(&gesture, &ctx, &event)) {
+            const bool margin_drag = current == &app_book && app_book_margin_drag_active();
+            const bool ready = margin_drag ? ui_gesture_feed_drag(&gesture, &ctx, &event) :
+                ui_gesture_feed(&gesture, &ctx, &event);
+            if (ready) {
                 app_redraw_t redraw =
                     dispatch_page_gesture(&ctx, current, return_app, &event);
                 present_page(&ctx, current, &gesture, redraw);
@@ -1274,15 +1324,15 @@ void app_loop_run(const app_loop_config_t* config) {
 
         // 电源键短按默认锁屏；阅读正文可选择将它用于下一页。
         // A short power press normally locks; the reader body may use it for the next page.
-        if (quick_lock_requested || (read_pico_pmu_ready() && !current->holds_pmu && !usb_storage_active()
-            && ctx.now_ms - last_lock_poll_ms >= APP_LOCK_POLL_MS)) {
+        if (read_pico_pmu_ready() && !current->holds_pmu && !usb_storage_active()
+            && ctx.now_ms - last_lock_poll_ms >= APP_LOCK_POLL_MS) {
             last_lock_poll_ms = ctx.now_ms;
-            read_pico_pmu_key_action_t key_action = quick_lock_requested ? READ_PICO_PMU_KEY_SHORT : read_pico_pmu_take_key_action();
+            read_pico_pmu_key_action_t key_action = read_pico_pmu_take_key_action();
             if (key_action != READ_PICO_PMU_KEY_NONE) {
                 last_input_ms = ctx.now_ms;
                 bool quick_was_open = s_quick.open;
                 if (quick_was_open && key_action != READ_PICO_PMU_KEY_LONG) quick_dismiss(&ctx,current,false);
-                if (!quick_lock_requested && ctx.now_ms < s_lock_ignore_until_ms) {
+                if (ctx.now_ms < s_lock_ignore_until_ms) {
                     ESP_LOGI(TAG, "ignore boot power-key action %d", (int)key_action);
                 } else if (key_action == READ_PICO_PMU_KEY_LONG && !power_dialog_open) {
                     held_key = -1;
@@ -1327,7 +1377,7 @@ void app_loop_run(const app_loop_config_t* config) {
                     cancel_gesture(&ctx, current, &gesture);
                     if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
                     menu_pressed = UI_MENU_HIT_NONE;
-                    app_redraw_t power_redraw = !quick_lock_requested && !quick_was_open && !menu_open && current->on_power_short
+                    app_redraw_t power_redraw = !quick_was_open && !menu_open && current->on_power_short
                         ? current->on_power_short(&ctx) : APP_REDRAW_NONE;
                     if (power_redraw != APP_REDRAW_NONE) {
                         present_page(&ctx, current, &gesture, power_redraw);
@@ -1440,7 +1490,7 @@ void app_loop_run(const app_loop_config_t* config) {
         if (page_exposed &&
             !current->holds_pmu && !usb_storage_active() && !touch.touched &&
             !ui_click_feedback_active() && !ctx.request_app && !ctx.request_menu && !ctx.request_return &&
-            (current != &app_book || app_book_status_bar_visible())) {
+            (current != &app_book || (!app_book_reading_active() && app_book_status_bar_visible()))) {
             const bool track_clock = !ui_keyboard_visible() &&
                 (current != &app_book || !app_book_reading_active());
             status_minute = refresh_idle_status(&ctx, track_clock, status_minute);
@@ -1498,7 +1548,13 @@ void app_loop_run(const app_loop_config_t* config) {
             if(probe!=APP_REDRAW_NONE)app_present(&ctx,current,probe);
         }
 #endif
+        if (current != &app_files && current != &app_book && current != &app_transfer &&
+            current != &app_cloud_sync && page_exposed && main_page_ready(&ctx, current) &&
+            !usb_storage_active() && !pico_online_busy() && transfer.state != READ_PICO_TRANSFER_UPLOADING &&
+            !ui_click_feedback_active() && !ui_keyboard_visible())
+            app_files_counts_poll(&ctx);
         if (!idle_blocked && !menu_open && !s_quick.open && !quick_input_owned &&
+            !read_pico_sd_space_busy() &&
             !ui_click_feedback_active() && !ctx.consumed &&
             !ctx.request_app && !ctx.request_return && !ctx.request_menu &&
             current != &app_book && main_page_ready(&ctx, current) &&

@@ -63,15 +63,11 @@ bool app_settings_home_full_refresh(void);
 /// 时间显示是否使用12小时制 / Whether clocks use a12-hour format.
 bool app_settings_clock_12h(void);
 void app_settings_set_clock_12h(bool enabled);
-#if KIIKO_BOARD_METALIO47
 /// Keep the EPD rails high while reading.
 bool app_settings_low_ghost(void);
+#if KIIKO_BOARD_METALIO47
 void app_settings_set_low_ghost(bool enabled);
 #else
-#if KIIKO_PICO_RESCUE_LAYOUT
-/// 保留旧显示驱动的默认档。/ Retain the default profile for the public display driver.
-static inline bool app_settings_low_ghost(void) { return false; }
-#endif
 typedef enum {
     APP_NAV_ROUNDED, APP_NAV_SQUARE, APP_NAV_MINIMAL, APP_NAV_STYLE_COUNT
 } app_nav_style_t;
@@ -104,11 +100,20 @@ bool app_settings_set_sound_feedback(bool enabled);
 #if !KIIKO_BOARD_METALIO47
 bool app_settings_battery_percent(void);
 bool app_settings_set_battery_percent(bool enabled);
+typedef enum { APP_NIGHT_OFF, APP_NIGHT_ON, APP_NIGHT_AUTO } app_night_mode_t;
+bool app_settings_night_mode(void);
+app_night_mode_t app_settings_night_preference(void);
+bool app_settings_set_night_preference(app_night_mode_t mode);
+unsigned app_settings_night_start(bool night);
+bool app_settings_set_night_start(bool night, unsigned minute);
+bool app_settings_night_tick(int64_t utc_minute);
 #endif
 typedef struct {
     char province[48], city[48], county[48];
 } app_weather_location_t;
+enum { APP_WEATHER_RECENT_LIMIT = 5 };
 const app_weather_location_t *app_settings_home_weather_location(void);
+const app_weather_location_t *app_settings_home_weather_recents(unsigned *count);
 uint32_t app_settings_home_weather_revision(void);
 bool app_settings_set_home_widgets(app_home_widget_mode_t mode, bool background, home_clock_style_t compact_clock,
                                    bool dot_weather);
@@ -166,7 +171,12 @@ bool app_settings_set_reader_lock_style(uint8_t style);
 uint8_t app_settings_lock_style(void);
 void app_settings_set_lock_style(uint8_t style);
 const char* app_settings_bookmark_path(void);
+#if KIIKO_BOARD_METALIO47
 void app_settings_set_bookmark_path(const char *path);
+#else
+bool app_settings_use_reader_bookmark(const char *path);
+bool app_settings_use_lock_wallpaper(const char *path);
+#endif
 const char* app_settings_wallpaper_path(void);
 void app_settings_set_wallpaper_path(const char* path);
 /// 上次浅睡唤醒源（app_wake_source_t），掉电也保留。/ Last light-sleep wake source (app_wake_source_t); kept across power loss.
@@ -193,6 +203,9 @@ bool app_settings_set_book_antialias(bool enabled);
 uint8_t app_settings_book_px(void);
 /// 无效字号恢复 48。/ Invalid sizes fall back to 48.
 void app_settings_set_book_px(uint8_t px);
+#if !KIIKO_BOARD_METALIO47
+bool app_settings_try_book_background_layout(const char *path, uint32_t edges);
+#endif
 /// Reading backgrounds are selected from /sdcard/pictures; empty means white.
 const char *app_settings_book_background_path(void);
 bool app_settings_set_book_background_path(const char *path);

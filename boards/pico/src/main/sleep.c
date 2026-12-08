@@ -106,8 +106,10 @@ void app_lock_feedback(EpdiyHighlevelState *hl) {
     // Overlay the badge on true history with local GC16; never whiten the whole page first.
     memcpy(framebuffer,hl->back_fb,(size_t)epd_width()*epd_height()/2);
     EpdRect area = ui_lock_feedback_draw(framebuffer);
+    const bool preserve = display_preserve_artwork(true);
     s_lock_feedback_visible = update_display_area_full_with(hl, &E0470_WAVEFORM,
         MODE_GC16, area) == EPD_DRAW_SUCCESS;
+    display_preserve_artwork(preserve);
     s_lock_feedback_failed = !s_lock_feedback_visible;
 }
 
@@ -193,8 +195,11 @@ static void lock_resume_service(void) {
     if(restored && pico_boot_resume_frame_cached())
         memcpy(hl->back_fb,fb,(size_t)epd_width()*epd_height()/2);
     else {
+        const bool preserve = display_preserve_artwork(true);
         enum EpdDrawError result=update_display_full(hl);
-        guard_draw_result(hl,result);epd_poweroff();
+        guard_draw_result(hl,result);
+        display_preserve_artwork(preserve);
+        epd_poweroff();
         if(result!=EPD_DRAW_SUCCESS)return;
         if(lock_screen_save(fb))(void)pico_boot_mark_frame_cached();
     }
@@ -228,8 +233,10 @@ static uint8_t lock_hint_pixel(uint8_t *fb,int x,int y) {
 
 static void lock_hint_present(void) {
     epd_poweron();
+    const bool preserve = display_preserve_artwork(true);
     enum EpdDrawError result=update_display_area_diff_with(s_lock_hint_hl,&E0470_WAVEFORM,MODE_GL16,s_lock_hint.area);
     guard_draw_result(s_lock_hint_hl,result);
+    display_preserve_artwork(preserve);
     epd_poweroff();
 }
 
@@ -663,6 +670,10 @@ static enum EpdDrawError present_clean_lock(EpdiyHighlevelState *hl) {
     return update_display_full(hl);
 }
 
+static void draw_reader_lock_background(EpdiyHighlevelState *hl, uint8_t *framebuffer) {
+    if (!app_book_render_lock_background(framebuffer)) display_copy_visible_canvas(hl);
+}
+
 void enter_lock_and_sleep(
     EpdiyHighlevelState* hl, int64_t* ignore_until_ms, sc7a20h_handle_t acc, cst836u_handle_t touch,
     bool reader_background
@@ -684,24 +695,28 @@ void enter_lock_and_sleep(
     const bool reader_art = lock_style == APP_LOCK_TICKET || lock_style == APP_LOCK_PNG_COVER;
     if (!reader_background) {
         epd_hl_set_all_white(hl);
-    } else if (!reader_art || !app_book_render_lock_background(framebuffer)) {
+    } else if (reader_art) {
+        draw_reader_lock_background(hl, framebuffer);
+    } else {
         memcpy(framebuffer, hl->back_fb, (size_t)epd_width() * epd_height() / 2);
+    }
+    bool lock_drawn = false;
+    if (lock_style == APP_LOCK_PNG_COVER) {
+        lock_drawn = book_lock_bookmark_draw(framebuffer, app_settings_bookmark_path());
+        if (!lock_drawn) {
+            ESP_LOGW(TAG, "reader cover unavailable");
+            if (reader_background) draw_reader_lock_background(hl, framebuffer);
+            lock_style = APP_LOCK_TICKET;
+        }
     }
     const bool system_lock = lock_style != APP_LOCK_WALLPAPER || lock_pin_enabled();
     app_lock_font_t lock_font = {0};
     if (system_lock) app_font_begin_lock(&lock_font);
-    bool lock_drawn;
-    if (lock_style == APP_LOCK_PNG_COVER) {
-        lock_drawn = book_lock_bookmark_draw(framebuffer, app_settings_bookmark_path());
-        if (!lock_drawn) {
-            lock_style = APP_LOCK_TICKET;
-            lock_drawn = book_ticket_draw(framebuffer, true);
-        }
-    } else if (lock_style == APP_LOCK_TICKET) {
+    if (lock_style == APP_LOCK_TICKET) {
         lock_drawn = book_ticket_draw(framebuffer, reader_background);
     } else if (lock_style == APP_LOCK_COLLAGE) {
         lock_drawn = book_lock_collage_prepare(framebuffer);
-    } else {
+    } else if (lock_style != APP_LOCK_PNG_COVER) {
         lock_drawn = draw_wallpaper(framebuffer);
     }
     if (!lock_drawn) {
@@ -709,7 +724,11 @@ void enter_lock_and_sleep(
     }
     enum EpdDrawError result = EPD_DRAW_SUCCESS;
     const bool direct_frame = !feedback_failed && lock_drawn;
-    if (direct_frame) result = present_clean_lock(hl);
+    if (direct_frame) {
+        const bool preserve = display_preserve_artwork(true);
+        result = present_clean_lock(hl);
+        display_preserve_artwork(preserve);
+    }
     if (!direct_frame || result != EPD_DRAW_SUCCESS) {
         // 所有样式从真实后缓冲输出；绘图或输出失败仍清白，再按白基准重试最终图。
         // All styles use true history; art/output failures retain clearing and the from-white final frame.
@@ -730,7 +749,7 @@ void enter_lock_and_sleep(
         if (lock_drawn && result == EPD_DRAW_SUCCESS &&
             lock_screen_save_context(framebuffer, reader_background, lock_style))
             (void)pico_boot_mark_frame_cached();
-        (void)app_enter_host_sleep(APP_SLEEP_OFF);
+        (void)app_enter_host_sleep(APP_SLEEP_DEEP);
     }
     ESP_LOGI(TAG, "lock LIGHT");
     s_lock_hint_hl=hl;s_lock_hint.serial=read_pico_pmu_lock_key_serial();
@@ -750,8 +769,8 @@ void enter_lock_and_sleep(
     else wake = app_light_sleep_wait_timed(NULL, APP_LOCK_LIGHT_SLEEP_MS);
     while (wake == APP_WAKE_TIMEOUT) {
         if(lock_drawn && result==EPD_DRAW_SUCCESS && !lock_pin_enabled() && lock_screen_save_context(framebuffer, reader_background, lock_style)) (void)pico_boot_mark_frame_cached();
-        if (s_lock_deep_ready) (void)app_enter_host_sleep(APP_SLEEP_OFF);
-        else ESP_LOGW(TAG, "lock power-off deferred: resume checkpoint not saved");
+        if (s_lock_deep_ready) (void)app_enter_host_sleep(APP_SLEEP_DEEP);
+        else ESP_LOGW(TAG, "lock soft sleep deferred: resume checkpoint not saved");
         wake=app_light_sleep_wait_timed(NULL,APP_LOCK_LIGHT_SLEEP_MS);
     }
     pico_boot_clear_resume();

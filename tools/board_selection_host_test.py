@@ -39,6 +39,9 @@ const char *s = "#endif";
     assert 's31\n' in select_source(nested, 'metalio47')
     assert 's3\n' in select_source(nested, 'pico')
     assert '#if OTHER' in select_source(nested, 'pico')
+    inverse = '#if !KIIKO_BOARD_METALIO47\nPico\n#else\nS31\n#endif\n'
+    assert select_source(inverse, 'pico') == 'Pico\n'
+    assert select_source(inverse, 'metalio47') == 'S31\n'
     reject(lambda: select_source(nested, 'unknown'))
     reject(lambda: select_source('#if KIIKO_BOARD_METALIO47\n', 'pico'))
     with tempfile.TemporaryDirectory(prefix='kiiko-board-test-') as directory:

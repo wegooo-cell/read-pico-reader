@@ -82,7 +82,7 @@ static bool flash_data_blank(wl_handle_t handle) {
 }
 
 #if KIIKO_PICO_RESCUE_LAYOUT
-#define BOOK_STORE_FLASH_LABEL "font"
+#define BOOK_STORE_FLASH_LABEL BOOK_STORE_FONT_LABEL
 #else
 #define BOOK_STORE_FLASH_LABEL "storage"
 #endif
@@ -140,6 +140,12 @@ static esp_err_t flash_root(book_store_root_t* out) {
 esp_err_t book_store_prepare_flash(void) {
     return flash_mount(false);
 }
+
+#if KIIKO_PICO_RESCUE_LAYOUT
+esp_err_t book_store_retry_flash(void) {
+    return flash_mount(true);
+}
+#endif
 
 esp_err_t book_store_roots(book_store_root_t out[BOOK_STORE_ROOT_MAX], int* n) {
     if (out == NULL || n == NULL) return ESP_ERR_INVALID_ARG;

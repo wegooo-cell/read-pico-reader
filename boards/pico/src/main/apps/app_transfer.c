@@ -718,10 +718,6 @@ static bool transfer_space_status(bool changed) {
         known = info.space_valid;
         error = !known && info.space_error != ESP_ERR_NOT_FINISHED;
         if (known) available = info.free_bytes;
-        else if (!error) {
-            const esp_err_t started = read_pico_sd_start_space_refresh();
-            error = started != ESP_OK && started != ESP_ERR_NOT_FINISHED;
-        }
     }
     bool repaint = known != s_free_known || error != s_free_error || (known && available != s_free);
     s_free_known = known;
@@ -769,7 +765,7 @@ static void draw_status(uint8_t* fb) {
     char capacity[112];
     if (s_media_lost) strcpy(capacity, "TF 卡已移除，原存储已停用");
     else if (!s_root.path[0]) capacity[0] = 0;
-    else if (!s_free_known) strcpy(capacity, s_free_error ? "TF 卡容量暂不可用" : "正在统计剩余空间…");
+    else if (!s_free_known) strcpy(capacity, s_free_error ? "TF 卡容量暂不可用" : "剩余容量见 TF 卡根目录");
     else snprintf(capacity, sizeof(capacity), "%s · 剩余 %.1f MB%s", s_root.is_flash ? "内置" : "TF 卡",
                   s_free / 1048576.0, s_root.is_flash ? " · 单文件 ≤ 1 MB" : "");
     ui_text(fb, area.x + 28, area.y + 190, 18, capacity, EPD_DRAW_ALIGN_LEFT, false);
@@ -871,8 +867,9 @@ static void render_content(app_ctx_t* ctx, uint8_t* fb) {
 }
 static bool transfer_navigation_visible(app_ctx_t *ctx) {
     (void)ctx;
-    return s_view == TRANSFER_METHODS && !s_setup_chrome && !s_cover_wifi_only &&
-           !s_wifi_settings_only && !s_direct_entry;
+    const bool preparing = s_view == TRANSFER_HOME && (s_usb_start_pending || s_start_pending);
+    return !s_setup_chrome && !s_cover_wifi_only && !s_wifi_settings_only && !usb_storage_active() &&
+           (preparing || (s_view == TRANSFER_METHODS && !s_direct_entry));
 }
 static void render(app_ctx_t *ctx,uint8_t *fb) {
     render_content(ctx,fb);
@@ -972,7 +969,10 @@ static void stop_session(void) {
     // Join reception before reading counts and retain file changes across mode switches.
     read_pico_transfer_stop();
     read_pico_transfer_get_status(&s_status);
-    if (s_session_started && s_status.changed_count) s_any_changed = true;
+    if (s_session_started && s_status.changed_count) {
+        if (!s_root.is_flash) app_files_counts_changed();
+        s_any_changed = true;
+    }
     s_session_started = false;
 }
 
@@ -1002,7 +1002,7 @@ static void transfer_on_media_lost(app_ctx_t* ctx) {
 
 static void transfer_on_exit(app_ctx_t* ctx) {
     (void)ctx;
-    s_usb_start_pending = false;
+    s_usb_start_pending = s_start_pending = false;
     if (usb_storage_active()) {
         esp_err_t err = usb_storage_stop();
         if (err == ESP_OK) s_any_changed = true;
@@ -1030,6 +1030,16 @@ static void transfer_on_exit(app_ctx_t* ctx) {
              (unsigned)s_internal_before, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
+static bool transfer_can_start_this_tick(const app_ctx_t *ctx) {
+    if (ctx->consumed || ctx->request_app || ctx->request_return || (ctx->touch && ctx->touch->touched))
+        return false;
+    if (read_pico_sd_space_busy()) return false;
+    read_pico_sd_info_t info = {0};
+    const esp_err_t err = read_pico_sd_get_info(&info);
+    return err != ESP_ERR_NOT_FINISHED &&
+           !(info.present && !info.mounted && !info.needs_format && read_pico_sd_needs_recovery());
+}
+
 static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_view == TRANSFER_PASSWORD) {
         if (ctx->consumed) return APP_REDRAW_NONE;
@@ -1052,7 +1062,9 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             return APP_REDRAW_PAGE;
         }
         if (s_usb_retry_ms && ctx->now_ms - s_usb_retry_ms < 250) return APP_REDRAW_NONE;
+        if (!transfer_can_start_this_tick(ctx)) return APP_REDRAW_NONE;
         s_usb_retry_ms = ctx->now_ms;
+        if (read_pico_sd_io_ready()) app_files_counts_changed();
         esp_err_t err = usb_storage_start();
         if (err == ESP_ERR_NOT_FINISHED) return APP_REDRAW_NONE;
         s_usb_start_pending = false;
@@ -1065,6 +1077,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     if (s_view == TRANSFER_METHODS) return APP_REDRAW_NONE;
     if (s_view != TRANSFER_HOME) return network_ui_tick(ctx);
     if (s_start_pending) {
+        if (!transfer_can_start_this_tick(ctx)) return APP_REDRAW_NONE;
         s_start_pending = false;
         s_free_known = s_free_error = false;
         // 传书模式也应在启动无线电前释放可重建字形，避免内部内存不足。
@@ -1110,6 +1123,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         strcmp(next.wifi_ssid, s_status.wifi_ssid);
     s_settle = next.changed_count != s_status.changed_count || next.done_count != s_status.done_count ||
         (s_status.state == READ_PICO_TRANSFER_UPLOADING && next.state != READ_PICO_TRANSFER_UPLOADING);
+    if (next.changed_count != s_status.changed_count && !s_root.is_flash) app_files_counts_changed();
     bool capacity_changed = next.state != READ_PICO_TRANSFER_UPLOADING && transfer_space_status(s_settle);
     if (!capacity_changed && !network_changed && next.state == s_status.state && next.sta_count == s_status.sta_count &&
         next.cur_bytes == s_status.cur_bytes && next.cur_total == s_status.cur_total &&

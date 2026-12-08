@@ -44,7 +44,9 @@ esp_err_t book_navigation_volume_title(size_t index,char *out,size_t cap);
 #define UI_GRAY_BLACK 0
 #define UI_GRAY_LIGHT 0x90
 #define UI_NUMBER_PAGER_SLOTS 3
-enum {UI_ICON_CHEVRON_DOWN, UI_ICON_CHEVRON_RIGHT, UI_ICON_CHEVRON_UP, UI_ICON_CHEVRON_LEFT};
+typedef int ui_icon_t;
+enum {UI_ICON_CHEVRON_DOWN, UI_ICON_CHEVRON_RIGHT, UI_ICON_CHEVRON_UP, UI_ICON_CHEVRON_LEFT,
+      UI_ICON_ARROW_UP, UI_ICON_ARROW_DOWN};
 void ui_text_fixed_context_vc(uint8_t *fb,int x,int y,int px,const char *text,const char *sample,enum EpdFontFlags align,bool inverse);
 void ui_clear_page(uint8_t *fb);
 void ui_fill_round_rect(uint8_t *fb, EpdRect r, int radius, uint8_t gray);
@@ -82,6 +84,16 @@ void ui_nav_draw_page_keys(uint8_t *fb,int page,int pages);
 #define UI_KEY_2 1
 #define UI_KEY_3 2
 """,
+    "ttf_font.h": """#pragma once
+#include <stdbool.h>
+#include "epdiy.h"
+bool ttf_font_ready(void);
+bool ttf_get_antialias(void);
+void ttf_set_antialias(bool enabled);
+int ttf_text_width_px(int px,const char *text);
+void ttf_measure_line_px(int px,const char *text,int *above,int *below);
+void ttf_draw_text_px(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFlags align,uint8_t fg,uint8_t bg);
+""",
 }
 
 HARNESS = r'''
@@ -97,15 +109,19 @@ static int labels;
 static int large_titles,skip_labels,jump_summary,borders,pager_labels,jump_labels;
 static int chapter_tiles,numeric_tiles,selected_numeric_tiles;
 static int page_fills,bottom_tiles,return_icons,current_labels;
+static uint8_t page_background;
 static size_t nav_shift,seen_sources[8];
 static int seen_count;
 static int title_fits,title_draws,selected_titles,ordinary_titles;
 void epd_fill_rect(EpdRect rect,uint8_t color,uint8_t *fb){(void)rect;(void)color;(void)fb;}
 void ui_fill_rect_fast(EpdRect rect,uint8_t color,uint8_t *fb){
     if(rect.x==0 && rect.y==0 && rect.width==684 && rect.height==1216){
-        assert(color==0xe0);++page_fills;
+        assert(color==0xe0);++page_fills;page_background=color;
     }
     epd_fill_rect(rect,color,fb);
+}
+uint8_t ui_read_pixel(const uint8_t *fb,int x,int y){
+    assert(fb && x==8 && y==UI_NAV_BACK_TOP);return page_background>>4;
 }
 void epd_fill_circle(int x,int y,int radius,uint8_t color,uint8_t *fb){(void)x;(void)y;(void)radius;(void)color;(void)fb;}
 void epd_draw_circle(int x,int y,int radius,uint8_t color,uint8_t *fb){(void)x;(void)y;(void)radius;(void)color;(void)fb;}
@@ -132,6 +148,9 @@ void ui_fill_round_rect(uint8_t *fb,EpdRect r,int radius,uint8_t gray){
 #endif
 }
 void ui_draw_round_rect(uint8_t *fb,EpdRect r,int radius,uint8_t gray){(void)fb;(void)r;(void)radius;assert(gray<=0x60);borders++;}
+void ui_fill_round_rect_aa(uint8_t *fb,EpdRect r,int radius,uint8_t gray){
+    ui_fill_round_rect(fb,r,radius,gray);
+}
 void ui_text_fixed(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFlags align,bool inverse){
     (void)fb;(void)x;(void)y;(void)px;(void)align;(void)inverse;
     assert(!strchr(text,'\n') && !strchr(text,'\r') && !strchr(text,'\t'));
@@ -146,6 +165,24 @@ void ui_text_fixed(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontF
 }
 int ui_text_fixed_width_px(int px,const char *text){int width=0;for(;*text;text++)if(((unsigned char)*text&0xc0)!=0x80)width+=((unsigned char)*text<128?px/2:px);return width;}
 int ui_text_effective_px(int px){return px;}
+#if !KIIKO_BOARD_METALIO47
+static bool antialias;
+static char last_ttf_title[160];
+static int last_ttf_title_px;
+bool ttf_font_ready(void){return true;}
+bool ttf_get_antialias(void){return antialias;}
+void ttf_set_antialias(bool enabled){antialias=enabled;}
+int ttf_text_width_px(int px,const char *text){return ui_text_fixed_width_px(px,text);}
+void ttf_measure_line_px(int px,const char *text,int *above,int *below){(void)text;*above=px-3;*below=3;}
+void ttf_draw_text_px(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFlags align,uint8_t fg,uint8_t bg){
+    assert(antialias && fg==0 && (bg==15 || bg==14));
+    ++title_draws;
+    ordinary_titles += px==30;
+    last_ttf_title_px=px;
+    snprintf(last_ttf_title,sizeof(last_ttf_title),"%s",text);
+    ui_text_fixed(fb,x,y,px,text,align,false);
+}
+#endif
 int ui_text_title_fit(char *text,int px,int width,const char *sample){
     assert(!strcmp(text,sample));++title_fits;
     while(*text&&ui_text_fixed_width_px(px,text)>width){size_t n=strlen(text)-1;while(n&&((unsigned char)text[n]&0xc0)==0x80)--n;text[n]=0;}
@@ -183,6 +220,11 @@ void ui_draw_icon(uint8_t *fb,int x,int y,int size,int icon,uint8_t gray){
     assert(size==28);
     assert(icon==UI_ICON_CHEVRON_UP||icon==UI_ICON_CHEVRON_DOWN||icon==UI_ICON_CHEVRON_RIGHT);
     assert(gray==UI_GRAY_BLACK || (y==1191 && gray==UI_GRAY_LIGHT));
+}
+void ui_draw_icon_aa(uint8_t *fb,int x,int y,int size,int icon,uint8_t gray){
+    assert(fb && (x==114 || x==570) && y==1191 && size==38);
+    assert(icon==UI_ICON_ARROW_UP || icon==UI_ICON_ARROW_DOWN);
+    assert(gray==UI_GRAY_BLACK || gray==UI_GRAY_LIGHT);
 }
 uint8_t ui_main_module_gray(void){return UI_MAIN_MODULE_GRAY;}
 uint8_t ui_contrast_gray(uint8_t gray){return gray;}
@@ -284,6 +326,13 @@ int main(void){
     assert(book_toc_toggle(group_hit,&page));
     row=book_toc_row_rect(1);
     assert(book_toc_hit(row.x,row.y,page,4)==0);
+#if !KIIKO_BOARD_METALIO47
+    const EpdRect title_area={90,270,100,76};
+    toc_title(&fb,title_area,TOC_VOLUME_TITLE_PX,"序章",UI_GRAY_WHITE);
+    assert(!strcmp(last_ttf_title,"序章") && last_ttf_title_px==30);
+    toc_title(&fb,title_area,30,"这里是稍微长一点的章节名",UI_GRAY_WHITE);
+    assert(!strcmp(last_ttf_title,"这里…") && last_ttf_title_px==30 && !antialias);
+#endif
     printf("book_toc (%s): pages, taps, overflow, title rendering and row backgrounds passed\n",
            KIIKO_BOARD_METALIO47 ? "S31" : "PICO");
     return 0;
@@ -305,7 +354,8 @@ with tempfile.TemporaryDirectory() as tmp:
     ))
     nav = ROOT / "main/ui/ui_nav.c"
     nav_footer = ["static bool s_back_hint_visible;"] + [function(name, nav) for name in (
-        "page_key_rect", "ui_nav_page_key_hit", "ui_nav_page_key_step", "ui_nav_draw_page_keys")]
+        "page_key_rect", "ui_nav_page_key_hit", "ui_nav_page_key_step", "bottom_hint_background",
+        "bottom_hint_key_gray", "paint_bottom_hint_background", "draw_page_keys", "ui_nav_draw_page_keys")]
     harness.write_text(HARNESS + "\n" + "\n".join(pager + nav_footer))
     output = directory / "test"
     for metalio47 in (0, 1):

@@ -62,6 +62,7 @@ int test_guide_second_y;
 int test_guide_last_y;
 int test_guide_height;
 uint8_t test_guide_gray;
+static bool test_uneven_ink;
 // 宿主假字体：一个可配置就绪位的槽表 + 一个可配置的当前槽，用来验证按 run 换字体。
 // Host stand-in font: a slot table with configurable readiness plus a current slot, enough to
 // check that measuring follows the runs.
@@ -97,7 +98,26 @@ int ttf_text_width_px(int px, const char* text) {
     return width + n * test_slot_advance[test_slot];
 }
 int ttf_ascender_px(int px) { return px; }
-void ttf_measure_line_px(int px,const char *text,int *above,int *below){(void)text;*above=px;*below=0;}
+void ttf_measure_line_px(int px, const char *text, int *above, int *below) {
+    *above = px;
+    *below = 0;
+    if (test_uneven_ink) {
+        if (text[0] == 'A') { *above = px - 10; *below = 3; }
+        if (text[0] == 'g') { *above = px - 18; *below = 7; }
+    }
+}
+#if KIIKO_PICO_RESCUE_LAYOUT
+void ttf_measure_layout_line_px(int px, const char *text, int *above, int *below) {
+    ttf_measure_line_px(px, text, above, below);
+}
+int ttf_layout_measure_stroke(int value) {
+    static int stroke;
+    const int old = stroke;
+    stroke = value;
+    return old;
+}
+int ttf_get_stroke_adjust_fine(void) { return 0; }
+#endif
 int ttf_text_left_bearing_px(int px, const char* text) {
     (void)px; (void)text; return test_opener_bearing;
 }
@@ -927,8 +947,8 @@ int main(void) {
     test_guide_segments = 0;
     drawn[0] = 0;
     book_layout_draw_page(&fb, 0, r, 40);
-    assert(test_guide_segments == 2 * ((r.width + 30) / 31));
-    assert(test_guide_first_x == r.x && test_guide_first_y == 69 && test_guide_last_y == 129);
+    assert(test_guide_segments == 3 * ((r.width + 30) / 31));
+    assert(test_guide_first_x == r.x && test_guide_first_y == 69 && test_guide_last_y == 189);
     assert(test_guide_height == 2 && test_guide_gray == 0x50);
     const int dashed_count = test_guide_segments;
     book_layout_draw_cursor_t guide_cursor = {0};
@@ -936,7 +956,7 @@ int main(void) {
     drawn[0] = 0;
     int slice;
     do { slice = book_layout_draw_slice(&fb, 0, r, 40, &guide_cursor); assert(slice >= 0); } while (!slice);
-    assert(test_guide_segments == dashed_count && test_guide_first_y == 69 && test_guide_last_y == 129);
+    assert(test_guide_segments == dashed_count && test_guide_first_y == 69 && test_guide_last_y == 189);
 
     book_layout_set_reading_line(2);
     book_layout_set_reading_line_full(false);
@@ -944,21 +964,81 @@ int main(void) {
     test_guide_segments = 0;
     drawn[0] = 0;
     book_layout_draw_page(&fb, 0, r, 40);
-    assert(test_guide_segments > 0 && test_guide_segments < 2 * ((r.width + 12) / 13));
-    assert(test_guide_first_y == 69 && test_guide_last_y == 129);
+    assert(test_guide_segments > 0 && test_guide_segments < 3 * ((r.width + 12) / 13));
+    assert(test_guide_first_y == 69 && test_guide_last_y == 189);
 
     book_layout_set_spacing(100, 0);
     assert(book_layout_build(guide_text, strlen(guide_text), r, 40));
     test_guide_segments = 0;
     drawn[0] = 0;
     book_layout_draw_page(&fb, 0, r, 40);
-    assert(test_guide_segments == 0);
+    assert(test_guide_segments > 0 && test_guide_first_y == 144 && test_guide_last_y == 144);
     book_layout_set_spacing(150, 0);
     assert(book_layout_build("甲乙", strlen("甲乙"), r, 40));
     test_guide_segments = 0;
     drawn[0] = 0;
     book_layout_draw_page(&fb, 0, r, 40);
-    assert(test_guide_segments == 0);
+    assert(test_guide_segments > 0 && test_guide_first_y == 69 && test_guide_last_y == 69);
+
+    // Center between the upper line's descender and the lower line's actual ascender.
+    test_uneven_ink = true;
+    assert(book_layout_build("AA\ngg", strlen("AA\ngg"), r, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(test_guide_first_y == 80);
+    test_uneven_ink = false;
+
+    // 段距与 EPUB 段前后距只增加线下留白。/ Paragraph and authored margins add space below the guide.
+    EpdRect paragraph_box = {10, 20, 80, 192};
+    book_layout_set_spacing(150, 50);
+    const char wrapped[] = "甲乙丙丁";
+    assert(book_layout_build(wrapped, strlen(wrapped), paragraph_box, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, paragraph_box, 40);
+    assert(last_draw_y - first_draw_y == 60);
+    const int guide_y = test_guide_first_y;
+    assert(guide_y - first_draw_y == 9 && test_guide_last_y - last_draw_y == 9);
+
+    const char split[] = "甲乙\n丙丁";
+    const blk_t blocks_with_margins[] = {
+        {.offset = 0, .len = strlen("甲乙"), .image = -1, .margin_after_percent = 20},
+        {.offset = strlen("甲乙\n"), .len = strlen("丙丁"), .image = -1, .margin_before_percent = 25},
+    };
+    assert(book_layout_build_blocks(split, strlen(split), blocks_with_margins, 2, paragraph_box, 40));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, paragraph_box, 40);
+    assert(!strcmp(drawn, wrapped) && last_draw_y - first_draw_y == 108);
+    assert(test_guide_first_y == guide_y && test_guide_last_y - last_draw_y == 9);
+    const int split_guides = test_guide_segments, split_last_y = test_guide_last_y;
+    guide_cursor = (book_layout_draw_cursor_t){0};
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    do { slice = book_layout_draw_slice(&fb, 0, paragraph_box, 40, &guide_cursor); assert(slice >= 0); } while (!slice);
+    assert(!strcmp(drawn, wrapped) && test_guide_segments == split_guides);
+    assert(test_guide_first_y == guide_y && test_guide_last_y == split_last_y);
+    book_layout_set_spacing(150, 0);
+
+    // A full page with inset margins still has a guide beneath the final glyphs.
+    EpdRect inset = {49, 193, 585, 125};
+    book_layout_set_vertical_balance(true);
+    book_layout_set_vertical_justify(true);
+    const char tight_page[] = "甲乙\n丙丁\n戊己\n庚辛";
+    assert(book_layout_build(tight_page, strlen(tight_page), inset, 40));
+    assert(book_layout_page_start_offset(1) == strlen("甲乙\n丙丁\n"));
+    test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, inset, 40);
+    assert(test_guide_segments > 0 && test_guide_last_y - last_draw_y >= 9 &&
+           test_guide_last_y + test_guide_height <= inset.y + inset.height);
+    assert(abs((test_guide_first_y - first_draw_y) - (test_guide_last_y - last_draw_y)) <= 1);
+    for (size_t page = 1; page < book_layout_page_count(); ++page)
+        book_layout_draw_page(&fb, page, inset, 40);
+    assert(!strcmp(drawn, "甲乙丙丁戊己庚辛"));
+    book_layout_set_vertical_justify(false);
+    book_layout_set_vertical_balance(false);
 
     book_layout_set_vertical(true);
     book_layout_set_reading_line(1);
@@ -969,9 +1049,17 @@ int main(void) {
     vertical_draws = test_guide_segments = 0;
     drawn[0] = 0;
     book_layout_draw_page(&fb, 0, r, 40);
-    assert(vertical_draws == 2 && test_guide_segments == (r.height + 30) / 31);
+    assert(vertical_draws == 2 && test_guide_segments == 2 * ((r.height + 30) / 31));
     assert(test_guide_first_x == last_vertical_x + 40 + (first_vertical_x - last_vertical_x - 42) / 2);
     assert(test_guide_first_y == r.y && test_guide_second_y - test_guide_first_y == 31);
+    r.width = 82;
+    book_layout_set_spacing(100, 0);
+    assert(book_layout_build(guide_columns, strlen(guide_columns), r, 40));
+    vertical_draws = test_guide_segments = 0;
+    drawn[0] = 0;
+    book_layout_draw_page(&fb, 0, r, 40);
+    assert(vertical_draws == 2 && test_guide_first_x == r.x &&
+           test_guide_segments == (r.height + 30) / 31);
     book_layout_set_reading_line_offset(0);
     book_layout_set_reading_line(0);
     book_layout_set_reading_line_full(false);

@@ -150,7 +150,11 @@ bool ui_quick_menu_feed(ui_quick_menu_t *menu, const app_ctx_t *ctx, bool allowe
 #if KIIKO_BOARD_METALIO47
                     UI_QUICK_WIFI, UI_QUICK_BLUETOOTH, UI_QUICK_FULL, UI_QUICK_FRONTLIGHT,
 #else
+#if KIIKO_PICO_RESCUE_LAYOUT
+                    UI_QUICK_WIFI, UI_QUICK_BLUETOOTH, UI_QUICK_FULL, UI_QUICK_NIGHT,
+#else
                     UI_QUICK_WIFI, UI_QUICK_BLUETOOTH, UI_QUICK_FULL, UI_QUICK_LOCK,
+#endif
 #endif
                 };
                 *action = actions[menu->hit];

@@ -28,6 +28,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if KIIKO_PICO_RESCUE_LAYOUT
+#include "read_pico_sd.h"
+#endif
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize ("Os")
 #endif
@@ -301,10 +304,11 @@ static esp_err_t erase_record(nvs_handle_t h, const char *key) {
     return err;
 }
 
-esp_err_t book_progress_save(const char* path, const book_progress_t* progress) {
+static size_t encode_position(uint8_t data[RECORD_CAP], const char *path, const book_progress_t *progress) {
     if (!path_valid(path) || progress == NULL || progress->px < BOOK_READER_PX_MIN || progress->px > BOOK_READER_PX_MAX ||
-        progress->pct > 100) return ESP_ERR_INVALID_ARG;
-    uint8_t data[RECORD_CAP] = {'R', 'P', 'B', 2};
+        progress->pct > 100) return 0;
+    memset(data, 0, HEADER_SIZE);
+    memcpy(data, "RPB\2", 4);
     put32(data + 4, progress->file_size);
     data[8] = (uint8_t)progress->chapter;
     data[9] = (uint8_t)(progress->chapter >> 8);
@@ -315,6 +319,31 @@ esp_err_t book_progress_save(const char* path, const book_progress_t* progress) 
     data[22] = (uint8_t)path_len;
     data[23] = (uint8_t)(path_len >> 8);
     memcpy(data + HEADER_SIZE, path, path_len);
+    return HEADER_SIZE + path_len;
+}
+
+static esp_err_t reserve_sequence(nvs_handle_t h, uint8_t *data, uint32_t floor) {
+    uint32_t sequence = 0;
+    esp_err_t err = nvs_get_u32(h, "seq", &sequence);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (sequence < floor) sequence = floor;
+    if (err == ESP_OK && sequence == UINT32_MAX) err = ESP_ERR_INVALID_STATE;
+    // 先持久化序号，写入中断可以留下空号，但重启后不能倒序。
+    // Reserve the sequence durably before writing. An interruption may leave a gap, never a reversal.
+    if (err == ESP_OK) err = nvs_set_u32(h, "seq", ++sequence);
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err == ESP_OK) put32(data + 16, sequence);
+    return err;
+}
+
+#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#include "book_progress_pending.inc"
+#endif
+
+esp_err_t book_progress_save(const char* path, const book_progress_t* progress) {
+    uint8_t data[RECORD_CAP];
+    const size_t length = encode_position(data, path, progress);
+    if (!length) return ESP_ERR_INVALID_ARG;
     char key[11];
     make_key(path, key);
     book_progress_prepare();
@@ -322,31 +351,25 @@ esp_err_t book_progress_save(const char* path, const book_progress_t* progress) 
     esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return warn_error(err);
     err = check_owner(h, key, path);
+    uint32_t order_floor = 0;
 #ifdef ESP_PLATFORM
     uint8_t original[RECORD_CAP];size_t original_len=sizeof(original);
     if(err==ESP_OK && read_record(h,key,original,&original_len)==ESP_OK) {
         data[20]=original[20];data[21]=original[21];
+#if KIIKO_PICO_RESCUE_LAYOUT
+        order_floor = record_order(original);
+#endif
 #if !KIIKO_PICO_RESCUE_LAYOUT
     } else if(err==ESP_OK && !book_store_flash_ready()) data[21]=0x80;
 #else
     }
 #endif
 #endif
-    uint32_t sequence = 0;
-    if (err == ESP_OK) {
-        err = nvs_get_u32(h, "seq", &sequence);
-        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-    }
-    if (err == ESP_OK && sequence == UINT32_MAX) err = ESP_ERR_INVALID_STATE;
-    // 先提交序号预留，再写进度；失败可留空洞，但重启后不能倒序。
-    // Commit the sequence reservation before progress; failures may leave gaps, never reverse order after restart.
-    if (err == ESP_OK) err = nvs_set_u32(h, "seq", ++sequence);
-    if (err == ESP_OK) err = nvs_commit(h);
-    put32(data + 16, sequence);
+    if (err == ESP_OK) err = reserve_sequence(h, data, order_floor);
 #ifdef ESP_PLATFORM
-    if (err == ESP_OK) err = disk_write(key, data, HEADER_SIZE + path_len);
+    if (err == ESP_OK) err = disk_write(key, data, length);
 #else
-    if (err == ESP_OK) err = nvs_set_blob(h, key, data, HEADER_SIZE + path_len);
+    if (err == ESP_OK) err = nvs_set_blob(h, key, data, length);
 #endif
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
@@ -389,6 +412,10 @@ esp_err_t book_progress_copy_to(const char *old_path,const char *new_path,uint32
 
 esp_err_t book_progress_clear(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
+#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+    esp_err_t pending = pending_forget(path);
+    if (pending != ESP_OK) return warn_error(pending);
+#endif
     char key[11];
     make_key(path, key);
 #ifdef ESP_PLATFORM
@@ -408,6 +435,10 @@ esp_err_t book_progress_forget(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
     for (book_progress_watch_t* watch = s_watches; watch; watch = watch->next)
         if (!strcmp(watch->path, path)) atomic_store(&watch->invalidated, true);
+#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+    esp_err_t pending = pending_forget(path);
+    if (pending != ESP_OK) return warn_error(pending);
+#endif
     char key[11];
     make_key(path, key);
 #ifdef ESP_PLATFORM

@@ -149,6 +149,12 @@ static app_redraw_t rc_panel_action(app_ctx_t*ctx,int x,int y,bool*handled){
         }
 #else
         for(int i=0;i<RC_DISPLAY_COUNT;++i)if(ui_rect_hit(rc_display_rect(i),x,y))return apply_reader_option(ctx,i+2);
+#if KIIKO_PICO_RESCUE_LAYOUT
+        if (ui_rect_hit(rc_background_rect(), x, y)) {
+            reader_background_open();
+            return APP_REDRAW_PAGE;
+        }
+#endif
 #endif
         return APP_REDRAW_NONE;
     }
@@ -309,6 +315,9 @@ static int rc_hit_target(int x,int y){
     if(s_reader_panel==READER_PANEL_READING_DISPLAY){
         if(y<826||ui_rect_hit(rc_done_rect(),x,y))return 999;
         for(int i=0;i<RC_DISPLAY_COUNT;++i)if(ui_rect_hit(rc_display_rect(i),x,y))return 100+i;
+#if KIIKO_PICO_RESCUE_LAYOUT
+        if (ui_rect_hit(rc_background_rect(), x, y)) return 104;
+#endif
         return -1;
     }
 #if KIIKO_BOARD_METALIO47

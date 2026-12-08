@@ -84,6 +84,9 @@ static EpdRect rc_interval_rect(unsigned plus) {
     return (EpdRect){card.x+(plus?220:16),card.y+card.height-56,62,48};
 }
 static EpdRect rc_display_rect(int i){return(EpdRect){36+(i%2)*314,880+(i/2)*130,298,110};}
+#if KIIKO_PICO_RESCUE_LAYOUT
+static EpdRect rc_background_rect(void) { return (EpdRect){36, 1010, 612, 110}; }
+#endif
 static EpdRect rc_touch_rect(int target){
     switch(target){
     case RC_TAP_CENTER:return(EpdRect){210,934,264,52};
@@ -218,6 +221,10 @@ static void rc_draw_display(uint8_t*fb){
 #else
     rc_toggle_card(fb,rc_display_rect(0),"显示书内图片",!app_settings_reader_hide_images());
     rc_toggle_card(fb,rc_display_rect(1),"竖排（右至左）",app_settings_book_vertical());
+#if KIIKO_PICO_RESCUE_LAYOUT
+    draw_reading_item(fb, rc_background_rect(), "阅读背景",
+        app_settings_book_background_path()[0] ? reader_background_name(app_settings_book_background_path()) : "无背景", false);
+#endif
 #endif
     rc_done(fb,"返回排版");ui_text_set_system_scale(false);
 }

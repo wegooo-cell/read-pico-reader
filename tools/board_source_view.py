@@ -27,8 +27,10 @@ def select_source(text, board):
         active = lambda: all(value for kind, value in stack if kind == 'board')
         if directive:
             op, condition = directive.groups()
-            if op == 'if' and condition.strip() == 'KIIKO_BOARD_METALIO47':
-                stack.append(('board', board == 'metalio47'))
+            board_condition = re.fullmatch(r'\s*(!)?\s*KIIKO_BOARD_METALIO47\s*', condition)
+            if op == 'if' and board_condition:
+                is_s31 = board == 'metalio47'
+                stack.append(('board', not is_s31 if board_condition.group(1) else is_s31))
                 continue
             if op in ('if', 'ifdef', 'ifndef'):
                 stack.append(('other', True))

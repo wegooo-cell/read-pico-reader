@@ -59,7 +59,7 @@
 #endif
 #define LOCK_CACHE_DIR BOOK_LOCK_CACHE_PARENT "/locks"
 #define LOCK_CACHE_VERSION 1u
-#define LOCK_RENDER_REVISION 8u
+#define LOCK_RENDER_REVISION 9u
 #define LOCK_CACHE_MAGIC UINT32_C(0x4c434431)
 #define LOCK_COVER_HEIGHT 365.f
 #define LOCK_MIN_COVER_WIDTH 146.f
@@ -154,7 +154,9 @@ static uint64_t cover_key(const lock_book_t *book, const struct stat *source, co
     key = hash_bytes(key, &weight, sizeof(weight));
     key = hash_bytes(key, &cover_font, sizeof(cover_font));
     const unsigned revision = BOOK_AUTO_COVER_VERSION;
-    return hash_bytes(key, &revision, sizeof(revision));
+    key = hash_bytes(key, &revision, sizeof(revision));
+    const unsigned art_revision = LOCK_RENDER_REVISION;
+    return hash_bytes(key, &art_revision, sizeof(art_revision));
 }
 static void cover_refresh_download(lock_book_t *book) {
     uint64_t stamp = book_weread_cover_stamp(book->path);
@@ -387,6 +389,34 @@ static void cover_size(lock_book_t *book, unsigned sw, unsigned sh) {
     book->width = w; book->height = h;
     book->source_w = sw; book->source_h = sh;
 }
+
+static uint8_t *shelf_cover_read(lock_book_t *book) {
+    const char *ext = strrchr(book->path, '.');
+    if (!ext || strcasecmp(ext, ".epub") || !pico_boot_asset_allowed(book->path)) return NULL;
+    uint8_t *gray = lock_alloc(BOOK_COVER_W * BOOK_COVER_H);
+    if (!gray) return NULL;
+    unsigned width, height;
+    if (!book_cover_read_lock_cached(book->path, book->title, book->author, gray, &width, &height)) {
+        free(gray);
+        return NULL;
+    }
+    book->width = book->source_w = width;
+    book->height = book->source_h = height;
+    return gray;
+}
+
+static esp_err_t cover_source_read(const lock_book_t *book, uint8_t **data, size_t *bytes,
+                                   bool *png, size_t limit) {
+    const char *ext = strrchr(book->path, '.');
+    if (!ext || strcasecmp(ext, ".epub")) return ESP_ERR_NOT_FOUND;
+    if (!pico_boot_asset_allowed(book->path)) return ESP_ERR_INVALID_STATE;
+    const size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t reserve = LOCK_RESERVE + 512u * 1024u;
+    if (available <= reserve) return ESP_ERR_NO_MEM;
+    const size_t budget = available - reserve;
+    return book_epub_cover_bounded(book->path, data, bytes, png, budget < limit ? budget : limit);
+}
+
 static void cover_dimensions_load(lock_book_t *book, bool *complete) {
     if (book->downloaded) {
         book->width = book->source_w = BOOK_COVER_W;
@@ -394,15 +424,11 @@ static void cover_dimensions_load(lock_book_t *book, bool *complete) {
         return;
     }
     if (cover_dimensions_read(book)) return;
+    uint8_t *gray = shelf_cover_read(book);
+    if (gray) { free(gray); return; }
     uint8_t *data = NULL; size_t bytes = 0; bool png = false;
     unsigned sw = BOOK_COVER_W, sh = BOOK_COVER_H;
-    size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    size_t budget = available > LOCK_RESERVE + 512u * 1024u ? available - LOCK_RESERVE - 512u * 1024u : 0;
-    if (budget > 4u * 1024u * 1024u) budget = 4u * 1024u * 1024u;
-    const char *ext = strrchr(book->path, '.');
-    esp_err_t error = ESP_ERR_NOT_FOUND;
-    if (budget && ext && !strcasecmp(ext, ".epub") && pico_boot_asset_allowed(book->path))
-        error = book_epub_cover_bounded(book->path, &data, &bytes, &png, budget);
+    const esp_err_t error = cover_source_read(book, &data, &bytes, &png, 4u * 1024u * 1024u);
     bool valid = error == ESP_OK && book_image_dimensions(data, bytes, png, &sw, &sh) &&
         sw && sh && sw <= 65535 && sh <= 65535;
     free(data);
@@ -423,28 +449,19 @@ static uint8_t *cover_load_bounded(lock_book_t *book, bool *complete, size_t lim
     } else {
         gray = cover_read(book);
         if (gray) return gray;
+        gray = shelf_cover_read(book);
+        if (gray) return gray;
     }
     uint8_t *data = NULL; size_t bytes = 0; bool png = false;
     unsigned sw = BOOK_COVER_W, sh = BOOK_COVER_H;
     bool decoded = false;
-    size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    size_t budget = available > LOCK_RESERVE + 512u * 1024u ? available - LOCK_RESERVE - 512u * 1024u : 0;
-    if (budget > limit) budget = limit;
-    const char *ext = strrchr(book->path, '.');
-    esp_err_t error = ESP_ERR_NOT_FOUND;
-    if (budget && ext && !strcasecmp(ext, ".epub") && pico_boot_asset_allowed(book->path))
-        error = book_epub_cover_bounded(book->path, &data, &bytes, &png, budget);
+    const esp_err_t error = cover_source_read(book, &data, &bytes, &png, limit);
     if (error == ESP_OK && book_image_dimensions(data, bytes, png, &sw, &sh) &&
         sw && sh && sw <= 65535 && sh <= 65535) {
-        unsigned h = 334, w = (unsigned)(((uint64_t)h * sw + sh / 2u) / sh);
-        if (!w) w = 1;
-        while (w > 1216 || h > 1216 || (uint64_t)w * h > LOCK_IMAGE_PIXELS) {
-            w = (w + 1) / 2; h = (h + 1) / 2;
-        }
-        gray = lock_alloc((size_t)w * h);
-        decoded = gray && book_image_grayscale(data, bytes, png, w, h, gray);
-        if (decoded) { book->width = w; book->height = h; }
-        else { free(gray); gray = NULL; }
+        cover_size(book, sw, sh);
+        gray = lock_alloc((size_t)book->width * book->height);
+        decoded = gray && book_image_grayscale(data, bytes, png, book->width, book->height, gray);
+        if (!decoded) { free(gray); gray = NULL; }
     }
     free(data);
     if (!decoded) {
@@ -768,7 +785,6 @@ static bool collage_draw(uint8_t *fb, bool defer_cache) {
             else {
                 // 损坏原图可能回退到默认比例，仅此时重新验证全部布局。/ A corrupt source may fall back to another ratio; validate all geometry only then.
                 uint8_t *gray = cover_load(&library->books[i], &library->cache_complete);
-                if (!gray) { free(library); return false; }
                 free(gray);
             }
         }
@@ -785,12 +801,13 @@ static bool collage_draw(uint8_t *fb, bool defer_cache) {
             if (!visible) continue;
             unsigned sw = library->books[i].source_w, sh = library->books[i].source_h;
             uint8_t *gray = cover_load(&library->books[i], &library->cache_complete);
-            if (!gray) { free(library); return false; }
-            if (library->books[i].source_w != sw || library->books[i].source_h != sh) {
+            if (!attempt && (library->books[i].source_w != sw || library->books[i].source_h != sh)) {
                 free(gray); painted = false; break;
             }
-            for (unsigned p = 0; p < n; ++p)
-                if (placements[p].index == i) cover_draw(fb, gray, &library->books[i], placements[p]);
+            if (gray) {
+                for (unsigned p = 0; p < n; ++p)
+                    if (placements[p].index == i) cover_draw(fb, gray, &library->books[i], placements[p]);
+            }
             free(gray);
         }
     }

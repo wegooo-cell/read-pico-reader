@@ -26,6 +26,11 @@ int ttf_text_width_px(int px, const char* text);
 int ttf_text_left_bearing_px(int px, const char* text);
 int ttf_ascender_px(int px);
 void ttf_measure_line_px(int px,const char *text,int *above,int *below);
+#if KIIKO_PICO_RESCUE_LAYOUT
+void ttf_measure_layout_line_px(int px, const char *text, int *above, int *below);
+int ttf_layout_measure_stroke(int stroke);
+int ttf_get_stroke_adjust_fine(void);
+#endif
 void ttf_draw_text_px(uint8_t* fb, int x, int y, int px, const char* text, enum EpdFontFlags align, uint8_t fg, uint8_t bg);
 void ttf_draw_text_px_spaced(uint8_t* fb, int x, int y, int px, const char* text,
                              int tracking_px, uint8_t fg, uint8_t bg);

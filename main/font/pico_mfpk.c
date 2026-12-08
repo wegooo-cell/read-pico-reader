@@ -23,7 +23,7 @@
 enum {
     PACK_HEADER = 80, PACK_INDEX_BYTES = 24, PACK_BLOCK = 16384, PACK_SLOTS = 3,
     PACK_MAX_IMAGE = 12 * 1024 * 1024, PACK_MAX_SOURCE = 32 * 1024 * 1024,
-    PACK_MAX_TABLES = 32
+    PACK_MAX_TABLES = 32, PACK_UI_SUBSET = 1, PACK_UI_SOURCE_SAMPLED = 2
 };
 enum {
     PACK_READ_DONE = 12,
@@ -46,6 +46,7 @@ struct pico_mfpk {
     int fd;
     uint32_t length, count, clock;
     uint8_t sha[32];
+    bool ui_subset, sampled_source;
     pack_index_t *index;
     uint8_t *input;
     unpacked_block_t blocks[PACK_SLOTS];
@@ -241,6 +242,8 @@ static esp_err_t open_pack(int fd, bool verify_body, pico_mfpk_t **out, pico_mfp
     pack->fd = fd;
     pack->length = length;
     pack->count = count;
+    pack->ui_subset = (header[9] & PACK_UI_SUBSET) != 0;
+    pack->sampled_source = (header[9] & PACK_UI_SOURCE_SAMPLED) != 0;
     memcpy(pack->sha, header + 16, sizeof(pack->sha));
     *out = pack;
     free(wire);
@@ -254,6 +257,8 @@ failed:
 esp_err_t pico_mfpk_open(int fd, bool verify_body, pico_mfpk_t **out) {
     return open_pack(fd, verify_body, out, NULL);
 }
+
+bool pico_mfpk_is_ui_subset(const pico_mfpk_t *pack) { return pack && pack->ui_subset; }
 
 static const uint8_t *unpack(pico_mfpk_t *pack, uint32_t block) {
     unpacked_block_t *chosen = &pack->blocks[0];
@@ -415,40 +420,144 @@ static bool hash_source(int fd, uint32_t length, uint8_t *buffer, uint8_t sha[32
     return ok;
 }
 
+// An internal subset only needs to recognize its TF original, whose card, path,
+// size and timestamp are stored separately. Read bounded samples instead of re-reading every outline.
+static bool hash_ui_source(int fd, uint32_t size, uint8_t sha[32]) {
+    enum { SAMPLE = 2048, SAMPLES = 5 };
+    uint8_t *buffer = pack_alloc(SAMPLE);
+    if (!buffer) return false;
+    uint8_t header[4];
+    put_little32(header, size);
+    pack_hash_t hash;
+    if (!pack_hash_init(&hash)) { free(buffer); return false; }
+    bool ok = pack_hash_update(&hash, header, sizeof(header));
+    const uint32_t count = size < SAMPLE ? size : SAMPLE;
+    for (unsigned i = 0; ok && i < (size <= SAMPLE ? 1u : SAMPLES); ++i) {
+        const uint32_t offset = (uint64_t)i * (size - count) / (SAMPLES - 1);
+        ok = read_exact(fd, offset, buffer, count) && pack_hash_update(&hash, buffer, count);
+    }
+    if (ok) ok = pack_hash_finish(&hash, sha);
+    pack_hash_close(&hash);
+    free(buffer);
+    return ok;
+}
+
+static esp_err_t source_sha(const char *path, uint8_t sha[32], bool sampled) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return ESP_ERR_NOT_FOUND;
+    struct stat st;
+    uint8_t magic[4];
+    esp_err_t result = ESP_ERR_INVALID_RESPONSE;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < PACK_HEADER ||
+        (uint64_t)st.st_size > UINT32_MAX || !read_exact(fd, 0, magic, sizeof(magic))) goto done;
+    if (sampled) {
+        if (!memcmp(magic, "MFPK", sizeof(magic)) || big32(magic) == 0x10000 || !memcmp(magic, "true", 4))
+            result = hash_ui_source(fd, (uint32_t)st.st_size, sha) ? ESP_OK : ESP_FAIL;
+        else result = ESP_ERR_NOT_SUPPORTED;
+    } else if (!memcmp(magic, "MFPK", sizeof(magic))) {
+        pico_mfpk_t *pack = NULL;
+        result = open_pack(fd, true, &pack, NULL);
+        if (result == ESP_OK) memcpy(sha, pack->sha, sizeof(pack->sha));
+        pico_mfpk_close(pack);
+    } else if (big32(magic) == 0x10000 || !memcmp(magic, "true", 4)) {
+        uint8_t *buffer = pack_alloc(PACK_BLOCK);
+        result = !buffer ? ESP_ERR_NO_MEM :
+            hash_source(fd, (uint32_t)st.st_size, buffer, sha, NULL) ? ESP_OK : ESP_FAIL;
+        free(buffer);
+    } else result = ESP_ERR_NOT_SUPPORTED;
+done:
+    close(fd);
+    return result;
+}
+
+bool pico_mfpk_ui_source_matches(const pico_mfpk_t *pack, const char *source) {
+    uint8_t sha[32];
+    return pack && pack->ui_subset && pack->sampled_source &&
+           source_sha(source, sha, true) == ESP_OK && !memcmp(pack->sha, sha, sizeof(sha));
+}
+
 bool pico_mfpk_matches_source(const char *installed, const char *source) {
     int old = open(installed, O_RDONLY);
     if (old < 0) return false;
     pico_mfpk_t *pack = NULL;
     bool match = false;
-    if (pico_mfpk_open(old, false, &pack) == ESP_OK) {
-        int input = open(source, O_RDONLY);
-        if (input >= 0) {
-            struct stat st;
-            uint8_t magic[4];
-            if (!fstat(input, &st) && S_ISREG(st.st_mode) && st.st_size >= PACK_HEADER &&
-                st.st_size <= PACK_MAX_SOURCE && read_exact(input, 0, magic, sizeof(magic))) {
-                if (memcmp(magic, "MFPK", sizeof(magic)) == 0) {
-                    pico_mfpk_t *replacement = NULL;
-                    if (pico_mfpk_open(input, true, &replacement) == ESP_OK)
-                        match = !memcmp(pack->sha, replacement->sha, sizeof(pack->sha));
-                    pico_mfpk_close(replacement);
-                } else if (big32(magic) == 0x10000 || !memcmp(magic, "true", 4)) {
-                    uint8_t *buffer = pack_alloc(PACK_BLOCK);
-                    uint8_t sha[32];
-                    match = buffer && hash_source(input, (uint32_t)st.st_size, buffer, sha, NULL) &&
-                        !memcmp(pack->sha, sha, sizeof(sha));
-                    free(buffer);
-                }
-            }
-            close(input);
-        }
+    if (pico_mfpk_open(old, true, &pack) == ESP_OK) {
+        uint8_t sha[32];
+        match = source_sha(source, sha, pack->sampled_source) == ESP_OK && !memcmp(pack->sha, sha, sizeof(sha));
     }
     pico_mfpk_close(pack);
     close(old);
     return match;
 }
 
-static esp_err_t encode(int fd, uint32_t source_size, int out, size_t limit, pico_mfpk_progress_fn progress) {
+// The origin sits beside its pack in an inactive bank until settings commit the new face.
+typedef struct {
+    uint32_t magic, media;
+    uint64_t size;
+    int64_t modified;
+} ui_origin_t;
+
+static bool ui_origin_path(const char *installed, char *path, size_t capacity) {
+    const char *slash = strrchr(installed, '/');
+    if (strncmp(installed, "/flash/sysfont", 14) || !slash || slash == installed) return false;
+    const int n = snprintf(path, capacity, "%.*s/.origin", (int)(slash - installed), installed);
+    return n > 0 && (size_t)n < capacity;
+}
+
+static bool ui_origin_source_valid(const char *source) {
+    if (strncmp(source, "/sdcard/", 8)) return false;
+    for (const char *part = source + 8; *part;) {
+        const char *next = strchr(part, '/');
+        const size_t length = next ? (size_t)(next - part) : strlen(part);
+        if (!length || (length == 1 && part[0] == '.') ||
+            (length == 2 && part[0] == '.' && part[1] == '.')) return false;
+        if (!next) return true;
+        part = next + 1;
+    }
+    return false;
+}
+
+bool pico_mfpk_ui_origin_save(const char *installed, const char *source, uint32_t media) {
+    char path[40];
+    struct stat st;
+    if (!ui_origin_path(installed, path, sizeof(path)) || !ui_origin_source_valid(source) ||
+        stat(source, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    FILE *out = fopen(path, "wb");
+    if (!out) return false;
+    const ui_origin_t origin = {UINT32_C(0x314f4955), media, (uint64_t)st.st_size, (int64_t)st.st_mtime};
+    const size_t length = strlen(source) + 1;
+    bool ok = fwrite(&origin, sizeof(origin), 1, out) == 1 && fwrite(source, 1, length, out) == length &&
+              fflush(out) == 0 && fsync(fileno(out)) == 0;
+    if (fclose(out)) ok = false;
+    if (!ok) unlink(path);
+    return ok;
+}
+
+bool pico_mfpk_ui_origin_read(const char *installed, uint32_t media, char *source, size_t capacity) {
+    char path[40];
+    if (!ui_origin_path(installed, path, sizeof(path))) return false;
+    FILE *in = fopen(path, "rb");
+    if (!in) return false;
+    ui_origin_t origin;
+    const bool header_ok = fread(&origin, sizeof(origin), 1, in) == 1 &&
+                           origin.magic == UINT32_C(0x314f4955) && origin.media == media;
+    const size_t length = header_ok ? fread(source, 1, capacity, in) : 0;
+    const bool eof = fgetc(in) == EOF && feof(in) && !ferror(in);
+    fclose(in);
+    struct stat st;
+    return length > 8 && eof && source[length - 1] == '\0' &&
+           strlen(source) == length - 1 && ui_origin_source_valid(source) &&
+           stat(source, &st) == 0 && S_ISREG(st.st_mode) &&
+           (uint64_t)st.st_size == origin.size && (int64_t)st.st_mtime == origin.modified;
+}
+
+void pico_mfpk_ui_origin_remove(const char *installed) {
+    char path[40];
+    if (ui_origin_path(installed, path, sizeof(path))) unlink(path);
+}
+
+static esp_err_t encode(int fd, uint32_t source_size, int out, size_t limit,
+                        const uint8_t *ui_source_sha, pico_mfpk_progress_fn progress) {
     font_plan_t plan = {0};
     if (!plan_font(fd, source_size, &plan)) return ESP_ERR_INVALID_RESPONSE;
     const uint32_t count = (plan.length + PACK_BLOCK - 1) / PACK_BLOCK;
@@ -461,10 +570,13 @@ static esp_err_t encode(int fd, uint32_t source_size, int out, size_t limit, pic
     z_stream deflater = {.zalloc = zlib_alloc, .zfree = zlib_free};
     esp_err_t result = ESP_ERR_NO_MEM;
     if (!raw || !encoded || !index ||
-        deflateInit2(&deflater, 4, Z_DEFLATED, 14, 5, Z_DEFAULT_STRATEGY) != Z_OK) goto done;
+        deflateInit2(&deflater, ui_source_sha ? 1 : 4, Z_DEFLATED, 14, 5, Z_DEFAULT_STRATEGY) != Z_OK) goto done;
 
     result = ESP_FAIL;
-    if (!hash_source(fd, source_size, raw, header + 16, progress)) goto done;
+    if (ui_source_sha) {
+        header[9] = PACK_UI_SUBSET | PACK_UI_SOURCE_SAMPLED;
+        memcpy(header + 16, ui_source_sha, 32);
+    } else if (!hash_source(fd, source_size, raw, header + 16, progress)) goto done;
     // Reserve the header and directory with real writes before writing the block stream.
     memset(raw, 0, PACK_BLOCK);
     for (uint32_t left = first; left;) {
@@ -541,8 +653,8 @@ static esp_err_t copy_pack(int fd, uint32_t size, int out, size_t limit, pico_mf
     return result;
 }
 
-esp_err_t pico_mfpk_install_with_progress(const char *source, const char *destination, size_t limit,
-                                        pico_mfpk_progress_fn progress) {
+static esp_err_t install(const char *source, const char *destination, size_t limit,
+                         const uint8_t *ui_source_sha, pico_mfpk_progress_fn progress) {
     const int fd = open(source, O_RDONLY);
     if (fd < 0) return ESP_ERR_NOT_FOUND;
 
@@ -567,7 +679,7 @@ esp_err_t pico_mfpk_install_with_progress(const char *source, const char *destin
         goto close_source;
     }
     result = packed ? copy_pack(fd, (uint32_t)st.st_size, handle, limit, progress)
-                    : encode(fd, (uint32_t)st.st_size, handle, limit, progress);
+                    : encode(fd, (uint32_t)st.st_size, handle, limit, ui_source_sha, progress);
     if (result == ESP_OK && fsync(handle)) result = write_failure();
     if (close(handle) && result == ESP_OK) result = ESP_FAIL;
 
@@ -593,6 +705,20 @@ close_source:
                  result == PICO_MFPK_ERR_NO_SPACE ? "partition full" : esp_err_to_name(result), (unsigned long)limit);
 #endif
     return result;
+}
+
+esp_err_t pico_mfpk_install_with_progress(const char *source, const char *destination, size_t limit,
+                                        pico_mfpk_progress_fn progress) {
+    return install(source, destination, limit, NULL, progress);
+}
+
+esp_err_t pico_mfpk_install_ui_subset(const char *source, const char *subset, const char *destination,
+                                     size_t limit, pico_mfpk_progress_fn progress) {
+    uint8_t sha[32];
+    const esp_err_t status = source_sha(source, sha, true);
+    if (status != ESP_OK) return status;
+    if (progress) progress(PACK_READ_DONE);
+    return install(subset, destination, limit, sha, progress);
 }
 
 esp_err_t pico_mfpk_install(const char *source, const char *destination, size_t limit) {

@@ -19,12 +19,15 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include "app_content_open.h"
+#include "boot_state.h"
 #include "book_cover.h"
 #include "book_cover_auto.h"
 #include "book_excerpt.h"
 #include "book_weread_cover.h"
 #include "book_epub.h"
 #include "book_progress.h"
+#include "book_store.h"
 #include "book_title.h"
 #include "epdiy.h"
 #include "esp_heap_caps.h"
@@ -36,14 +39,22 @@
 
 #include "book/book_ticket_data.inc"
 
-static uint8_t *cover_load(const char *path, const char *title, const char *author) {
+static uint8_t *cover_load(const char *path, const char *title, const char *author,
+                           unsigned *width, unsigned *height) {
     uint8_t *gray = heap_caps_malloc(BOOK_COVER_W * BOOK_COVER_H,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!gray) return NULL;
-    const bool have_cover = book_weread_cover_is_txt(path)
-        ? book_weread_cover_read(path, gray, BOOK_COVER_W, BOOK_COVER_H)
-        : book_cover_load_gray(path, title, author, gray, false, NULL);
-    if (have_cover || book_auto_cover_render_for_path(path, title, BOOK_COVER_W, BOOK_COVER_H, gray)) return gray;
+    *width = BOOK_COVER_W;
+    *height = BOOK_COVER_H;
+    if (book_weread_cover_is_txt(path)) {
+        if (book_weread_cover_read(path, gray, *width, *height)) return gray;
+    } else if (pico_boot_asset_allowed(path)) {
+        if (book_cover_read_lock_cached(path, title, author, gray, width, height) ||
+            book_cover_load_io(path, title, author, gray, true, width, height, NULL) > 0) return gray;
+    }
+    *width = BOOK_COVER_W;
+    *height = BOOK_COVER_H;
+    if (book_auto_cover_render_for_path(path, title, *width, *height, gray)) return gray;
     free(gray);
     return NULL;
 }
@@ -52,39 +63,32 @@ static uint8_t *cover_load(const char *path, const char *title, const char *auth
 // Keep the reference crop and tone while sampling more finely to retain cover contours.
 enum { BACKDROP_WIDTH = 64, BACKDROP_HEIGHT = 112, BACKDROP_BLUR_RADIUS = 3 };
 
-static uint8_t cover_blur_sample(const uint8_t *gray, int x, int y) {
+static uint8_t cover_blur_sample(const uint8_t *gray, unsigned width, unsigned height, int x, int y) {
     unsigned sum = 0, count = 0;
     for (int sy = y - BACKDROP_BLUR_RADIUS; sy <= y + BACKDROP_BLUR_RADIUS; sy += 2) {
-        if (sy < 0 || sy >= BOOK_COVER_H) continue;
+        if (sy < 0 || (unsigned)sy >= height) continue;
         for (int sx = x - BACKDROP_BLUR_RADIUS; sx <= x + BACKDROP_BLUR_RADIUS; sx += 2) {
-            if (sx < 0 || sx >= BOOK_COVER_W) continue;
-            sum += gray[sy * BOOK_COVER_W + sx];
+            if (sx < 0 || (unsigned)sx >= width) continue;
+            sum += gray[sy * width + sx];
             ++count;
         }
     }
-    return (sum + count / 2) / count;
+    return count ? (sum + count / 2) / count : gray[(size_t)y * width + x];
 }
 
-static void cover_background_draw(uint8_t *fb, const uint8_t *gray,
+static void cover_background_draw(uint8_t *fb, const uint8_t *gray, unsigned width, unsigned height,
                                   uint8_t blurred[BACKDROP_HEIGHT][BACKDROP_WIDTH]) {
     if (!gray) {
         ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, 0xb0, fb);
         return;
     }
-    int crop_x = 0, crop_y = 0, crop_w = BOOK_COVER_W, crop_h = BOOK_COVER_H;
-    if ((int64_t)BOOK_COVER_W * UI_LOCK_HEIGHT > (int64_t)BOOK_COVER_H * UI_LOCK_WIDTH) {
-        crop_w = BOOK_COVER_H * UI_LOCK_WIDTH / UI_LOCK_HEIGHT;
-        crop_x = (BOOK_COVER_W - crop_w) / 2;
-    } else {
-        crop_h = BOOK_COVER_W * UI_LOCK_HEIGHT / UI_LOCK_WIDTH;
-        crop_y = (BOOK_COVER_H - crop_h) / 2;
-    }
+    const book_crop_t crop = book_cover_crop(width, height, UI_LOCK_WIDTH, UI_LOCK_HEIGHT);
     unsigned sum = 0, bright = 0;
     for (unsigned y = 0; y < BACKDROP_HEIGHT; ++y) {
-        const int sy = crop_y + y * (crop_h - 1) / (BACKDROP_HEIGHT - 1);
+        const int sy = crop.y + y * (crop.height - 1) / (BACKDROP_HEIGHT - 1);
         for (unsigned x = 0; x < BACKDROP_WIDTH; ++x) {
-            const int sx = crop_x + x * (crop_w - 1) / (BACKDROP_WIDTH - 1);
-            const uint8_t value = cover_blur_sample(gray, sx, sy);
+            const int sx = crop.x + x * (crop.width - 1) / (BACKDROP_WIDTH - 1);
+            const uint8_t value = cover_blur_sample(gray, width, height, sx, sy);
             blurred[y][x] = value;
             sum += value;
             bright += value >= 192;
@@ -245,15 +249,16 @@ static EpdRect ticket_cover_rect(void) {
     return (EpdRect){(UI_LOCK_WIDTH - width) / 2, 159, width, height};
 }
 
-static void ticket_cover(uint8_t *fb, const uint8_t *gray) {
+static void ticket_cover(uint8_t *fb, const uint8_t *gray, unsigned width, unsigned height) {
     if (!gray) return;
     const EpdRect cover = ticket_cover_rect();
+    const book_crop_t crop = book_cover_crop(width, height, cover.width, cover.height);
     for (int y = 0; y < cover.height; ++y) {
-        const int sy = y * BOOK_COVER_H / cover.height;
+        const unsigned sy = crop.y + y * crop.height / cover.height;
         for (int x = 0; x < cover.width; ++x) {
-            const int sx = x * BOOK_COVER_W / cover.width;
+            const unsigned sx = crop.x + x * crop.width / cover.width;
             epd_draw_pixel(cover.x + x, cover.y + y,
-                           ui_contrast_gray(gray[sy * BOOK_COVER_W + sx]), fb);
+                           ui_contrast_gray(gray[sy * width + sx]), fb);
         }
     }
 }
@@ -343,39 +348,79 @@ static void ticket_details_draw(uint8_t *fb, const ticket_details_t *details, ti
     ticket_stub(fb, details->excerpt, work);
 }
 
-bool book_ticket_draw(uint8_t *fb, bool reader_background) {
-    if (!fb) return false;
-    char path[288];
-    if (reader_background && s_position.magic == TICKET_POSITION_MAGIC) strcpy(path, s_position.path);
-    else if (!book_progress_last_path(path, sizeof(path))) return false;
+typedef struct {
+    char path[BOOK_STORE_PATH_MAX];
+    uint32_t size, opened;
+} ticket_book_t;
+
+static bool ticket_book_size(const char *path, uint32_t *size) {
     struct stat st;
-    bool file_valid = stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-                      (uint64_t)st.st_size <= UINT32_MAX;
-    book_progress_t progress = {0};
-    const bool saved = file_valid && book_progress_load(path, st.st_size, &progress);
-    char chapter[128] = {0};
-    const bool progress_valid = file_valid &&
-        position_for_ticket(path, st.st_size, reader_background, saved, &progress, chapter);
-    char title[256] = {0}, author[128] = {0};
-    if (!book_display_name_from_path(path, title, sizeof(title), author, sizeof(author)))
-        snprintf(title, sizeof(title), "未命名");
-    const char *ext = strrchr(path, '.');
-    if (ext && !strcasecmp(ext, ".epub")) {
-        char meta_title[256] = {0},meta_author[128]={0};
-        if(book_epub_metadata_cached(path,meta_title,sizeof(meta_title),meta_author,sizeof(meta_author))==ESP_OK&&meta_author[0]) {
-            bool chinese=book_author_clean_display(meta_author,sizeof(meta_author));
-            if(meta_author[0]&&(chinese||!book_author_clean_display(author,sizeof(author))))
-                snprintf(author,sizeof(author),"%s",meta_author);
-        }
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > UINT32_MAX) return false;
+    *size = st.st_size;
+    return true;
+}
+
+static bool ticket_collect_recent(const char *path, const book_progress_t *progress, void *context) {
+    ticket_book_t *book = context;
+    if (book->path[0] && (progress->last_open_s < book->opened ||
+        (progress->last_open_s == book->opened && strcmp(path, book->path) >= 0))) return true;
+    uint32_t size;
+    if (ticket_book_size(path, &size) && progress->file_size == size) {
+        snprintf(book->path, sizeof(book->path), "%s", path);
+        book->size = size;
+        book->opened = progress->last_open_s;
     }
+    return true;
+}
+
+static bool ticket_select_book(ticket_book_t *book, bool from_reader) {
+    bool fullscreen;
+    if (from_reader && app_book_resume_context(book->path, sizeof(book->path), &fullscreen) &&
+        ticket_book_size(book->path, &book->size)) return true;
+    if (book_progress_last_path(book->path, sizeof(book->path)) &&
+        ticket_book_size(book->path, &book->size)) return true;
+    *book = (ticket_book_t){0};
+    (void)book_progress_list(ticket_collect_recent, book);
+    return book->path[0] != 0;
+}
+
+static void ticket_book_name(const char *path, char title[256], char author[128]) {
+    if (!book_name_from_path(path, title, 256, author, 128))
+        snprintf(title, 256, "未命名");
+    (void)book_weread_cover_metadata(path, title, 256, author, 128);
+    char metadata_title[256], metadata_author[128];
+    if (book_epub_metadata_cached(path, metadata_title, sizeof(metadata_title),
+                                  metadata_author, sizeof(metadata_author)) == ESP_OK) {
+        if (metadata_title[0]) snprintf(title, 256, "%s", metadata_title);
+        const bool chinese = book_author_clean_display(metadata_author, sizeof(metadata_author));
+        if (metadata_author[0] && (chinese || !book_author_clean_display(author, 128)))
+            snprintf(author, 128, "%s", metadata_author);
+    }
+    if (book_title_get(path, metadata_title, sizeof(metadata_title)))
+        snprintf(title, 256, "%s", metadata_title);
+}
+
+static bool ticket_draw_book(uint8_t *fb, const ticket_book_t *book, bool reader_background,
+                             bool from_reader) {
+    const char *path = book->path;
+    book_progress_t progress = {0};
+    const bool saved = book_progress_load(path, book->size, &progress);
+    char chapter[128] = {0};
+    const bool progress_valid =
+        position_for_ticket(path, book->size, from_reader, saved, &progress, chapter);
+    char title[256] = {0}, author[128] = {0};
+    ticket_book_name(path, title, author);
     ticket_stats_t stats; stats_load(&stats);
     const uint32_t day = local_day();
     ticket_draw_work_t *work = heap_caps_malloc(sizeof(*work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!work) return false;
-    uint8_t *gray = cover_load(path, title, author);
-    if (!reader_background) cover_background_draw(fb, gray, work->blurred);
+    unsigned cover_width, cover_height;
+    uint8_t *gray = cover_load(path, title, author, &cover_width, &cover_height);
+    if (!reader_background) cover_background_draw(fb, gray, cover_width, cover_height, work->blurred);
     ticket_paper(fb, &work->paper, reader_background);
-    ticket_cover(fb, gray);
+    if (gray) ticket_cover(fb, gray, cover_width, cover_height);
+    else book_auto_cover_draw_placeholder(fb, ticket_cover_rect(), path, title);
     free(gray);
 
     const unsigned read = progress_valid ? (progress.pct > 100 ? 100 : progress.pct) : 0;
@@ -384,8 +429,8 @@ bool book_ticket_draw(uint8_t *fb, bool reader_background) {
     if (day) book_ticket_format_time(elapsed, sizeof(elapsed), stats_day(&stats, day).milliseconds);
     char excerpt[BOOK_EXCERPT_CAP] = {0};
     if (progress_valid) {
-        const bool live = reader_background && s_position.magic == TICKET_POSITION_MAGIC &&
-            s_position.size == (uint32_t)st.st_size && !strcmp(s_position.path, path);
+        const bool live = from_reader && s_position.magic == TICKET_POSITION_MAGIC &&
+            s_position.size == book->size && !strcmp(s_position.path, path);
         if (live) {
             progress.file_size = s_position.size;
             progress.chapter = s_position.block;
@@ -400,9 +445,15 @@ bool book_ticket_draw(uint8_t *fb, bool reader_background) {
     return true;
 }
 
+bool book_ticket_draw(uint8_t *fb, bool reader_background) {
+    ticket_book_t book;
+    return fb && ticket_select_book(&book, reader_background) &&
+        ticket_draw_book(fb, &book, reader_background, reader_background);
+}
+
 // 原创测试书《河边记事》第一章，来源见 tools/gen_book_fixtures.py。
 // An original fixture page gives the reader preview a consistent backdrop even on an empty device.
-static void ticket_preview_page(uint8_t *fb, const char *title, const char *chapter) {
+void book_ticket_draw_preview_background(uint8_t *fb) {
     static const char *const lines[] = {
         "清晨的河水映着天光，小舟从石桥下面慢慢经过。",
         "我们带上纸笔，沿着岸边的小路记录今天看到的景色。",
@@ -413,8 +464,8 @@ static void ticket_preview_page(uint8_t *fb, const char *title, const char *chap
     };
     const int margin = 32, right = UI_LOCK_WIDTH - margin;
     ui_clear_page(fb);
-    ui_text_fixed_ink_vc(fb, margin, 53, 25, title, EPD_DRAW_ALIGN_LEFT, 0x40);
-    ui_text_fixed_ink_vc(fb, right, 53, 21, chapter, EPD_DRAW_ALIGN_RIGHT, 0x60);
+    ui_text_fixed_ink_vc(fb, margin, 53, 25, "河边记事", EPD_DRAW_ALIGN_LEFT, 0x40);
+    ui_text_fixed_ink_vc(fb, right, 53, 21, "第一章 河边清晨", EPD_DRAW_ALIGN_RIGHT, 0x60);
     ui_fill_rect_fast((EpdRect){margin, 76, right - margin, 1}, 0xc0, fb);
 
     int y = 101;
@@ -435,8 +486,11 @@ static void ticket_preview_page(uint8_t *fb, const char *title, const char *chap
 }
 
 bool book_ticket_draw_preview(uint8_t *fb, bool reader_style) {
-    if (!reader_style) return book_ticket_draw(fb, false);
     if (!fb) return false;
+    if (!reader_style) return book_ticket_draw(fb, false);
+    book_ticket_draw_preview_background(fb);
+    ticket_book_t book;
+    if (ticket_select_book(&book, false)) return ticket_draw_book(fb, &book, true, false);
     ticket_draw_work_t *work = heap_caps_malloc(sizeof(*work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!work) return false;
 
@@ -445,7 +499,6 @@ bool book_ticket_draw_preview(uint8_t *fb, bool reader_style) {
         .percent = "0%", .elapsed = "—",
         .excerpt = "清晨的河水映着天光，小舟从石桥下面慢慢经过。",
     };
-    ticket_preview_page(fb, sample.title, sample.chapter);
     ticket_paper(fb, &work->paper, true);
     book_auto_cover_draw_placeholder(fb, ticket_cover_rect(), "河边记事.epub", sample.title);
     ticket_details_draw(fb, &sample, &work->quote);
