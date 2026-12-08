@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.4",
+  "version": "0.5.0-beta.5",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.4.bin",
-  "size": 4869264,
-  "sha256": "cac9ec4868960629dd9c57a625021fbdb32939d415a81efd2ed6491b6253c5fa",
-  "notes": "修复书架拼贴和阅读票根偶发显示书名占位或空白，复用书架封面缓存，临时读取失败时可以重试。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.5.bin",
+  "size": 4870080,
+  "sha256": "acbc23d4d316123d620ef54403582d429f47f8cebea24756860505700f227699",
+  "notes": "设置「关机睡眠」显示「立即关机」和「30 分钟后关机」，两项采用 PMU 低功耗路径，支持短按开机。\n天气按城市或区县保存最近一次成功结果，四小时内解锁或重启时复用缓存。\n调整横排阅读线的段尾和页尾间距。"
 }
