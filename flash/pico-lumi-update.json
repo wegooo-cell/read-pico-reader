@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.3",
+  "version": "0.5.0-beta.4",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.3.bin",
-  "size": 4541264,
-  "sha256": "9e68ea3feaacc404ee5968f78da6c67829e8c63334788b2dca3a178a4334050c",
-  "notes": "小纸 Pico 公测 OTA。从 0.5.0-beta.1 或 0.5.0-beta.2 进入维护模式联网更新。只写主程序，保留机身设置和机内字体。包含阅读页字号重排响应优化。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.4.bin",
+  "size": 4869264,
+  "sha256": "cac9ec4868960629dd9c57a625021fbdb32939d415a81efd2ed6491b6253c5fa",
+  "notes": "修复书架拼贴和阅读票根偶发显示书名占位或空白，复用书架封面缓存，临时读取失败时可以重试。"
 }
