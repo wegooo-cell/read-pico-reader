@@ -42,8 +42,12 @@
   Cache-Control: no-store
 /metalio-s31-update.json
   Cache-Control: no-store
+/metalio-s31-050-update.json
+  Cache-Control: no-store
 /Metalio-S31-update.bin
   Cache-Control: no-store
+/Metalio-S31-update-0.5.0-beta.2.bin
+  Cache-Control: public, max-age=31536000, immutable
 /metalio-installer.js
   Cache-Control: no-cache
 /metalio-flash-core.js

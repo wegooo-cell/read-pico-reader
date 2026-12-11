@@ -77,6 +77,47 @@ def stage_pico_lumi_ota(flash: Path, output: Path) -> None:
         shutil.copy2(manifest, output / manifest.name)
 
 
+def stage_metalio_s31_ota(flash: Path, output: Path) -> None:
+    active_manifest = flash / "metalio-s31-050-update.json"
+    if not active_manifest.is_file():
+        return
+
+    version_pattern = r"(\d+)\.(\d+)\.(\d+)-(alpha|beta)\.([1-9]\d*)"
+    files = {}
+    binaries = [
+        *flash.glob("Metalio-S31-update-*-alpha.*.bin"),
+        *flash.glob("Metalio-S31-update-*-beta.*.bin"),
+    ]
+    for binary in binaries:
+        version_from_name = binary.name.removeprefix("Metalio-S31-update-").removesuffix(".bin")
+        assert re.fullmatch(version_pattern, version_from_name), f"invalid Metalio S31 0.5.0 image name: {binary.name}"
+        image = binary.read_bytes()
+        assert 288 <= len(image) <= 0x760000 and image[0] == 0xE9 and image[12:14] == b"\x20\x00"
+        assert image[32:36] == b"\x32\x54\xcd\xab"
+        assert image[48:80].split(b"\0")[0].decode("ascii") == version_from_name
+        assert image[80:112].split(b"\0")[0] == b"Kiikoread_Metalio_S31"
+        assert hashlib.sha256(image[:-32]).digest() == image[-32:]
+        files[version_from_name] = (len(image), hashlib.sha256(image).hexdigest())
+
+    def version_key(match: re.Match) -> tuple[int, ...]:
+        return tuple(int(match[index]) for index in (1, 2, 3, 5))
+
+    feed = json.loads(active_manifest.read_text(encoding="utf-8"))
+    version = feed["version"]
+    current = re.fullmatch(version_pattern, version)
+    minimum = re.fullmatch(version_pattern, feed["minimum_base_version"])
+    assert current and minimum and current[4] == minimum[4] and version_key(minimum) < version_key(current)
+    assert feed["schema"] == 1 and feed["board"] == "Metalio-EINK4-Plus-S31"
+    assert feed["project"] == "Kiikoread_Metalio_S31" and feed["layout"] == "metalio-s31-single-main-v1"
+    assert isinstance(feed["notes"], str) and 0 < len(feed["notes"].encode("utf-8")) < 384
+    assert feed["url"] == f"https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-{version}.bin"
+    assert files.get(version) == (feed["size"], feed["sha256"]), "missing or mismatched Metalio S31 OTA image"
+
+    for binary in binaries:
+        shutil.copy2(binary, output / binary.name)
+    shutil.copy2(active_manifest, output / active_manifest.name)
+
+
 def stage(output: Path, ota_origin: str | None = None) -> None:
     output.mkdir(parents=True, exist_ok=True)
     for name in ("index.html", "notices.html", "manual.html", "site.css", "site.js", "installer-bridge.js", "flasher-integrity.js", "pico-installer.js", "pico-flash-core.js", "metalio-installer.js", "metalio-flash-core.js", "metalio-connection.js", "metalio-flash-reader.js", "metalio-transport.js", "metalio-native-stub.js", "_headers",
@@ -101,6 +142,7 @@ def stage(output: Path, ota_origin: str | None = None) -> None:
     hydrate(FLASH, output)
     stage_metalio(FLASH, output)
     stage_pico_lumi_ota(FLASH, output)
+    stage_metalio_s31_ota(FLASH, output)
     # 保留已发布版本的固定下载地址，避免旧清单缓存或正在进行的更新突然遇到 404。
     # Keep immutable published URLs so cached manifests and in-flight updates do not suddenly get a 404.
     for upgrade in FLASH.glob("Pico-update-*.bin"):

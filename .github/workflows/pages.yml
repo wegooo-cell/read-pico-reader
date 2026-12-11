@@ -22,6 +22,8 @@ on:
       - flash/versions.js
       - flash/metalio/**
       - flash/metalio-s31-update.json
+      - flash/metalio-s31-050-update.json
+      - flash/Metalio-S31-update-*.bin
       - flash/metalio-installer.js
       - flash/metalio-flash-core.js
       - flash/metalio-connection.js
