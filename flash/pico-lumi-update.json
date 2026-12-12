@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.6",
+  "version": "0.5.0-beta.7",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.6.bin",
-  "size": 4876144,
-  "sha256": "dc7ba6e0588a5e263b09007de84eac1854ed62dbb2bbf9d042a8e63ba6b37821",
-  "notes": "底栏选中图标填实，设置滑块进入时换位、离开时复位。\n文件管理后台挂载 TF 卡，剩余容量移到根目录，书籍、图片和字体计数保存到机身。\nTF 卡写入失败时暂存阅读进度，原卡重新挂载后补写。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.7.bin",
+  "size": 4881952,
+  "sha256": "80dce0f803799e293c389d75fa1806549b78ede573ec21ebdb07dd44b0f41e0a",
+  "notes": "壁纸锁屏改单次出图并修缓存覆盖与预览预热；开启触摸中断锁存、去冗余等待推屏。\n设置切页沿圆角底框补刷消残影（外侧无多余刷新），水波纹与常规清残影；修阅读「触摸操作」仅半屏。\n规范字体与备份路径、支持兼容备份回退及大图缩放。"
 }
