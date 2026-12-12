@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.5.0-beta.2",
+  "version": "0.5.0-beta.3",
   "project": "Kiikoread_Metalio_S31",
   "board": "Metalio-EINK4-Plus-S31",
   "layout": "metalio-s31-single-main-v1",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.2.bin",
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.3.bin",
   "size": 5392240,
-  "sha256": "464750437beeb7a7ad317cafd3d917617261b34e82b770a4ef6a9f9c6029aba3",
-  "notes": "S31 0.5.0-beta.2：票根精确轮廓清刷、Deep Sleep 单按唤醒、带阅读背景波形与 5 项修复。"
+  "sha256": "06c05cd6ad8bcc8ed6c7a3140454ad960f703b410f26c988d30d25a73b0269ff",
+  "notes": "S31 0.5.0-beta.3：票根精确轮廓清刷、Deep Sleep 单按唤醒、带阅读背景波形与 5 项修复。"
 }
