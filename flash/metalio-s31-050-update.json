@@ -6,7 +6,7 @@
   "layout": "metalio-s31-single-main-v1",
   "minimum_base_version": "0.5.0-beta.1",
   "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.2.bin",
-  "size": 5388256,
-  "sha256": "9a4cd0448f5fb040f79db259df5b8fd1dfe0955276fda66d99a2a9c87bac9b2a",
-  "notes": "S31 0.5.0-beta.2，使用独立维护程序和 GitHub OTA。"
+  "size": 5392240,
+  "sha256": "464750437beeb7a7ad317cafd3d917617261b34e82b770a4ef6a9f9c6029aba3",
+  "notes": "S31 0.5.0-beta.2：票根精确轮廓清刷、Deep Sleep 单按唤醒、带阅读背景波形与 5 项修复。"
 }
