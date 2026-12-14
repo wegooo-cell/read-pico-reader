@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.8",
+  "version": "0.5.0-beta.9",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.8.bin",
-  "size": 4882592,
-  "sha256": "60bf1c73b7a9478d4edef249445e7a8f3f7eef05a4e7ba7a1eb3ac74ad267cbe",
-  "notes": "修复机身字体区异常或格式不兼容导致的持续重试与无法重建问题。\n根据实测充放电曲线重新标定电池电量估算与显示滤波，改善中低电量段虚高和末段骤降。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.9.bin",
+  "size": 4891952,
+  "sha256": "e9e5c076adfc7729c5c1ff5333eed406094189be6021f02c0039e95c29ad7b5f",
+  "notes": "优化电池图标（去锯齿、无凸点充电样式）及界面细节。\n修复无章节 EPUB/TXT 百分比跳转失效。\n优化主页预缓存与文件/设置圆角卡片清残影，补回分页空白圆圈。\n底栏全部图标点按即刻完成过渡动画。\n锁屏波点/环纹新增校验缓存与单轮出图，加快响应。"
 }
