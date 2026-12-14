@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.7",
+  "version": "0.5.0-beta.8",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.7.bin",
-  "size": 4881952,
-  "sha256": "80dce0f803799e293c389d75fa1806549b78ede573ec21ebdb07dd44b0f41e0a",
-  "notes": "壁纸锁屏改单次出图并修缓存覆盖与预览预热；开启触摸中断锁存、去冗余等待推屏。\n设置切页沿圆角底框补刷消残影（外侧无多余刷新），水波纹与常规清残影；修阅读「触摸操作」仅半屏。\n规范字体与备份路径、支持兼容备份回退及大图缩放。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.8.bin",
+  "size": 4882592,
+  "sha256": "60bf1c73b7a9478d4edef249445e7a8f3f7eef05a4e7ba7a1eb3ac74ad267cbe",
+  "notes": "修复机身字体区异常或格式不兼容导致的持续重试与无法重建问题。\n根据实测充放电曲线重新标定电池电量估算与显示滤波，改善中低电量段虚高和末段骤降。"
 }
