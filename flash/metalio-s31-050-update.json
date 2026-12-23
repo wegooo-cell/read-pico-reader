@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.5.0-beta.4",
+  "version": "0.5.0-beta.5",
   "project": "Kiikoread_Metalio_S31",
   "board": "Metalio-EINK4-Plus-S31",
   "layout": "metalio-s31-single-main-v1",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.4.bin",
-  "size": 5405808,
-  "sha256": "0c47643aa34c5b6284697d488ecdaf7a191fae8495b6e66bb92413f12884a786",
-  "notes": "S31 0.5.0-beta.4：主页切换提速；设置开关/勾选局刷、书架翻页不刷底栏；抗锯齿细节、圆形导航栏与深灰关机页；EPUB/TXT跳正文、插图提速与iOS音效；修复深睡TF挂载、未对时与存储挂载Bug。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.5.bin",
+  "size": 5462032,
+  "sha256": "daf361150a2c2566c50437b8464b7c858498864af5b8ac90c0f73d42e04267f7",
+  "notes": "S31 0.5.0-beta.5：同步弹出脚注（浮卡/角标/词条灰竖线/分页）与 MOBI/AZW3/FB2、4套排版预设、书架作者信息；阅读显示新增「脚注显示」开关并关闭零宽归位；状态栏章节名去尾注；阅读背景避让状态栏（裁顶/缩放预览）；二级设置菜单单次去残影与S31精简进度线底栏；修复深睡挂载与拼贴解锁全刷。"
 }
