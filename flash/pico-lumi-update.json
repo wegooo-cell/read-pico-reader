@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.9",
+  "version": "0.5.0-beta.10",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.9.bin",
-  "size": 4891952,
-  "sha256": "e9e5c076adfc7729c5c1ff5333eed406094189be6021f02c0039e95c29ad7b5f",
-  "notes": "优化电池图标（去锯齿、无凸点充电样式）及界面细节。\n修复无章节 EPUB/TXT 百分比跳转失效。\n优化主页预缓存与文件/设置圆角卡片清残影，补回分页空白圆圈。\n底栏全部图标点按即刻完成过渡动画。\n锁屏波点/环纹新增校验缓存与单轮出图，加快响应。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.10.bin",
+  "size": 4933712,
+  "sha256": "2387b6204fff5967b2306370b7b5fccba14a5f7a9d6d7612b35db23cf9e5008c",
+  "notes": "升级弹出脚注：浮卡、三角指向、长注分页与紧凑圆形角标，修复[12]残留及留白。\n优化仅编号锚点正文提取与学术注「词条］」灰竖线弱化。\n新增 MOBI/AZW3/FB2 格式与阅读状态栏开关。\n精简 4 套排版预设，优化翻页稳定性。\n修复长充停滞，封面预热、夜间图片不反色。"
 }
