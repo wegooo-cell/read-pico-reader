@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.10",
+  "version": "0.5.0-beta.11",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.10.bin",
-  "size": 4933712,
-  "sha256": "2387b6204fff5967b2306370b7b5fccba14a5f7a9d6d7612b35db23cf9e5008c",
-  "notes": "升级弹出脚注：浮卡、三角指向、长注分页与紧凑圆形角标，修复[12]残留及留白。\n优化仅编号锚点正文提取与学术注「词条］」灰竖线弱化。\n新增 MOBI/AZW3/FB2 格式与阅读状态栏开关。\n精简 4 套排版预设，优化翻页稳定性。\n修复长充停滞，封面预热、夜间图片不反色。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.11.bin",
+  "size": 4939856,
+  "sha256": "a80bc177b12d402ef4791c1af56294a8d788f20cbd2ff0adb9c4ca10d7ea6879",
+  "notes": "阅读背景避让状态栏：新增纯白裁顶与避让缩放双方案，预览可实时切换。\n正文区对齐无背景波形，改善有背景时普通与水波纹翻页残影。\n新增「脚注显示」开关：关闭后回收空位并重排正文，保留字距对齐。\n状态栏章节名自动过滤尾部脚注标记，修复回滚与预览层级问题。"
 }
