@@ -54,6 +54,9 @@ static const char *cover_format(const char *path) {
     const char *ext = path ? strrchr(path, '.') : NULL;
     if (ext && !strcasecmp(ext, ".txt")) return "TXT";
     if (ext && !strcasecmp(ext, ".epub")) return "EPUB";
+    if (ext && !strcasecmp(ext, ".mobi")) return "MOBI";
+    if (ext && !strcasecmp(ext, ".azw3")) return "AZW3";
+    if (ext && !strcasecmp(ext, ".fb2")) return "FB2";
     return "";
 }
 

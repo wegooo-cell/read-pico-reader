@@ -219,6 +219,14 @@ esp_err_t book_epub_load_part(book_epub_t *book, size_t chapter, size_t offset, 
         size_t target = source_offset;
         if (target >= s->source && target < s->source + s->cut) target = target - s->source + s->prefix_len;
         else target = SIZE_MAX;
+        bool can_skip = !anchor && source_offset != SIZE_MAX && more && source_offset >= s->source + s->cut;
+        if (can_skip) {
+            // Fast-forward past intermediate windows without HTML-parsing skipped content.
+            s->text_len = 0;
+            err = part_advance(book, s);
+            if (err != ESP_OK) break;
+            continue;
+        }
         const char *raw = s->buffer + EPUB_PART_HEAD + EPUB_PART_WRAPPERS;
         *local_offset = 0;
         err = parse_chapter_html(book, chapter, raw - s->prefix_len, s->prefix_len + s->cut,
@@ -228,9 +236,14 @@ esp_err_t book_epub_load_part(book_epub_t *book, size_t chapter, size_t offset, 
         size_t next = s->base + s->text_len + 1;
         bool searching = anchor || source_offset != SIZE_MAX;
         bool found = searching ? out->target_found : offset < next;
-        if (!more || (!last && found && (out->count || out->len))) {
+        // If a raw byte offset landed inside markup/style with no block anchor, stay on this window.
+        if (!anchor && source_offset != SIZE_MAX && source_offset >= s->source &&
+            source_offset < s->source + s->cut && (out->count || out->len)) {
+            found = true;
+        }
+        if (!more || ((!last || searching) && found && (out->count || out->len))) {
             // A missing TOC anchor keeps its existing behavior of landing at the chapter start.
-            if (searching && !found && s->base) {
+            if (anchor && !found && s->base) {
                 html_text_free(out);
                 return book_epub_load_part(book, chapter, 0, false, NULL, SIZE_MAX, local_offset, out);
             }

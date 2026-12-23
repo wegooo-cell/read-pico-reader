@@ -136,7 +136,7 @@ static esp_err_t progress_dir_prepare(const char *dir) {
 }
 
 static bool progress_flash_ready(void) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     return false;
 #else
     return book_store_flash_ready();
@@ -177,7 +177,7 @@ bool book_progress_using_card_storage(void) {
 }
 
 static esp_err_t disk_prepare(void) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     esp_err_t err=ESP_ERR_INVALID_STATE;
 #else
     esp_err_t err=book_store_prepare_flash();
@@ -395,13 +395,19 @@ esp_err_t book_progress_prepare_storage(void) { return disk_prepare(); }
 
 esp_err_t book_progress_restore_record(const char *key, const uint8_t *data, size_t len) {
     if(!progress_key_matches(key,data,len))return ESP_ERR_INVALID_ARG;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     uint8_t mapped[RECORD_CAP];
     char mapped_key[11];
     if (!strncmp((const char *)data + HEADER_SIZE, "/flash/books/", 13)) {
         memcpy(mapped, data, HEADER_SIZE);
+#if KIIKO_S31_SINGLE_READER
+        if (book_store_migrate_internal_path((const char *)data + HEADER_SIZE,
+                                             (char *)mapped + HEADER_SIZE, PATH_CAP) < 1)
+            return ESP_ERR_INVALID_SIZE;
+#else
         if (!book_card_migrate_path((const char *)data + HEADER_SIZE,
                                     (char *)mapped + HEADER_SIZE, PATH_CAP)) return ESP_ERR_INVALID_SIZE;
+#endif
         const size_t path_len = strlen((char *)mapped + HEADER_SIZE) + 1;
         if (mapped[3] == 1 && path_len > 160) {
             mapped[3] = 2;

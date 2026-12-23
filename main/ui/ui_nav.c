@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include "app_registry.h"
 #include "read_pico_pmu.h"
 #include "read_pico_pmu_protocol.h"
@@ -26,7 +27,7 @@
 #include "ui_kit.h"
 #include "settings.h"
 #include "ui_click_feedback.h"
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #include "esp_timer.h"
 #include "setup_state.h"
 static int64_t s_staged_notice_until;
@@ -56,7 +57,7 @@ static bool staged_notice_visible(void) {
 #define UI_STATUS_TIME_PX 28
 #define UI_STATUS_PERCENT_PX 28
 #define UI_STATUS_SIGNATURE_PX 26
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 enum { UI_STATUS_BATTERY_X = UI_LOCK_WIDTH - 78, UI_STATUS_BATTERY_WIDTH = 44,
        UI_STATUS_BATTERY_HEIGHT = 22, UI_STATUS_BATTERY_INSET = 4 };
 #endif
@@ -125,11 +126,60 @@ static int status_number_width(const char *text) {
     return width;
 }
 
-static void status_fit_signature(char *text, int width) {
+enum { OVERRIDE_FIT_SLOTS = 4 };
+static struct {
+    bool valid, reading;
+    int width;
+    uint32_t used;
+    char src[128], fitted[128], face[TTF_FONT_PATH_MAX], chosen[TTF_FONT_PATH_MAX];
+} s_override_fit[OVERRIDE_FIT_SLOTS];
+static uint32_t s_override_fit_clock;
+
+static int status_fit_measure_px(const char *text, const char *sample) {
+    int cached_width = 0;
+    if (s_status_reading && ttf_status_text_width_px(UI_STATUS_SIGNATURE_PX, text, &cached_width))
+        return cached_width;
+    return ui_text_fixed_context_width_px(UI_STATUS_SIGNATURE_PX, text, sample);
+}
+
+static void status_fit_signature(char *text, int width, bool is_override) {
+    if (is_override) {
+        const char *face = ttf_font_path(), *chosen = app_settings_system_font_path();
+        int victim = 0;
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < OVERRIDE_FIT_SLOTS; ++i) {
+            if (s_override_fit[i].valid && s_override_fit[i].reading == s_status_reading &&
+                s_override_fit[i].width == width &&
+                !strcmp(s_override_fit[i].src, text) &&
+                !strcmp(s_override_fit[i].face, face) &&
+                !strcmp(s_override_fit[i].chosen, chosen)) {
+                s_override_fit[i].used = ++s_override_fit_clock;
+                snprintf(text, 128, "%s", s_override_fit[i].fitted);
+                return;
+            }
+            if (!s_override_fit[i].valid) { victim = i; oldest = 0; }
+            else if (oldest && s_override_fit[i].used < oldest) { oldest = s_override_fit[i].used; victim = i; }
+        }
+        snprintf(s_override_fit[victim].src, sizeof(s_override_fit[victim].src), "%s", text);
+        snprintf(s_override_fit[victim].face, sizeof(s_override_fit[victim].face), "%s", face);
+        snprintf(s_override_fit[victim].chosen, sizeof(s_override_fit[victim].chosen), "%s", chosen);
+        s_override_fit[victim].reading = s_status_reading;
+        s_override_fit[victim].width = width;
+        size_t n = strlen(text);
+        while (n && status_fit_measure_px(text, s_override_fit[victim].src) > width) {
+            --n;
+            while (n && ((unsigned char)text[n] & 0xc0) == 0x80) --n;
+            text[n] = 0;
+        }
+        snprintf(s_override_fit[victim].fitted, sizeof(s_override_fit[victim].fitted), "%s", text);
+        s_override_fit[victim].used = ++s_override_fit_clock;
+        s_override_fit[victim].valid = true;
+        return;
+    }
     bool cached = s_status_metrics.ready && !strcmp(text, s_status_metrics.signature);
     size_t n = strlen(text);
     while (n && (cached ? s_status_metrics.widths[n]
-                       : ui_text_fixed_context_width_px(UI_STATUS_SIGNATURE_PX, text, app_settings_status_signature())) > width) {
+                       : status_fit_measure_px(text, app_settings_status_signature())) > width) {
         --n;
         while (n && ((unsigned char)text[n] & 0xc0) == 0x80) --n;
         text[n] = 0;
@@ -147,8 +197,11 @@ static void status_text(uint8_t *fb, int x, int y, int px, const char *text,
 #endif
 
 #if KIIKO_BOARD_METALIO47
+#if !KIIKO_S31_SINGLE_READER
 static const char *const labels[] = {"首页", "书架", "文件管理", "设置"};
-#else
+#endif
+#endif
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 static bool s_back_hint_visible;
 static EpdRect s_old_back;
 void ui_nav_frame_begin(void) {
@@ -172,9 +225,22 @@ bool ui_nav_back_target(uint16_t *x, uint16_t *y) {
 void ui_nav_draw_return_icon(uint8_t *fb, int center_x, int center_y) {
     ui_draw_icon_aa(fb, center_x, center_y, 38, UI_ICON_CORNER_DOWN_LEFT, UI_GRAY_BLACK);
 }
+int ui_nav_key_center_x(int key) {
+#if KIIKO_S31_SINGLE_READER
+    static const int centers[] = {UI_NAV_S31_LEFT_X, UI_NAV_S31_CIRCLE_X, UI_NAV_S31_RIGHT_X};
+    return centers[key];
+#else
+    return UI_LOCK_WIDTH * (2 * key + 1) / 6;
+#endif
+}
 static EpdRect page_key_rect(int key) {
-    const int center = UI_LOCK_WIDTH * (2 * key + 1) / 6;
+    const int center = ui_nav_key_center_x(key);
+#if KIIKO_S31_SINGLE_READER
+    const int width = key == UI_KEY_2 ? 50 : 110;
+    return (EpdRect){center - width / 2, UI_NAV_KEY_CENTER_Y - 25, width, 50};
+#else
     return (EpdRect){center - 56, 1170, 112, 68};
+#endif
 }
 
 int ui_nav_page_key_hit(uint16_t x, uint16_t y) {
@@ -211,15 +277,19 @@ static void draw_page_keys(uint8_t *fb, int page, int pages, uint8_t key_gray, b
     for (int key = UI_KEY_1; key <= UI_KEY_3; ++key) {
         const EpdRect area = page_key_rect(key);
         const int center = area.x + area.width / 2;
+#if KIIKO_S31_SINGLE_READER
+        ui_fill_round_rect_aa(fb, area, area.height / 2, key_gray);
+#else
         ui_fill_round_rect_aa(fb, area, 16, key_gray);
+#endif
         if (key == UI_KEY_2) {
-            ui_nav_draw_return_icon(fb, center, 1191);
+            ui_nav_draw_return_icon(fb, center, UI_NAV_KEY_CENTER_Y);
         } else {
             const bool enabled = ui_nav_page_key_step(key, page, pages) != page;
             const ui_icon_t icon = horizontal
                 ? (key == UI_KEY_1 ? UI_ICON_CHEVRON_LEFT : UI_ICON_CHEVRON_RIGHT)
                 : (key == UI_KEY_1 ? UI_ICON_ARROW_UP : UI_ICON_ARROW_DOWN);
-            ui_draw_icon_aa(fb, center, 1191, 38, icon, enabled ? UI_GRAY_BLACK : UI_GRAY_LIGHT);
+            ui_draw_icon_aa(fb, center, UI_NAV_KEY_CENTER_Y, 38, icon, enabled ? UI_GRAY_BLACK : UI_GRAY_LIGHT);
         }
     }
 }
@@ -234,8 +304,14 @@ void ui_nav_draw_image_keys(uint8_t *fb, int page, int pages) {
 
 static void draw_back_key(uint8_t *fb, uint8_t key) {
     s_back_hint_visible = true;
+#if KIIKO_S31_SINGLE_READER
+    // 下侧圆角位于屏外，屏内只显示顶部圆角。/ The panel edge clips the lower corners.
+    ui_fill_round_rect_aa(fb, (EpdRect){UI_NAV_S31_RIGHT_X - 56, 1170, 112, 68}, 16, key);
+    ui_nav_draw_return_icon(fb, UI_NAV_S31_RIGHT_X, UI_NAV_KEY_CENTER_Y);
+#else
     ui_fill_round_rect_aa(fb, (EpdRect){514, 1170, 112, 68}, 16, key);
     ui_nav_draw_return_icon(fb, 570, 1191);
+#endif
 }
 void ui_nav_draw_back_hint(uint8_t *fb) {
     draw_back_key(fb, paint_bottom_hint_background(fb));
@@ -258,7 +334,7 @@ static unsigned status_radios(void) {
     read_pico_transfer_get_status(&network);
     return (network.wifi_enabled ? 1u : 0u) | (app_settings_ble_turner() ? 2u : 0u);
 }
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 static int status_battery_fill_width(int percent) {
     const int max = UI_STATUS_BATTERY_WIDTH - 2 * UI_STATUS_BATTERY_INSET;
     return percent < 0 ? -1 : (max * (percent <= 100 ? percent : 100) + 99) / 100;
@@ -268,7 +344,7 @@ static int status_battery_fill_width(int percent) {
 static int power_signature(unsigned radios) {
     const pmu_snapshot_t *pmu=read_pico_pmu_get();
     const int percent = pmu_battery_percent(pmu);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     return (percent + 1) * 8 + (pmu_battery_charging(pmu) ? 4 : 0) + (int)radios;
 #else
     const bool show_percent = app_settings_battery_percent();
@@ -281,7 +357,7 @@ EpdRect ui_nav_status_area(void) { return (EpdRect){0,12,UI_LOCK_WIDTH,56}; }
 
 static void status_repaint(uint8_t *fb) {
     // 局刷沿用当前状态栏的浅灰或白底。/ Keep the current gray or white status-bar background.
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     const uint8_t background = ui_read_pixel(fb, 8, 16) * 17;
 #else
     uint8_t background=ui_read_pixel(fb,0,0)==(UI_NAV_BACKGROUND_GRAY>>4)?UI_NAV_BACKGROUND_GRAY:UI_GRAY_WHITE;
@@ -296,7 +372,7 @@ bool ui_nav_refresh_power(uint8_t *fb) {
     return true;
 }
 
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool ui_nav_status_power_changed(const uint8_t *fb) {
     return ui_status_visible(fb) && s_power_signature != power_signature(status_radios());
 }
@@ -311,7 +387,7 @@ void ui_nav_status_regions(EpdRect areas[UI_STATUS_REGION_COUNT]) {
 }
 
 bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     if (s_staged_notice_drawn != staged_notice_visible()) minute_changed = true;
 #endif
     if (!minute_changed) return ui_nav_refresh_power(fb);
@@ -322,7 +398,7 @@ bool ui_nav_refresh_status(uint8_t *fb, bool minute_changed) {
 #endif
 
 void ui_nav_back(uint8_t *fb, int x, int y) {
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     ui_click_feedback_register(fb,(EpdRect){x-10,y+3,64,64},UI_CLICK_BACK_SMALL,UI_ICON_ANIMATE_CIRCLE_CHEVRON_LEFT);
     // 24px原画以48px输出，圆外径约44px，中心与触控区域保持原位。
     // Render the original 24px artwork at 48px for an approximately 44px circle without changing center or hits.
@@ -338,7 +414,7 @@ void ui_nav_wifi_icon(uint8_t *fb, int cx, int cy, int size, uint8_t gray) {
     ui_draw_icon(fb, cx, cy, size, UI_ICON_WIFI, gray);
 }
 
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
 static void icon(uint8_t *fb, int tab, int cx, int y) {
     // 四个底栏图标固定用 Lucide 细线原图，线宽与状态栏一致；y 是图标盒顶边。
     // The four bar icons stay on upstream Lucide line art at the status-bar stroke weight; y is the box top.
@@ -391,6 +467,33 @@ EpdRect ui_nav_draw_settings_midpoint(uint8_t *fb) {
     ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, UI_ICON_NAV_SETTINGS_MIDPOINT, UI_GRAY_BLACK);
     return area;
 }
+
+#if KIIKO_S31_SINGLE_READER
+unsigned ui_nav_draw_touch_selection_rects(uint8_t *fb, int from, int to, EpdRect areas[2]) {
+    if (!areas || from == to || to < 0 || to >= 4) return 0;
+    const int y = nav_tab_center_y();
+    const uint8_t background = ui_read_pixel(fb, UI_LOCK_WIDTH / 2, y) << 4;
+    const int tabs[] = {from, to};
+    unsigned count = 0;
+    for (unsigned i = 0; i < sizeof(tabs) / sizeof(tabs[0]); ++i) {
+        const int tab = tabs[i];
+        if (tab < 0 || tab >= 4) continue;
+        const int x = nav_tab_center_x(tab);
+        const EpdRect area = {x - 25, y - 25, 50, 50};
+        ui_fill_rect_fast(area, background, fb);
+        ui_draw_icon(fb, x, y, UI_NAV_TAB_ICON_PX, ui_nav_tab_icon(tab, tab == to), UI_GRAY_BLACK);
+        areas[count++] = area;
+    }
+    return count;
+}
+
+EpdRect ui_nav_draw_touch_selection(uint8_t *fb, int from, int to) {
+    EpdRect areas[2];
+    const unsigned count = ui_nav_draw_touch_selection_rects(fb, from, to, areas);
+    if (!count) return (EpdRect){0};
+    return count > 1 ? ui_rect_union(areas[0], areas[1]) : areas[0];
+}
+#endif
 
 void ui_nav_draw(uint8_t *fb, int active) {
     (void)active;
@@ -450,26 +553,120 @@ void ui_nav_clock_draw(uint8_t *fb) {
     char clock[12]; clock_text(clock,sizeof(clock));
     ui_text_fixed_vc(fb,36,40,UI_STATUS_TIME_PX,clock,EPD_DRAW_ALIGN_LEFT,false);
 }
-#if !KIIKO_BOARD_METALIO47
-static void draw_status_battery(uint8_t *fb, int cy, int percent, bool charging) {
-    const int width = status_battery_fill_width(percent);
-    const EpdRect outline = {UI_STATUS_BATTERY_X, cy - UI_STATUS_BATTERY_HEIGHT / 2,
-                             UI_STATUS_BATTERY_WIDTH, UI_STATUS_BATTERY_HEIGHT};
-    ui_draw_round_rect(fb, outline, outline.height / 2, width < 0 ? 0x80 : 0x30);
-    if (width > 0) {
-        const int height = outline.height - 2 * UI_STATUS_BATTERY_INSET;
-        const EpdRect fill = {outline.x + UI_STATUS_BATTERY_INSET, cy - height / 2, width, height};
-        ui_fill_round_rect(fb, fill, height / 2, UI_GRAY_BLACK);
+static float battery_sd_rrect(float px, float py, float x0, float y0, float x1, float y1, float r) {
+    const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    const float hx = (x1 - x0) * 0.5f - r, hy = (y1 - y0) * 0.5f - r;
+    const float dx = fabsf(px - cx) - hx, dy = fabsf(py - cy) - hy;
+    const float ox = dx > 0.0f ? dx : 0.0f, oy = dy > 0.0f ? dy : 0.0f;
+    const float inside = fminf(fmaxf(dx, dy), 0.0f);
+    return sqrtf(ox * ox + oy * oy) + inside - r;
+}
+
+static float battery_sd_bolt(float px, float py, float cx, float cy, float h) {
+    static const float pts[6][2] = {
+        { 1.2f, -10.0f}, {-5.8f,  1.0f}, {-0.4f,  1.0f},
+        {-1.8f,  10.0f}, { 5.8f, -1.4f}, { 0.4f, -1.4f},
+    };
+    const float s = h / 20.0f;
+    float min_d = 1e9f;
+    bool inside = false;
+    for (int i = 0; i < 6; ++i) {
+        const int j = (i + 1) % 6;
+        const float ax = cx + pts[i][0] * s, ay = cy + pts[i][1] * s;
+        const float bx = cx + pts[j][0] * s, by = cy + pts[j][1] * s;
+        const float vx = bx - ax, vy = by - ay;
+        const float wx = px - ax, wy = py - ay;
+        float t = (wx * vx + wy * vy) / (vx * vx + vy * vy + 1e-6f);
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+        const float ex = px - (ax + t * vx), ey = py - (ay + t * vy);
+        const float d = sqrtf(ex * ex + ey * ey);
+        if (d < min_d) min_d = d;
+        if ((ay > py) != (by > py)) {
+            const float x_int = ax + (py - ay) * (bx - ax) / (by - ay);
+            if (px < x_int) inside = !inside;
+        }
     }
-    if (charging) {
-        const int x = outline.x + outline.width / 2;
-        ui_draw_icon(fb, x, cy, 20, UI_ICON_ZAP, UI_GRAY_WHITE);
-        ui_draw_icon(fb, x, cy, 14, UI_ICON_ZAP, UI_GRAY_BLACK);
+    return inside ? -min_d : min_d;
+}
+
+static float battery_cov(float d) {
+    const float a = 0.5f - d;
+    return a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+}
+
+static void draw_status_battery(uint8_t *fb, int cy, int percent, bool charging) {
+    // 方案 B（去凸点）：SDF 解析距离场直接输出 16 级灰阶抗锯齿胶囊，充电时右侧外置实心闪电。
+    // Option B (no cap): SDF 4bpp AA capsule; external solid AA bolt keeps charge fill unobstructed.
+    const float body_w = charging ? 36.0f : (float)UI_STATUS_BATTERY_WIDTH;
+    const float body_h = (float)UI_STATUS_BATTERY_HEIGHT;
+    const float x0 = (float)UI_STATUS_BATTERY_X;
+    const float y0 = (float)cy - body_h * 0.5f;
+    const float x1 = x0 + body_w, y1 = y0 + body_h;
+    const float r_out = body_h * 0.5f;
+    const float stroke = 1.75f, inset = 3.4f;
+    const float r_in = (body_h - 2.0f * inset) * 0.5f;
+    const float max_fw = body_w - 2.0f * inset;
+    const int clamped = percent > 100 ? 100 : percent;
+    const float fw = clamped <= 0 ? 0.0f : fmaxf(4.2f, max_fw * (float)clamped / 100.0f);
+    const float right_r = fw > max_fw - 1.5f ? r_in : fminf(r_in, fmaxf(1.8f, fw * 0.32f));
+    const float bolt_cx = x1 + 7.2f;
+
+    const int bg_sample = ui_read_pixel(fb, UI_STATUS_BATTERY_X, cy - UI_STATUS_BATTERY_HEIGHT / 2 - 1);
+    const bool dark = bg_sample < 8;
+    const float fg = dark ? 0.96f : 0.0f;
+    const float stroke_col = percent < 0 ? 0.50f : (dark ? 0.86f : 0.13f);
+
+    const int px_min = UI_STATUS_BATTERY_X - 1;
+    const int px_max = charging ? (int)(x1 + 14.0f) : (int)(x1 + 2.0f);
+    const int py_min = cy - UI_STATUS_BATTERY_HEIGHT / 2 - 1;
+    const int py_max = cy + UI_STATUS_BATTERY_HEIGHT / 2 + 1;
+
+    for (int py = py_min; py <= py_max; ++py) {
+        if (py < 0 || py >= UI_LOCK_HEIGHT) continue;
+        const float cyp = (float)py + 0.5f;
+        for (int px = px_min; px <= px_max; ++px) {
+            if (px < 0 || px >= UI_LOCK_WIDTH) continue;
+            const float cxp = (float)px + 0.5f;
+            const float bg = (float)ui_read_pixel(fb, px, py) / 15.0f;
+            float c = bg;
+
+            const float d_out = battery_sd_rrect(cxp, cyp, x0, y0, x1, y1, r_out);
+            const float d_in = battery_sd_rrect(cxp, cyp, x0 + stroke, y0 + stroke,
+                                                x1 - stroke, y1 - stroke, r_out - stroke);
+            const float a_ring = battery_cov(d_out) * (1.0f - battery_cov(d_in));
+            float total_a = a_ring;
+            c = c * (1.0f - a_ring) + stroke_col * a_ring;
+
+            if (fw > 0.0f) {
+                const float d_cap_in = battery_sd_rrect(cxp, cyp, x0 + inset, y0 + inset,
+                                                        x1 - inset, y1 - inset, r_in);
+                const float d_bar = battery_sd_rrect(cxp, cyp, x0 + inset - r_in, y0 + inset,
+                                                     x0 + inset + fw, y1 - inset, right_r);
+                const float a_fill = battery_cov(fmaxf(d_cap_in, d_bar));
+                if (a_fill > 0.0f) {
+                    c = c * (1.0f - a_fill) + fg * a_fill;
+                    total_a = fmaxf(total_a, a_fill);
+                }
+            }
+            if (charging) {
+                const float a_bolt = battery_cov(battery_sd_bolt(cxp, cyp, bolt_cx, (float)cy, 16.5f));
+                if (a_bolt > 0.0f) {
+                    c = c * (1.0f - a_bolt) + fg * a_bolt;
+                    total_a = fmaxf(total_a, a_bolt);
+                }
+            }
+            if (total_a > 0.0f) {
+                int q = (int)(c * 15.0f + 0.5f);
+                if (q < 0) q = 0;
+                else if (q > 15) q = 15;
+                epd_draw_pixel(px, py, ui_contrast_gray((uint8_t)(q * 17)), fb);
+            }
+        }
     }
 }
-#endif
 
-void ui_nav_status(uint8_t *fb) {
+static void nav_status_draw(uint8_t *fb, const char *center_override) {
     status_prepare_metrics();
     const pmu_snapshot_t *pmu = read_pico_pmu_get();
     char clock[12]; clock_text(clock,sizeof(clock));
@@ -485,7 +682,7 @@ void ui_nav_status(uint8_t *fb) {
     if (gauge_percent >= 0) snprintf(percent, sizeof(percent), "%u%%", (unsigned)gauge_percent);
     // 按实际百分比宽度排列网络图标，留 10 像素间隔；墨色与电池相同。
     // Place the network marks 10 px before the measured percentage, using the battery ink.
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     const int percent_left = 595 - status_number_width(percent);
 #else
     const bool show_percent = app_settings_battery_percent();
@@ -494,7 +691,7 @@ void ui_nav_status(uint8_t *fb) {
     const int network_right = percent_left - 10;
     const int wifi_center = network_right - UI_NAV_NETWORK_ICON_PX / 2;
     const int bluetooth_center = wifi_center - (wifi_visible ? UI_NAV_NETWORK_ICON_PX + 8 : 0);
-    int signature_width = 280;
+    int signature_width = center_override ? 360 : 280;
     const int clock_right = 36 + status_number_width(clock);
     int available = 2 * (UI_LOCK_WIDTH / 2 - clock_right - 12);
     if (available < signature_width) signature_width = available > 0 ? available : 0;
@@ -504,36 +701,32 @@ void ui_nav_status(uint8_t *fb) {
     }
     available = 2 * (group_left - 12 - UI_LOCK_WIDTH / 2);
     if (available < signature_width) signature_width = available > 0 ? available : 0;
-    char signature[96];
-    const char *status = app_settings_status_signature();
-#if KIIKO_PICO_RESCUE_LAYOUT
+    char signature[128];
+    const bool use_override = center_override && center_override[0];
+    const char *status = use_override ? center_override : app_settings_status_signature();
+    bool notice_active = false;
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     s_staged_notice_drawn = staged_notice_visible();
-    if (s_staged_notice_drawn) status = app_setup_english() ? "Progress queued" : "进度暂存，待同步";
+    if (s_staged_notice_drawn) {
+        status = app_setup_english() ? "Progress queued" : "进度暂存，待同步";
+        notice_active = true;
+    }
 #endif
     snprintf(signature, sizeof(signature), "%s", status);
-    status_fit_signature(signature, signature_width);
+    if (s_status_reading) {
+        const char *chosen = app_settings_system_font_path();
+        if (chosen[0] && !ttf_font_path_is_builtin(chosen))
+            ttf_status_prepare_center(chosen, signature, UI_STATUS_SIGNATURE_PX);
+    }
+    status_fit_signature(signature, signature_width, use_override && !notice_active);
     if (signature[0]) status_text(fb, UI_LOCK_WIDTH / 2, status_center_y, UI_STATUS_SIGNATURE_PX,
                                   signature, EPD_DRAW_ALIGN_CENTER);
     if (wifi_visible) ui_nav_wifi_icon(fb, wifi_center, status_center_y, UI_NAV_NETWORK_ICON_PX, UI_GRAY_BLACK);
     if (bluetooth_visible)
         ui_draw_icon(fb, bluetooth_center, status_center_y, UI_NAV_NETWORK_ICON_PX,
                      UI_ICON_BLUETOOTH, UI_GRAY_BLACK);
-#if KIIKO_BOARD_METALIO47
-    EpdRect battery = {606, status_center_y - 11, 40, 22};
-    ui_draw_round_rect(fb, battery, 6, UI_GRAY_BLACK);
-    ui_fill_round_rect(fb, (EpdRect){648, status_center_y - 4, 5, 8}, 2, UI_GRAY_BLACK);
-    bool charging = pmu_battery_charging(pmu);
-    if (gauge_percent >= 0) {
-        int width = (31 * gauge_percent + 50) / 100;
-        if (width > 0) ui_fill_round_rect(fb, (EpdRect){610, status_center_y - 7, width, 14}, 4, UI_GRAY_BLACK);
-    }
-    if (charging) {
-        // 固定黑底与白色闪电描边，0%时也有完整对比，不依赖电量填充宽度。
-        // A fixed black well and white bolt outline retain contrast even at0%, independent of the charge fill.
-        ui_fill_round_rect(fb,(EpdRect){614,status_center_y-10,26,20},3,UI_GRAY_BLACK);
-        ui_draw_icon(fb, 627, status_center_y, 22, UI_ICON_ZAP, UI_GRAY_WHITE);
-
-    }
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
+    draw_status_battery(fb, status_center_y, gauge_percent, pmu_battery_charging(pmu));
     status_text(fb, 595, status_center_y, UI_STATUS_PERCENT_PX, percent, EPD_DRAW_ALIGN_RIGHT);
 #else
     draw_status_battery(fb, status_center_y, gauge_percent, pmu_battery_charging(pmu));
@@ -542,6 +735,11 @@ void ui_nav_status(uint8_t *fb) {
     ui_status_mark_visible(fb);
     s_power_signature=power_signature(radios);
 }
+
+void ui_nav_status(uint8_t *fb) { nav_status_draw(fb, NULL); }
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
+void ui_nav_status_reader(uint8_t *fb, const char *center_override) { nav_status_draw(fb, center_override); }
+#endif
 
 int ui_nav_hit(uint16_t x, uint16_t y) {
     if (x >= UI_LOCK_WIDTH || y < UI_NAV_TOUCH_TOP || y >= UI_LOCK_HEIGHT) return -1;

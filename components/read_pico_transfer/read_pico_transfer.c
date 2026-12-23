@@ -910,8 +910,17 @@ static esp_err_t sync_time_impl(uint32_t *utc_seconds) {
     if (err != ESP_OK) goto time_cleanup;
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     init.nvs_enable = false; // 与原厂S31一致；凭据只由本设备设置区管理。/ Reference S31 RAM-only driver config.
+    // 后台 NTP 对时仅收发单个 UDP 包，复用轻量无 AMPDU 的配置避免申请 64 个 RX 缓冲触发 ESP_ERR_NO_MEM。
+    // Background NTP exchanges one tiny UDP packet; use the AMPDU-free provision profile and retry on transient OOM.
+    transfer_s31_provision_receive_config(&init);
     stage="wifi-init";
-    err = esp_wifi_init(&init); if (err != ESP_OK) goto time_cleanup;
+    for (unsigned attempt = 0;; ++attempt) {
+        err = esp_wifi_init(&init);
+        if (err == ESP_OK) break;
+        if (err != ESP_ERR_NO_MEM || attempt >= 2) goto time_cleanup;
+        (void)esp_wifi_deinit();
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
     wifi_initialized = true;
     err = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                                time_wifi_event, NULL, &wifi_handler);
@@ -1030,8 +1039,16 @@ esp_err_t read_pico_transfer_scan_wifi(read_pico_transfer_network_t out[READ_PIC
     if (err != ESP_OK) goto cleanup;
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     init.nvs_enable = false; // 与原厂S31一致；凭据只由本设备设置区管理。/ Reference S31 RAM-only driver config.
+    // A scan exchanges management frames only. Use the smaller AMPDU-free STA profile.
+    transfer_s31_provision_receive_config(&init);
     stage = "wifi-init";
-    err = esp_wifi_init(&init); if (err != ESP_OK) goto cleanup;
+    for (unsigned attempt = 0;; ++attempt) {
+        err = esp_wifi_init(&init);
+        if (err == ESP_OK) break;
+        if (err != ESP_ERR_NO_MEM || attempt >= 2) goto cleanup;
+        (void)esp_wifi_deinit();
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
     initialized = true;
     stage = "wifi-storage";
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM); if (err != ESP_OK) goto cleanup;
@@ -2305,6 +2322,8 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
              (unsigned)pre_internal, (unsigned)pre_largest,
              (unsigned)pre_dma_free, (unsigned)pre_dma_largest, (int)bulk_rx);
     transfer_s31_bulk_receive_config(&init, bulk_rx);
+    if (cfg->network_only && (pre_internal < min_internal || pre_dma_largest < min_dma_largest))
+        transfer_s31_provision_receive_config(&init);
     if (cfg->cover_lookup) {
         transfer_s31_cover_receive_config(&init);
         ESP_LOGI("transfer", "cover STA profile: RX/TX aggregation disabled");

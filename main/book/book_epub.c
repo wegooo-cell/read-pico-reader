@@ -2089,35 +2089,64 @@ static char *chapter_css(book_epub_t *book, const char *chapter_path,
 
 // 跨文件脚注：正文链接 "文件#片段" 的注释文本在另一个 XHTML 里，解析前先把文本抽出来。
 // 只收 ref/normal 注号；注释页里指回正文的 key/back 链接不算脚注。
-// Cross-file notes: the text behind a "file#fragment" body link lives in another XHTML, so
-// extract it before parsing. Only ref/normal markers qualify; key/back links in the note page
-// (which point back into the body) are not footnotes.
-#define EPUB_NOTE_MAX 12
-#define EPUB_NOTE_FILE_MAX (512u * 1024u)
-#define EPUB_NOTE_TEXT_MAX 2048u
+// 缓存上一份解压后的目标文件，避免同章几十条脚注重复解压同一个 notes.xhtml。
+// 大章分片时，不带文件名的 "#片段" 也回查整章 ZIP 条目（限 EPUB_NOTE_FILE_MAX）。
+// Cross-file notes: extract text behind "file#fragment" links before parsing. Only ref/normal
+// markers qualify; key/back/backlink links are skipped. The last extracted target file is cached
+// across the scan, and chunked chapters also resolve bare "#fragment" against the full chapter.
+#define EPUB_NOTE_MAX 96
+#define EPUB_NOTE_FILE_MAX (1024u * 1024u)
+#define EPUB_NOTE_TEXT_MAX 8192u
 typedef struct {
     char href[192]; ///< 正文原样 href / Verbatim body href
     char* text; ///< 已提取的注释文本 / Extracted note text
     size_t len; ///< 文本字节数 / Text bytes
 } epub_ext_note_t;
 
+static bool epub_attr_contains_ci(token_t t, const char* attr, const char* needle) {
+    char val[64];
+    if (!attribute(t, attr, val, sizeof(val)) || !val[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char* s = val; *s; ++s)
+        if (!strncasecmp(s, needle, nlen)) return true;
+    return false;
+}
+
 static size_t epub_collect_ext_notes(book_epub_t* book, const char* chapter_path,
-                                     const char* html, size_t len,
+                                     const char* html, size_t len, bool is_part,
                                      epub_ext_note_t* notes, size_t max) {
     size_t count = 0;
     const char* p = html;
     const char* end = html + len;
+    int last_index = -1;
+    char* last_page = NULL;
+    size_t last_len = 0;
     while (p < end && count < max) {
         if (*p != '<') { ++p; continue; }
+        if (end - p >= 4 && !memcmp(p, "<!--", 4)) {
+            const char* ce = find_end(p + 4, end, "-->");
+            p = ce ? ce + 3 : end;
+            continue;
+        }
         if (p + 2 >= end || (p[1] != 'a' && p[1] != 'A') ||
-            (p[2] != ' ' && p[2] != '\t' && p[2] != '>' && p[2] != '/')) { ++p; continue; }
-        const char* close = memchr(p + 2, '>', (size_t)(end - p - 2));
-        if (!close) break;
+            (!space(p[2]) && p[2] != '>' && p[2] != '/')) { ++p; continue; }
+        const char* close = p + 2;
+        char quote = 0;
+        while (close < end) {
+            if (quote) { if (*close == quote) quote = 0; }
+            else if (*close == '\'' || *close == '"') quote = *close;
+            else if (*close == '>') break;
+            ++close;
+        }
+        if (close >= end) break;
         token_t t = {.attrs = {p + 2, (size_t)(close - p - 2)}};
         char href[EPUB_PATH_CAP];
-        if (attribute(t, "href", href, sizeof(href))) {
+        if (!epub_attr_contains_ci(t, "epub:type", "backlink") &&
+            !epub_attr_contains_ci(t, "role", "backlink") &&
+            attribute(t, "href", href, sizeof(href))) {
             char* hash = strchr(href, '#');
-            if (hash && hash > href && hash[1] &&
+            bool bare_part_hash = hash == href && is_part;
+            if (hash && (hash > href || bare_part_hash) && hash[1] &&
                 strncmp(hash + 1, "key", 3) && strncmp(hash + 1, "noteref", 7) &&
                 strncmp(hash + 1, "back", 4)) {
                 char target[EPUB_PATH_CAP];
@@ -2126,20 +2155,37 @@ static size_t epub_collect_ext_notes(book_epub_t* book, const char* chapter_path
                 bool duplicate = false;
                 for (size_t k = 0; k < count && !duplicate; ++k)
                     duplicate = !strcmp(notes[k].href, href);
-                bool resolved = file_len > 0 && file_len < sizeof(file) &&
-                                (memcpy(file, href, file_len), file[file_len] = 0,
-                                 resolve_path(chapter_path, file, target));
+                bool resolved = false;
+                if (bare_part_hash) {
+                    size_t cplen = strlen(chapter_path);
+                    if (cplen > 0 && cplen < sizeof(target)) {
+                        memcpy(target, chapter_path, cplen + 1);
+                        resolved = true;
+                    }
+                } else if (file_len > 0 && file_len < sizeof(file)) {
+                    memcpy(file, href, file_len);
+                    file[file_len] = 0;
+                    resolved = resolve_path(chapter_path, file, target);
+                }
                 int index = duplicate || !resolved ? -1 : zip_find(book->zip, target);
                 size_t n = index >= 0 ? zip_entry_size(book->zip, index) : 0;
-                // 同文件注号也要抽文本：本书注6/7 的 href 带本文件名，且整章大于分片阈值；
-                // 旧规则只信跨文件，大章节里的同文件注号就拿不到脚注表条目。
-                // Same-file notes need extraction too: the href names the current file and the
-                // chapter exceeds the part threshold; the cross-file-only rule dropped them.
-                if (!duplicate && n > 0 && n <= EPUB_NOTE_FILE_MAX) {
-                    char* page = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                    if (page && zip_extract(book->zip, index, page, n) == ESP_OK) {
+                if (!duplicate && index >= 0 && n > 0 && n <= EPUB_NOTE_FILE_MAX) {
+                    if (index != last_index) {
+                        free(last_page);
+                        last_page = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                        last_len = 0;
+                        last_index = -1;
+                        if (last_page && zip_extract(book->zip, index, last_page, n) == ESP_OK) {
+                            last_index = index;
+                            last_len = n;
+                        } else {
+                            free(last_page);
+                            last_page = NULL;
+                        }
+                    }
+                    if (last_page && last_len > 0) {
                         size_t text_len = 0;
-                        char* text = html_extract_id_text(page, n, hash + 1, &text_len);
+                        char* text = html_extract_id_text(last_page, last_len, hash + 1, &text_len);
                         if (text && text_len >= 2 && text_len <= EPUB_NOTE_TEXT_MAX) {
                             size_t copy_len = strlen(href);
                             if (copy_len >= sizeof(notes[count].href)) copy_len = sizeof(notes[count].href) - 1;
@@ -2152,12 +2198,12 @@ static size_t epub_collect_ext_notes(book_epub_t* book, const char* chapter_path
                             free(text);
                         }
                     }
-                    free(page);
                 }
             }
         }
         p = close + 1;
     }
+    free(last_page);
     return count;
 }
 
@@ -2176,26 +2222,26 @@ static esp_err_t parse_chapter_html(book_epub_t *book, size_t i, const char *tex
         fonts.ctx = book;
     }
     // 跨文件脚注：先把注释文本抽出来，解析器按原样 href 命中后复制进脚注表。
-    // Cross-file notes: extract the texts first; the parser matches the verbatim href and copies
-    // them into its note table.
-    // Keep the optional note workspace off the main task stack. When PSRAM is
-    // scarce the chapter can still be read without preloaded cross-file notes.
+    // 两张表都放在 PSRAM，避免占用主任务栈；内存紧张时仍可继续读正文。
+    // Cross-file notes: keep both workspaces in PSRAM off the main task stack.
     epub_ext_note_t *ext = psram(EPUB_NOTE_MAX * sizeof(*ext));
+    html_ext_note_t *ext_map = ext ? psram(EPUB_NOTE_MAX * sizeof(*ext_map)) : NULL;
     size_t ext_count = 0;
-    if (ext) {
+    bool is_part = zip_entry_size(book->zip, book->chapters[i].zip_index) > EPUB_PART_THRESHOLD;
+    if (ext && ext_map) {
         memset(ext, 0, EPUB_NOTE_MAX * sizeof(*ext));
         ext_count = epub_collect_ext_notes(book, zip_entry_name(book->zip, book->chapters[i].zip_index),
-                                           text, len, ext, EPUB_NOTE_MAX);
+                                           text, len, is_part, ext, EPUB_NOTE_MAX);
+        for (size_t k = 0; k < ext_count; ++k)
+            ext_map[k] = (html_ext_note_t){ext[k].href, ext[k].text, ext[k].len};
     }
-    html_ext_note_t ext_map[EPUB_NOTE_MAX];
-    for (size_t k = 0; k < ext_count; ++k)
-        ext_map[k] = (html_ext_note_t){ext[k].href, ext[k].text, ext[k].len};
     esp_err_t err = html_to_blocks_with_css_notes(text, len, css, css_len,
                                          fonts.resolve ? &fonts : NULL,
                                          anchor, source_offset,
                                          ext_count ? ext_map : NULL, ext_count,
                                          anchor_offset, out);
     for (size_t k = 0; k < ext_count; ++k) free(ext[k].text);
+    free(ext_map);
     free(ext);
     if (err == ESP_OK) chapter_breaks_prepare(book, i, out);
     return err;

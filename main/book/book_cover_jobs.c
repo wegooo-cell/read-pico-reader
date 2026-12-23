@@ -4,6 +4,9 @@
  */
 #include "book_cover_jobs.h"
 #include "book_cover_auto.h"
+#include "book_epub.h"
+#include "book_fb2.h"
+#include "book_mobi.h"
 #include "book_title.h"
 #include "book_source.h"
 #include "ui_image_dither.h"
@@ -145,7 +148,20 @@ static void prepare(cover_job_slot_t *job,unsigned generation,bool probe_only) {
     job->result.size=st.st_size;job->result.modified=st.st_mtime;
     if((q->metadata_only||q->with_chapters)&&!job->result.metadata){
         job->result.chapters=st.st_size>=0&&(uint64_t)st.st_size<=UINT32_MAX?book_cached_chapter_count(q->path,(uint32_t)st.st_size,(int64_t)st.st_mtime):0;
-        job->result.metadata=true;if(q->metadata_only)goto ready;
+        if(q->metadata_only){
+            const char *ext=strrchr(q->path,'.');
+            if(ext&&!q->author[0]){
+                char title[256]={0},author[sizeof(job->result.author)]={0};
+                esp_err_t merr=ESP_ERR_NOT_FOUND;
+                if(!strcasecmp(ext,".epub")) merr=book_epub_metadata(q->path,title,sizeof(title),author,sizeof(author));
+                else if(!strcasecmp(ext,".fb2")) merr=book_fb2_metadata(q->path,title,sizeof(title),author,sizeof(author));
+                else if(!strcasecmp(ext,".mobi")||!strcasecmp(ext,".azw3")) merr=book_mobi_metadata(q->path,title,sizeof(title),author,sizeof(author));
+                if(merr==ESP_OK&&author[0])
+                    snprintf(job->result.author,sizeof(job->result.author),"%s",author);
+            }
+            job->result.metadata=true;goto ready;
+        }
+        job->result.metadata=true;
     }
     if((!native_cache||q->disk_only)&&!cached&&!job->automatic&&q->fast&&
        (!q->natural||book_cover_list_cache_dimensions(q->path,q->title,q->author,&sw,&sh))){
@@ -271,6 +287,7 @@ ready:
         free(job->result.pixels);
         job->result.pixels = NULL;
         job->result.metadata = false;
+        job->result.author[0] = 0;
         return;
     }
     const char *ext = strrchr(q->path, '.');
@@ -332,7 +349,7 @@ static void worker(void *unused) {
             s_jobs[slot].result = job.result;
             if (job.result.pixels) s_jobs[slot].state = job.state == AUTO ? AUTO : READY;
             else if (job.state == NO_ARTWORK || job.state == COLD) s_jobs[slot].state = job.state;
-            else s_jobs[slot].state = job.result.metadata ? READY : FAILED;
+            else s_jobs[slot].state = (job.request.metadata_only && job.result.metadata) ? READY : FAILED;
             job.result.pixels=NULL;
         }
         portEXIT_CRITICAL(&s_lock);

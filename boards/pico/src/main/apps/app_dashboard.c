@@ -45,6 +45,9 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_http_client.h"
+#if KIIKO_S31_SINGLE_READER
+#include "esp_log.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "kiiko_board_config.h"
@@ -75,7 +78,7 @@ void app_home_weather_poll(int64_t now, const app_desc_t *current, bool allow_st
     const app_home_widget_mode_t mode = preview || city_picker ? s_widget_draft : app_settings_home_widget_mode();
     const bool active = city_picker || home_widget_has(mode, HOME_ELEMENT_WEATHER);
     if (!active && !app_home_weather_busy()) return;
-    const bool start = allow_start && (preview || current == &app_dashboard);
+    const bool start = allow_start && (preview || (city_picker && !ui_keyboard_visible()) || current == &app_dashboard);
     if (home_weather_tick(now, active, start, false)) s_weather_dirty = true;
 }
 
@@ -175,7 +178,8 @@ static void restore_cover_cache(void) {
         for (int j = 0; j < HOME_BOOK_LIMIT; ++j) {
             home_cover_cache_t *cached = &s_cover_cache[j];
             if (used[j] || !cached->pixels || strcmp(book->path, cached->path) ||
-                strcmp(book->title, cached->title) || strcmp(book->author, cached->author) ||
+                (cached->generated &&
+                 (strcmp(book->title, cached->title) || strcmp(book->author, cached->author))) ||
                 st.st_size != cached->size || st.st_mtime != cached->modified) continue;
             match[i] = j;
             used[j] = true;
@@ -183,6 +187,7 @@ static void restore_cover_cache(void) {
         }
     }
     for (int j = 0; j < HOME_BOOK_LIMIT; ++j) if (!used[j]) {
+        if (s_cover_cache[j].pixels) ++s_home_art_revision;
         free(s_cover_cache[j].pixels);
         memset(&s_cover_cache[j], 0, sizeof(s_cover_cache[j]));
     }
@@ -288,7 +293,11 @@ void app_home_prepare_shelf_return(void) {
     // Briefly collect worker-ready art for the first composed frame. Slow or missing art gets a title cover.
     const int64_t deadline = esp_timer_get_time() + HOME_COVER_WAIT_MS * 1000;
     do {
+#if KIIKO_S31_SINGLE_READER
+        s_cover_changed |= collect_covers(show_hero, true);
+#else
         collect_covers(show_hero, true);
+#endif
         if (!covers_pending(show_hero)) break;
         vTaskDelay(1);
     } while (esp_timer_get_time() < deadline);
@@ -415,11 +424,22 @@ static bool reload_books(void) {
         }
     }
     s_refresh_pending = !complete;
+#if KIIKO_S31_SINGLE_READER
+    const unsigned previous_count = s_book_count;
+#endif
     s_book_count = 0;
     while (s_book_count < HOME_BOOK_LIMIT && s_incoming[s_book_count].path[0])
         identify_book(&s_incoming[s_book_count++]);
-    memcpy(s_books, s_incoming, sizeof(s_books));
+#if KIIKO_S31_SINGLE_READER
+    bool art_changed = s_book_count != previous_count;
+    for (unsigned i = 0; !art_changed && i < s_book_count; ++i)
+        art_changed = strcmp(s_books[i].path, s_incoming[i].path) ||
+            strcmp(s_books[i].title, s_incoming[i].title) || strcmp(s_books[i].author, s_incoming[i].author);
+    if (art_changed) ++s_home_art_revision;
+#else
     ++s_home_art_revision;
+#endif
+    memcpy(s_books, s_incoming, sizeof(s_books));
     restore_cover_cache();
     book_cover_jobs_cancel(s_cover_generation);
     s_cover_generation = book_cover_jobs_begin();
@@ -546,7 +566,11 @@ static float mini_face_distance(float u, float v) {
 
 static void draw_mini(uint8_t *fb, EpdRect recent, EpdRect covers,
                       const home_book_t *book, const home_mini_t *slot) {
+#if KIIKO_S31_SINGLE_READER
+    const bool ready = cover_ready(book) && !covers_pending(false);
+#else
     const bool ready = cover_ready(book);
+#endif
     const unsigned w = book->cover_width, h = book->cover_height;
     const book_crop_t crop = ready ? book_cover_crop(w, h, HOME_MINI_WIDTH, HOME_MINI_HEIGHT) : (book_crop_t){0};
     const bool preserve = ready && !book->cover_generated && app_settings_night_mode() &&
@@ -773,7 +797,12 @@ static ui_root_raw_art_t home_art(void) {
     const uint32_t style = (unsigned)app_settings_home_widget_mode() |
         ((unsigned)app_settings_home_compact_clock() << 8) |
         ((unsigned)app_settings_home_widget_background() << 16) |
-        ((unsigned)app_settings_home_dot_weather() << 17) | ((unsigned)s_refresh_pending << 18) | ((unsigned)app_settings_night_mode() << 19);
+        ((unsigned)app_settings_home_dot_weather() << 17) | ((unsigned)s_refresh_pending << 18) |
+        ((unsigned)app_settings_night_mode() << 19)
+#if KIIKO_S31_SINGLE_READER
+        | ((unsigned)covers_pending(false) << 20)
+#endif
+        ;
     return (ui_root_raw_art_t){
         .id = UI_ROOT_RAW_HOME_ART, .area = {0,80,UI_LOCK_WIDTH,HOME_RECENT_BOTTOM-80},
         .steps = 3 + (s_book_count > 1 ? s_book_count : 0),
@@ -805,6 +834,19 @@ static void render(app_ctx_t *ctx, uint8_t *fb) {
     ui_nav_draw(fb, 0);
 }
 
+#if KIIKO_S31_SINGLE_READER
+enum { HOME_WIDGET_CLEAN_EVERY = 4 };
+static unsigned s_widget_scans[2], s_preview_scans;
+
+static enum EpdDrawError present_home_widget(EpdiyHighlevelState *hl, EpdRect dirty, EpdRect card,
+                                            unsigned *scans) {
+    const bool clean = *scans + 1 >= HOME_WIDGET_CLEAN_EVERY;
+    const enum EpdDrawError result = update_display_home_widget_surface(hl, clean ? card : dirty, clean);
+    if (result == EPD_DRAW_SUCCESS) *scans = clean ? 0 : *scans + 1;
+    return result;
+}
+#endif
+
 static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
     const app_home_widget_mode_t mode = app_settings_home_widget_mode();
     const EpdRect widget = home_widget_region(mode);
@@ -813,12 +855,20 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
     const bool dot_weather = app_settings_home_dot_weather() && mode != APP_HOME_WIDGET_WEATHER_WIDE;
     if (redraw == APP_REDRAW_PAGE && display_main_root_switch_active()) {
         const EpdRect artwork = s_book_count ? ui_rect_union(widget, home_recent_rect()) : widget;
+#if KIIKO_S31_SINGLE_READER
+        const int top = artwork.y & ~1;
+        const int bottom = (artwork.y + artwork.height + 1) & ~1;
+        const EpdRect band = {0, top, UI_LOCK_WIDTH, bottom - top};
+        display_main_transition_gray_bands(&band, 1);
+#else
         display_main_transition_gray_bands(&artwork, 1);
+#endif
     }
     if (s_dot_clock_pending) {
         s_dot_clock_pending = false;
         if (redraw == APP_REDRAW_AREA && dot_clock && !ctx->request_app) {
-            const EpdRect card = home_widget_clock_card(mode, s_widget_elements[mode][1] == HOME_ELEMENT_CLOCK, dot_weather);
+            const int slot = s_widget_elements[mode][1] == HOME_ELEMENT_CLOCK;
+            const EpdRect card = home_widget_clock_card(mode, slot, dot_weather);
             const EpdRect dirty = draw_home_dot_clock_points(ctx->fb, card, s_dot_clock_next_minute,
                                                             s_widget_clock_minute, false);
             enum EpdDrawError result = EPD_DRAW_SUCCESS;
@@ -826,7 +876,11 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
                 // 点阵只改写变色的圆点，保持组件底色及相同笔画。
                 // Update only dots that change color, holding the panel and unchanged strokes.
                 display_main_transition_cancel();
+#if KIIKO_S31_SINGLE_READER
+                result = present_home_widget(ctx->hl, dirty, card, &s_widget_scans[slot]);
+#else
                 result = update_display_ui_surface(ctx->hl, dirty);
+#endif
                 guard_draw_result(ctx->hl, result);
             }
             if (result == EPD_DRAW_SUCCESS) s_widget_clock_minute = s_dot_clock_next_minute;
@@ -841,15 +895,28 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
             const home_clock_style_t clock = app_settings_home_compact_clock();
             EpdRect areas[2];
             unsigned count = 0;
+#if KIIKO_S31_SINGLE_READER
+            unsigned slots[2];
+#endif
             for (int slot = 0; slot < 2; ++slot) {
                 if (!(dirty_slots & (1u << slot))) continue;
                 const EpdRect card = home_widget_card(mode, slot);
                 ui_fill_rect_fast(card, UI_GRAY_WHITE, ctx->fb);
                 draw_home_elements(ctx->fb, mode, background, clock, dot_weather,
                                    s_widget_clock_minute, false, 1u << slot);
+#if KIIKO_S31_SINGLE_READER
+                slots[count] = slot;
+#endif
                 areas[count++] = card;
             }
+#if KIIKO_S31_SINGLE_READER
+            enum EpdDrawError result = EPD_DRAW_SUCCESS;
+            for (unsigned i = 0; i < count && result == EPD_DRAW_SUCCESS; ++i)
+                result = present_home_widget(ctx->hl, areas[i], areas[i], &s_widget_scans[slots[i]]);
+            guard_draw_result(ctx->hl, result);
+#else
             guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, areas, count, false));
+#endif
             return true;
         }
     }
@@ -865,10 +932,15 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
             const EpdRect recent = home_recent_rect();
             const EpdRect covers = home_recent_covers_rect(recent);
             draw_recent(ctx->fb, recent);
+#if KIIKO_S31_SINGLE_READER
+            // Overlapping covers are already composited; emit their exact differences together.
+            areas[count++] = covers;
+#else
             for (unsigned i = 1; i < s_book_count; ++i) {
                 if (s_cover_refresh_mask & (1u << i))
                     areas[count++] = home_mini_bounds(covers, i, false);
             }
+#endif
         }
         s_cover_refresh_mask = 0;
         guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, areas, count, false));
@@ -890,7 +962,12 @@ static bool present(app_ctx_t *ctx, app_redraw_t redraw) {
         guard_draw_result(ctx->hl, result);
         return true;
     }
-    if (redraw == APP_REDRAW_FULL) s_force_full_once = false;
+    if (redraw == APP_REDRAW_FULL) {
+        s_force_full_once = false;
+#if KIIKO_S31_SINGLE_READER
+        memset(s_widget_scans, 0, sizeof(s_widget_scans));
+#endif
+    }
     return false;
 }
 
@@ -911,6 +988,11 @@ static void on_enter(app_ctx_t *ctx) {
     // 同一张卡且历史没变时，复用上次已排序的记录和封面。
     // Reuse ordered history and covers while the mounted media and revisions still match.
     if (cover_changed || !home_history_current()) (void)reload_books();
+#if KIIKO_S31_SINGLE_READER
+    app_home_prepare_shelf_return();
+    if (!covers_pending(false)) s_cover_changed &= 1u;
+    if (s_books[0].cover) s_cover_changed &= ~1u;
+#endif
     s_retry_at_ms = ctx->now_ms + 500;
 }
 
@@ -968,14 +1050,30 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         }
     }
     const bool show_hero = home_widget_has(mode, HOME_ELEMENT_COVER);
+#if KIIKO_S31_SINGLE_READER
+    const bool recent_waiting = covers_pending(false);
+#endif
     const unsigned loaded = collect_covers(show_hero, false);
     if (loaded && !s_cover_changed) s_cover_paint_at = ctx->now_ms + HOME_COVER_WAIT_MS;
     s_cover_changed |= loaded;
+#if KIIKO_S31_SINGLE_READER
+    unsigned ready = s_cover_changed & 1u;
+    if (!covers_pending(false)) {
+        ready |= s_cover_changed & ~1u;
+        if (recent_waiting && s_book_count > 1) ready |= 1u << 1;
+    }
+    if (ready) {
+        s_cover_refresh_mask = ready;
+        s_cover_changed &= ~ready;
+        return APP_REDRAW_AREA;
+    }
+#else
     if (s_cover_changed && (!covers_pending(show_hero) || ctx->now_ms >= s_cover_paint_at)) {
         s_cover_refresh_mask = s_cover_changed;
         s_cover_changed = 0;
         return APP_REDRAW_AREA;
     }
+#endif
     return APP_REDRAW_NONE;
 }
 
@@ -1040,6 +1138,7 @@ static void home_city_open(void) {
     s_widget_notice = NULL;
     ui_text_edit_init(&s_city_input, s_city_query, sizeof(s_city_query));
     ui_keyboard_begin(&s_city_input, false);
+    ui_keyboard_allow_raw_done(true);
 }
 
 static void home_city_close(void) {
@@ -1109,7 +1208,7 @@ static app_redraw_t home_city_choose(app_ctx_t *ctx, const app_weather_location_
 }
 
 static app_redraw_t home_city_submit(app_ctx_t *ctx) {
-    if (ui_keyboard_pending()) {
+    if (ui_keyboard_pending() && !ui_keyboard_commit_raw()) {
         s_widget_notice = "请先选择候选字";
         return APP_REDRAW_PAGE;
     }
@@ -1129,6 +1228,7 @@ static app_redraw_t home_city_submit(app_ctx_t *ctx) {
     memcpy(s_city_submitted, pending.city, sizeof(s_city_submitted));
     ui_text_edit_init(&s_city_input, s_city_query, sizeof(s_city_query));
     ui_keyboard_begin(&s_city_input, false);
+    ui_keyboard_allow_raw_done(true);
 
     const bool found = home_city_lookup(s_city_query, &s_city_matches);
     if (found && s_city_matches.exact_count == 1)
@@ -1219,14 +1319,30 @@ static bool widget_settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
     if (redraw == APP_REDRAW_FULL || s_widget_refresh == WIDGET_REFRESH_PAGE) {
         display_main_transition_cancel();
         status = update_display_full(ctx->hl);
+#if KIIKO_S31_SINGLE_READER
+        if (status == EPD_DRAW_SUCCESS) s_preview_scans = 0;
+#endif
     } else if (s_widget_menu == HOME_WIDGET_CITIES && ui_keyboard_visible() != s_city_keyboard_presented) {
         const EpdRect area = {0, 189, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - 189};
         status = update_display_main_turn(ctx->hl, area, ui_keyboard_visible() ? E0470_TURN_BTT : E0470_TURN_TTB);
     } else if (s_widget_refresh == WIDGET_REFRESH_CONTENT) {
         const EpdRect controls_and_preview = {0, 152, UI_LOCK_WIDTH, 869};
+#if KIIKO_S31_SINGLE_READER
+        status = update_display_home_widget_surface(ctx->hl, controls_and_preview, false);
+        if (status == EPD_DRAW_SUCCESS && ++s_preview_scans >= HOME_WIDGET_CLEAN_EVERY) {
+            status = update_display_home_widget_surface(ctx->hl, home_widget_preview_card(), true);
+            if (status == EPD_DRAW_SUCCESS) s_preview_scans = 0;
+        }
+#else
         status = update_display_ui_surface(ctx->hl, controls_and_preview);
+#endif
     } else if (s_widget_refresh == WIDGET_REFRESH_DOTS || s_widget_menu == HOME_WIDGET_LAYOUT) {
+#if KIIKO_S31_SINGLE_READER
+        const EpdRect preview = home_widget_preview_card();
+        status = present_home_widget(ctx->hl, preview, preview, &s_preview_scans);
+#else
         status = update_display_ui_surface(ctx->hl, home_widget_preview_card());
+#endif
     } else {
         status = update_display_ui_surface(ctx->hl, (EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT});
     }
@@ -1241,6 +1357,7 @@ static app_redraw_t widget_settings_back(app_ctx_t *ctx, int key) {
     s_widget_notice = NULL;
     if (s_widget_menu == HOME_WIDGET_CITIES && ui_keyboard_visible()) {
         ui_keyboard_begin(&s_city_input, false);
+        ui_keyboard_allow_raw_done(true);
         return APP_REDRAW_PAGE;
     }
     if (s_widget_menu == HOME_WIDGET_CITIES && s_city_return_menu == HOME_WIDGET_LAYOUT) {

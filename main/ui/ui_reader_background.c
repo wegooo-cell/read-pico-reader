@@ -17,7 +17,7 @@ static unsigned s_width, s_height;
 static char s_path[288];
 static off_t s_size;
 static time_t s_mtime;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 static EpdRect s_frame;
 
 static bool reader_frame_rail(const uint8_t *gray, int width, int height, int x, uint8_t ink) {
@@ -97,7 +97,7 @@ bool ui_reader_background_frame(const char *path, EpdRect *frame) {
 
 void ui_reader_background_release(void) {
     free(s_gray); s_gray = NULL; s_path[0] = 0; s_width = s_height = 0;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     s_frame = (EpdRect){0};
 #endif
 }
@@ -137,7 +137,7 @@ bool ui_reader_background_prepare(const char *path) {
     const bool decoded = xth ? book_image_file_xth_grayscale(path, w, h, s_gray)
                   : book_image_file_grayscale(path, png, w, h, s_gray);
     if (!decoded) { ui_reader_background_release(); return false; }
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     s_frame = reader_frame_detect(s_gray, (int)w, (int)h);
 #endif
     for (size_t i = 0; i < pixels; i += 2) {
@@ -164,7 +164,7 @@ static uint8_t read_pixel(const uint8_t *fb, int x, int y) {
     return epd_get_pixel(px, py, epd_width(), epd_height(), fb);
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 static bool background_area_fits(EpdRect area) {
     return s_gray && s_width == (unsigned)epd_rotated_display_width() &&
         s_height == (unsigned)epd_rotated_display_height() && area.x >= 0 && area.y >= 0 &&
@@ -208,6 +208,105 @@ static void background_blend_pico(uint8_t *fb, EpdRect area) {
     }
 }
 
+static unsigned background_sample_fit_gray(int sx, int sy0, int sy1) {
+    const size_t p0 = (size_t)sy0 * s_width + (unsigned)sx;
+    const uint8_t b0 = s_gray[p0 >> 1];
+    unsigned g = (p0 & 1) ? (b0 & 15) : (b0 >> 4);
+    for (int sy = sy0 + 1; sy < sy1; ++sy) {
+        // When multiple source rows collapse into one destination row, keep the darker tone so thin 1px borders never vanish.
+        const size_t p = (size_t)sy * s_width + (unsigned)sx;
+        const uint8_t b = s_gray[p >> 1];
+        const unsigned gn = (p & 1) ? (b & 15) : (b >> 4);
+        if (gn < g) g = gn;
+    }
+    return g;
+}
+
+static void background_blend_pico_fit(uint8_t *fb, EpdRect area, int fit_top) {
+    if (fit_top <= 0) {
+        background_blend_pico(fb, area);
+        return;
+    }
+    if (fit_top >= (int)s_height) return;
+    const int dst_h = (int)s_height - fit_top;
+    int dx, dy;
+    int first = background_fb_steps(area, &dx, &dy);
+    for (int y = 0; y < area.height; ++y, first += dy) {
+        const int dy_screen = area.y + y;
+        if (dy_screen < fit_top) continue;
+        const int rel = dy_screen - fit_top;
+        int sy0 = (int)((int64_t)rel * s_height / dst_h);
+        int sy1 = (int)((int64_t)(rel + 1) * s_height / dst_h);
+        if (sy0 >= (int)s_height) sy0 = (int)s_height - 1;
+        if (sy1 > (int)s_height) sy1 = (int)s_height;
+        int target = first;
+        for (int x = 0; x < area.width; ++x, target += dx) {
+            const unsigned gray = background_sample_fit_gray(area.x + x, sy0, sy1);
+            if (gray == 15) continue;
+            uint8_t *out = fb + (target >> 1);
+            const unsigned shift = (target & 1) * 4;
+            const unsigned ink = (*out >> shift) & 15;
+            if (!ink) continue;
+            const unsigned blend = ink == 15 ? gray : (gray * ink + 7) / 15;
+            *out = (*out & ~(15u << shift)) | (blend << shift);
+        }
+    }
+}
+
+void ui_reader_background_paint_fit(uint8_t *fb, EpdRect area, int fit_top) {
+    if (!s_gray || !fb || area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0 ||
+        area.x + area.width > epd_rotated_display_width() || area.y + area.height > epd_rotated_display_height()) return;
+    if (s_width != (unsigned)epd_rotated_display_width() ||
+        s_height != (unsigned)epd_rotated_display_height()) return;
+    background_blend_pico_fit(fb, area, fit_top);
+}
+
+bool ui_reader_background_changes_on_white(const uint8_t *front, const uint8_t *back, EpdRect area) {
+    if (!front || !back || !background_area_fits(area)) return false;
+    int dx, dy;
+    int first = background_fb_steps(area, &dx, &dy);
+    for (int y = 0; y < area.height; ++y, first += dy) {
+        size_t source = (size_t)(area.y + y) * s_width + area.x;
+        int target = first;
+        for (int x = 0; x < area.width; ++x, ++source, target += dx) {
+            const uint8_t pair = s_gray[source >> 1];
+            if (pair == 0xff && !(source & 1) && x + 1 < area.width) {
+                ++source; target += dx; ++x;
+                continue;
+            }
+            const unsigned gray = source & 1 ? pair & 15 : pair >> 4;
+            if (gray != 15 && ((front[target >> 1] ^ back[target >> 1]) & (15u << ((target & 1) * 4))))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool ui_reader_background_changes_on_white_fit(const uint8_t *front, const uint8_t *back, EpdRect area, int fit_top) {
+    if (!front || !back || !background_area_fits(area)) return false;
+    if (fit_top <= 0) return ui_reader_background_changes_on_white(front, back, area);
+    if (fit_top >= (int)s_height) return true;
+    const int dst_h = (int)s_height - fit_top;
+    int dx, dy;
+    int first = background_fb_steps(area, &dx, &dy);
+    for (int y = 0; y < area.height; ++y, first += dy) {
+        const int dy_screen = area.y + y;
+        if (dy_screen < fit_top) continue;
+        const int rel = dy_screen - fit_top;
+        int sy0 = (int)((int64_t)rel * s_height / dst_h);
+        int sy1 = (int)((int64_t)(rel + 1) * s_height / dst_h);
+        if (sy0 >= (int)s_height) sy0 = (int)s_height - 1;
+        if (sy1 > (int)s_height) sy1 = (int)s_height;
+        int target = first;
+        for (int x = 0; x < area.width; ++x, target += dx) {
+            const unsigned gray = background_sample_fit_gray(area.x + x, sy0, sy1);
+            if (gray != 15 && ((front[target >> 1] ^ back[target >> 1]) & (15u << ((target & 1) * 4))))
+                return false;
+        }
+    }
+    return true;
+}
+
 #endif
 
 void ui_reader_background_paint(uint8_t *fb, EpdRect area, bool blend) {
@@ -215,7 +314,7 @@ void ui_reader_background_paint(uint8_t *fb, EpdRect area, bool blend) {
         area.x + area.width > epd_rotated_display_width() || area.y + area.height > epd_rotated_display_height()) return;
     if (blend && (s_width != (unsigned)epd_rotated_display_width() ||
                   s_height != (unsigned)epd_rotated_display_height())) return;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     if (blend) {
         background_blend_pico(fb, area);
         return;

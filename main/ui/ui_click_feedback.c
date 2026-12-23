@@ -16,7 +16,7 @@
 #include "esp_heap_caps.h"
 #include "settings.h"
 #include "ui_nav_layout.h"
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 #include "ui_nav.h"
 #endif
 typedef struct { EpdRect area; ui_click_kind_t kind; ui_icon_t icon; } click_control_t;
@@ -112,7 +112,7 @@ bool ui_click_feedback_cancel_at(int x, int y) {
 bool ui_click_feedback_press(uint8_t *fb, int x, int y, EpdRect *area) {
     if (s_pixels || ui_click_feedback_nav_pending()) return false;
     for (unsigned i = 0; i < s_count; ++i) {
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
         // PICO 底栏由主循环接管，只向专用点按反馈注册图标。
         // Pico routes footer contacts through the main loop and registers these icons for dedicated feedback only.
         if (s_controls[i].kind == UI_CLICK_NAV) continue;
@@ -177,7 +177,7 @@ bool ui_click_feedback_nav_finish(uint8_t *fb,EpdRect *area) {
 static void nav_pose(uint8_t *fb) {
     EpdRect r=s_active.area;
     int cx=r.x+r.width/2,cy=r.y+r.height/2;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     epd_fill_rect((EpdRect){cx-25,cy-23,50,50},s_pixels[0],fb);
     ui_draw_icon(fb,cx,cy+(s_nav.accent?1:2),s_nav.accent?48:50,s_active.icon,UI_GRAY_BLACK);
 #else
@@ -202,7 +202,7 @@ bool ui_click_feedback_nav_tick(uint8_t *fb,int64_t now_ms,EpdRect *area) {
         // 书架正等待封面时新帧尚未注册底栏；按稳定公共布局反馈，不能等待目标页出现。
         // While shelf covers load, the new frame may lack registrations; use the stable common footer immediately.
         int center=(s_nav.tab*2+1)*UI_LOCK_WIDTH/8;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         static const ui_icon_t tabs[]={UI_ICON_HOUSE,UI_ICON_LIBRARY_BIG,UI_ICON_FOLDER_OPEN,UI_ICON_SLIDERS_HORIZONTAL};
         s_active=control?*control:(click_control_t){(EpdRect){center-30,UI_NAV_TOP+15,60,60},UI_CLICK_NAV,tabs[s_nav.tab]};
 #else

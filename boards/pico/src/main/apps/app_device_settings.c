@@ -44,6 +44,7 @@
 #include "setup_state.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include "esp_heap_caps.h"
 #include <string.h>
 #include <strings.h>
@@ -52,6 +53,9 @@
 #include <time.h>
 
 #include "app.h"
+#if KIIKO_S31_SINGLE_READER
+#include "ui_boot_progress.h"
+#endif
 #include "app_content_open.h"
 #include "app_registry.h"
 #include "app_transfer_mode.h"
@@ -78,7 +82,13 @@
 #include "../ui/ui_root_raw.h"
 #include "ui_text_input.h"
 #include "ui_keyboard.h"
+#include "ui_s31_touch_feedback.h"
+#if KIIKO_BOARD_METALIO47
+#include "metalio_hw.h"
+#include "sleep.h"
+#else
 #include "read_pico_buzzer.h"
+#endif
 #include "ui_nav.h"
 #include "ui_menu.h"
 #include "ui_wallpaper.h"
@@ -104,9 +114,12 @@
 #include "display_main_waveform.h"
 #include "e0470_epaper_waveform.h"
 #include "pmu_selftest.h"
+#if !KIIKO_BOARD_METALIO47
 #include "soc/rtc_cntl_reg.h"
+#endif
 
 static void fit_value(char *value, int width);
+static void settings_fit_text(char *value, int px, int width);
 #define PICO_SETTINGS_TEXT(zh, en) (app_setup_english() ? (en) : (zh))
 static void settings_menu_line(uint8_t *fb, int left, int cy, const char *label,
                                const char *value, bool arrow);
@@ -128,7 +141,8 @@ typedef enum { SETTINGS_MAIN, SETTINGS_TIME = 2,
                SETTINGS_BLUETOOTH, SETTINGS_BLE_SCAN, SETTINGS_DEVICE_SYNC,
                SETTINGS_LOCK_PIN, SETTINGS_PIN_ENTRY, SETTINGS_TEXT_EDIT, SETTINGS_LANGUAGE,
                SETTINGS_DC_BALANCE, SETTINGS_STORAGE_REPAIR, SETTINGS_SYSTEM_REPAIR,
-               SETTINGS_PIN_GRACE, SETTINGS_NAV_STYLE, SETTINGS_NIGHT_THEME, SETTINGS_NIGHT_TIME } settings_page_t;
+               SETTINGS_PIN_GRACE, SETTINGS_NAV_STYLE,
+               SETTINGS_FRONTLIGHT, SETTINGS_KEYS } settings_page_t;
 static settings_page_t s_page;
 static bool s_shelf_style_requested,s_shelf_style_from_manage;
 void app_device_settings_request_shelf_style(void){s_shelf_style_requested=true;}
@@ -164,10 +178,91 @@ static int settings_group_hit(const ui_gesture_event_t *ev, int top, int count, 
     return (ev->y - top) / height == row ? row : -1;
 }
 
+static float settings_sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    const float pax = px - ax, pay = py - ay;
+    const float bax = bx - ax, bay = by - ay;
+    const float denom = bax * bax + bay * bay;
+    float h = denom > 0.0f ? (pax * bax + pay * bay) / denom : 0.0f;
+    if (h < 0.0f) h = 0.0f;
+    else if (h > 1.0f) h = 1.0f;
+    const float dx = pax - bax * h, dy = pay - bay * h;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static void settings_draw_badge_glyph(uint8_t *fb, int cx, int cy, float radius, uint8_t circle_ink, bool check_icon) {
+    if (!fb) return;
+    const int pad = (int)ceilf(radius) + 1;
+    const uint8_t fg = ui_contrast_gray(circle_ink);
+    const uint8_t white = UI_GRAY_WHITE;
+    const float s = radius / 13.0f;
+    for (int dy = -pad; dy <= pad; ++dy) {
+        for (int dx = -pad; dx <= pad; ++dx) {
+            const float fx = (float)dx, fy = (float)dy;
+            const float d_circle = sqrtf(fx * fx + fy * fy) - radius;
+            float cov_circle = 0.5f - d_circle;
+            if (cov_circle <= 0.0f) continue;
+            if (cov_circle > 1.0f) cov_circle = 1.0f;
+            float d_glyph;
+            if (check_icon) {
+                const float d1 = settings_sd_segment(fx, fy, -5.6f * s, 0.2f * s, -1.6f * s, 4.3f * s);
+                const float d2 = settings_sd_segment(fx, fy, -1.6f * s, 4.3f * s, 6.0f * s, -4.1f * s);
+                d_glyph = (d1 < d2 ? d1 : d2) - 1.35f * s;
+            } else {
+                const float d_stem = settings_sd_segment(fx, fy, 0.0f, -1.2f * s, 0.0f, 5.2f * s) - 1.3f * s;
+                const float d_dot = sqrtf(fx * fx + (fy + 5.2f * s) * (fy + 5.2f * s)) - 1.55f * s;
+                d_glyph = d_stem < d_dot ? d_stem : d_dot;
+            }
+            float cov_glyph = 0.5f - d_glyph;
+            if (cov_glyph < 0.0f) cov_glyph = 0.0f;
+            else if (cov_glyph > 1.0f) cov_glyph = 1.0f;
+            const int px = cx + dx, py = cy + dy;
+            if (px < 0 || px >= UI_LOCK_WIDTH || py < 0 || py >= UI_LOCK_HEIGHT) continue;
+            const float bg = (float)(ui_read_pixel(fb, px, py) * 17u);
+            const float shape = (float)fg * (1.0f - cov_glyph) + (float)white * cov_glyph;
+            const float out = bg * (1.0f - cov_circle) + shape * cov_circle;
+            const unsigned level = (unsigned)(out / 17.0f + 0.5f);
+            epd_draw_pixel(px, py, (uint8_t)((level > 15u ? 15u : level) * 17u), fb);
+        }
+    }
+}
+
 static void settings_selected(uint8_t *fb, int x, int y) {
-    epd_fill_circle(x, y, 13, UI_GRAY_BLACK, fb);
-    epd_fill_circle(x, y, 8, UI_GRAY_WHITE, fb);
-    epd_fill_circle(x, y, 4, UI_GRAY_BLACK, fb);
+    settings_draw_badge_glyph(fb, x, y, 13.0f, UI_GRAY_BLACK, true);
+}
+
+static void settings_notice_card(uint8_t *fb, int top, const char *title, const char *detail) {
+    const bool has_title = title && title[0];
+    const EpdRect card = {36, top, 612, has_title ? 116 : 74};
+    ui_fill_round_rect_aa(fb, card, 18, UI_SURFACE_SHADE(0xe0));
+    ui_draw_round_rect(fb, card, 18, UI_SURFACE_SHADE(0xc0));
+    ui_fill_round_rect_aa(fb, (EpdRect){card.x + 6, card.y + 16, 5, card.height - 32}, 2, 0x30);
+    const bool is_error = has_title && (strstr(title, "失败") || strstr(title, "损坏") ||
+                                        strstr(title, "无法") || strstr(title, "未找到") ||
+                                        strstr(title, "错误") || strstr(title, "异常") ||
+                                        strstr(title, "不兼容"));
+    if (has_title) {
+        settings_draw_badge_glyph(fb, card.x + 42, card.y + 38, 13.0f, 0x20, !is_error);
+        char shown[96];
+        snprintf(shown, sizeof(shown), "%s", title);
+        settings_fit_text(shown, 23, card.width - 116);
+        ui_text_composite_vc(fb, card.x + 70, card.y + 38, ui_text_effective_px(23),
+                             shown, EPD_DRAW_ALIGN_LEFT, ui_contrast_gray(UI_GRAY_BLACK));
+        if (detail && detail[0]) {
+            char sub[96];
+            snprintf(sub, sizeof(sub), "%s", detail);
+            settings_fit_text(sub, 19, card.width - 116);
+            ui_text_composite_vc(fb, card.x + 70, card.y + 80, ui_text_effective_px(19),
+                                 sub, EPD_DRAW_ALIGN_LEFT, ui_contrast_gray(0x50));
+        }
+    } else if (detail && detail[0]) {
+        const int cy = card.y + card.height / 2;
+        settings_draw_badge_glyph(fb, card.x + 42, cy, 12.0f, 0x50, false);
+        char sub[96];
+        snprintf(sub, sizeof(sub), "%s", detail);
+        settings_fit_text(sub, 19, card.width - 116);
+        ui_text_composite_vc(fb, card.x + 70, cy, ui_text_effective_px(19),
+                             sub, EPD_DRAW_ALIGN_LEFT, ui_contrast_gray(0x50));
+    }
 }
 
 static void settings_choices(uint8_t *fb, const char *const labels[], int count, int selected) {
@@ -371,6 +466,7 @@ static void draw_upgrade_progress_delta(uint8_t *fb) {
 }
 // 排队时只改 UI 快照；本次画面推送结束后的 tick 才启动 TLS/擦写。
 // Scheduling changes only the UI snapshot; start TLS/flash on the tick after its presentation.
+#if !KIIKO_S31_SINGLE_READER
 static void upgrade_schedule(bool downloading, pico_update_source_t source, uint32_t now) {
     s_upgrade_job = downloading ? UPGRADE_JOB_DOWNLOAD : UPGRADE_JOB_CHECK;
     s_update.source = source;
@@ -401,6 +497,7 @@ static app_redraw_t upgrade_start_pending(void) {
     snprintf(s_upgrade_notice, sizeof(s_upgrade_notice), "%s", s_update.message);
     return APP_REDRAW_PAGE;
 }
+#endif
 // 日志按 UTF-8 字符和实际字宽换行，限制六行，不影响下载时的局部刷新。
 // Wrap notes on UTF-8 boundaries using measured widths; cap at six lines without changing download refreshes.
 static bool upgrade_note_line(const char **cursor, char *line, size_t capacity) {
@@ -445,6 +542,7 @@ static void draw_upgrade_notes(uint8_t *fb) {
 static EpdRect upgrade_confirm_button(bool online, bool accept) {
     return (EpdRect){accept ? 364 : 60, online ? 842 : 613, 260, 64};
 }
+#if !KIIKO_S31_SINGLE_READER
 static EpdRect upgrade_source_button(pico_update_source_t source) {
     return (EpdRect){source == PICO_UPDATE_SOURCE_GITHUB ? 60 : 352, 480, 272, 62};
 }
@@ -489,8 +587,9 @@ static app_redraw_t upgrade_online_tap(int x, int y, uint32_t now) {
     }
     return APP_REDRAW_PAGE;
 }
+#endif
 static void upgrade_open(void) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     s_upgrade_notice[0] = 0;
 #ifdef PICO_MAINTENANCE_BOOTSTRAP
     s_rescue_confirm = s_rescue_write_pending = false;
@@ -521,10 +620,10 @@ void app_home_request_widgets(app_ctx_t *ctx);
 
 typedef enum {
     SETTING_WIDGETS, SETTING_SHELF, SETTING_NAV_STYLE, SETTING_COVER_PROGRESS, SETTING_FONT, SETTING_SIGNATURE,
-    SETTING_BATTERY, SETTING_NIGHT, SETTING_REFRESH, SETTING_WIFI, SETTING_BLE, SETTING_SYNC, SETTING_TIME,
+    SETTING_BATTERY, SETTING_REFRESH, SETTING_WIFI, SETTING_BLE, SETTING_SYNC, SETTING_TIME,
     SETTING_LANGUAGE, SETTING_SOUND, SETTING_LOCK_STYLE, SETTING_PIN, SETTING_AUTO_LOCK,
     SETTING_DOUBLE_UNLOCK, SETTING_POWER, SETTING_UPDATE, SETTING_CONFIG, SETTING_REPAIR,
-    SETTING_BOOT, SETTING_RESET
+    SETTING_BOOT, SETTING_RESET, SETTING_FRONTLIGHT, SETTING_KEYS
 } settings_item_id_t;
 
 typedef struct {
@@ -543,7 +642,6 @@ static const settings_item_t s_appearance_items[] = {
     {"系统字体", UI_ICON_TYPE, SETTING_FONT, false, NULL},
     {"状态栏签名", UI_ICON_TEXT_ALIGN_START, SETTING_SIGNATURE, false, NULL},
     {"电池百分比", UI_ICON_ZAP, SETTING_BATTERY, true, "Battery percentage"},
-    {"夜间模式", UI_ICON_CONTRAST, SETTING_NIGHT, false, "Night mode"},
     {"屏幕刷新", UI_ICON_SLIDERS_HORIZONTAL, SETTING_REFRESH, false, "Screen refresh"},
 };
 static const settings_item_t s_connection_items[] = {
@@ -552,7 +650,11 @@ static const settings_item_t s_connection_items[] = {
     {"设备同步", UI_ICON_REFRESH_CW, SETTING_SYNC, false, "Device sync"},
     {"日期与时间", UI_ICON_CLOCK, SETTING_TIME, false, NULL},
     {"语言", UI_ICON_TYPE, SETTING_LANGUAGE, false, NULL},
+#if KIIKO_S31_SINGLE_READER
+    {"按键", UI_ICON_SLIDERS_HORIZONTAL, SETTING_KEYS, false, "Keys"},
+#else
     {"声音反馈", UI_ICON_RADIO_TOWER, SETTING_SOUND, true, NULL},
+#endif
 };
 static const settings_item_t s_lock_power_items[] = {
     {"锁屏样式", UI_ICON_TICKET, SETTING_LOCK_STYLE, false, NULL},
@@ -560,6 +662,9 @@ static const settings_item_t s_lock_power_items[] = {
     {"自动休眠锁屏", UI_ICON_EYE_CLOSED, SETTING_AUTO_LOCK, false, NULL},
     {"双击解锁", UI_ICON_LOCK, SETTING_DOUBLE_UNLOCK, true, NULL},
     {"关机睡眠", UI_ICON_POWER, SETTING_POWER, false, NULL},
+#if KIIKO_S31_SINGLE_READER
+    {"前光", UI_ICON_SUN, SETTING_FRONTLIGHT, false, "Frontlight"},
+#endif
 };
 static const settings_item_t s_maintenance_items[] = {
     {"系统升级", UI_ICON_DOWNLOAD, SETTING_UPDATE, false, NULL},
@@ -606,6 +711,7 @@ static app_redraw_t settings_change_page(int next) {
 static char s_editor[96], s_editor_notice[80];
 static ui_text_edit_t s_editor_input;
 static bool s_editor_signature;
+static bool s_editor_collage;
 static const char *system_font_label(const char *path) {
     if (!path || !path[0]) return "思源黑体";
     const char *name = strrchr(path, '/');
@@ -614,7 +720,7 @@ static const char *system_font_label(const char *path) {
     snprintf(stem, sizeof(stem), "%s", name);
     size_t len = strlen(stem);
     if (len >= 4 && (!strcasecmp(stem + len - 4, ".ttf") || !strcasecmp(stem + len - 4, ".otf"))) stem[len - 4] = 0;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     if (len >= 5 && !strcasecmp(stem + len - 5, ".mfpk")) stem[len - 5] = 0;
 #endif
     if (!strcasecmp(stem, "Hei")) return "思源黑体（TF 卡）";
@@ -723,8 +829,13 @@ static void lock_style_draw(uint8_t *fb) {
         const bool reader = i == 0;
         const bool active = reader == s_lock_reader;
         EpdRect r = lock_style_tab(reader);
-        ui_fill_round_rect(fb, r, 22, active ? UI_GRAY_BLACK : ui_main_module_gray());
-        ui_text_box(fb, r, 25, reader ? "阅读书封" : "锁屏壁纸", EPD_DRAW_ALIGN_CENTER, active);
+        ui_fill_round_rect_aa(fb, r, 22, active ? UI_GRAY_BLACK : ui_main_module_gray());
+        if (active) {
+            ui_text_box(fb, r, 25, reader ? "阅读书封" : "锁屏壁纸", EPD_DRAW_ALIGN_CENTER, true);
+        } else {
+            ui_text_composite_vc(fb, r.x + r.width / 2, r.y + r.height / 2, ui_text_effective_px(25),
+                                 reader ? "阅读书封" : "锁屏壁纸", EPD_DRAW_ALIGN_CENTER, ui_contrast_gray(0x50));
+        }
     }
     const uint8_t saved = s_lock_reader ? app_settings_reader_lock_style() : app_settings_lock_style();
     const uint8_t first = s_lock_reader ? APP_LOCK_PNG_COVER : APP_LOCK_WALLPAPER;
@@ -742,9 +853,10 @@ static void lock_style_draw(uint8_t *fb) {
         if (i) ui_fill_rect_fast((EpdRect){52, r.y, 232, 1}, 0xcc, fb);
         int px = 23;
         while (px > 12 && ui_text_fixed_width_px(ui_text_effective_px(px), labels[i]) > 196) --px;
-        ui_text_vc(fb, 52, cy, px, labels[i], EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_composite_vc(fb, 52, cy, ui_text_effective_px(px), labels[i], EPD_DRAW_ALIGN_LEFT,
+                             ui_contrast_gray(selected ? UI_GRAY_BLACK : 0x50));
         if (selected) settings_selected(fb, 276, cy);
-        else if (!i) ui_draw_icon(fb, 276, cy, 24, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
+        else if (!i) ui_draw_icon(fb, 276, cy, 24, UI_ICON_CHEVRON_RIGHT, 0x60);
     }
     const bool pattern = !s_lock_reader && ui_lock_pattern_style(saved);
     const app_lock_art_source_t source = pattern ? app_settings_lock_art_source(saved) : APP_LOCK_ART_IMAGE;
@@ -754,15 +866,34 @@ static void lock_style_draw(uint8_t *fb) {
         for (int i = 0; i < 2; ++i) {
             const EpdRect r = lock_pattern_source_rect(i);
             const bool selected = configured && (int)source == i;
-            ui_fill_round_rect(fb, r, 18, ui_main_module_gray());
+            ui_fill_round_rect_aa(fb, r, 18, ui_main_module_gray());
             ui_text_box(fb, (EpdRect){r.x + 16, r.y, r.width - 64, r.height}, 24,
                         sources[i], EPD_DRAW_ALIGN_LEFT, false);
             if (selected) settings_selected(fb, r.x + r.width - 25, r.y + r.height / 2);
-            else ui_draw_icon(fb, r.x + r.width - 25, r.y + r.height / 2, 24, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
+            else ui_draw_icon(fb, r.x + r.width - 25, r.y + r.height / 2, 24, UI_ICON_CHEVRON_RIGHT, 0x60);
         }
+    } else if (saved == APP_LOCK_TICKET) {
+        const bool dark = app_settings_ticket_dark();
+        const char *const tones[] = {"白底票根", "黑底票根"};
+        for (int i = 0; i < 2; ++i) {
+            const EpdRect r = lock_pattern_source_rect(i);
+            const bool selected = dark == (i == 1);
+            ui_fill_round_rect_aa(fb, r, 18, selected ? UI_GRAY_BLACK : ui_main_module_gray());
+            ui_text_box(fb, (EpdRect){r.x + 16, r.y, r.width - 32, r.height}, 24,
+                        tones[i], EPD_DRAW_ALIGN_CENTER, selected);
+        }
+    } else if (!s_lock_reader && saved == APP_LOCK_COLLAGE) {
+        const EpdRect r = lock_pattern_source_rect(0);
+        const char *custom = app_settings_collage_name();
+        const char *shown = custom[0] ? custom : app_settings_device_name();
+        ui_fill_round_rect_aa(fb, r, 18, ui_main_module_gray());
+        ui_text_box(fb, (EpdRect){r.x + 16, r.y, 110, r.height}, 22, "拼贴名字", EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_box(fb, (EpdRect){r.x + 116, r.y, r.width - 150, r.height}, 20,
+                    shown[0] ? shown : "默认", EPD_DRAW_ALIGN_RIGHT, false);
+        ui_draw_icon(fb, r.x + r.width - 25, r.y + r.height / 2, 24, UI_ICON_CHEVRON_RIGHT, 0x60);
     }
     EpdRect image = {331, 313, 294, 522};
-    ui_fill_round_rect(fb, (EpdRect){308, 300, 340, 547}, 22, ui_main_module_gray());
+    ui_fill_round_rect_aa(fb, (EpdRect){308, 300, 340, 547}, 22, ui_main_module_gray());
     if (s_lock_style_ready) {
         book_lock_bookmark_preview_paint(fb, s_lock_style_preview, image);
     } else {
@@ -772,7 +903,7 @@ static void lock_style_draw(uint8_t *fb) {
                     EPD_DRAW_ALIGN_CENTER, false);
     }
     EpdRect button = lock_style_fullscreen();
-    ui_fill_round_rect(fb, button, 22, s_lock_style_ready ? UI_GRAY_BLACK : ui_main_module_gray());
+    ui_fill_round_rect_aa(fb, button, 22, s_lock_style_ready ? UI_GRAY_BLACK : ui_main_module_gray());
     ui_text_box(fb, button, 25, "全屏预览", EPD_DRAW_ALIGN_CENTER, s_lock_style_ready);
     if (s_notice[0])
         ui_text_box(fb, (EpdRect){36, 967, 612, 48}, 22, s_notice, EPD_DRAW_ALIGN_CENTER, false);
@@ -814,7 +945,17 @@ static app_redraw_t lock_style_tick(app_ctx_t *ctx) {
 }
 static void profile_editor_open(bool signature) {
     s_editor_signature = signature;
+    s_editor_collage = false;
     snprintf(s_editor, sizeof(s_editor), "%s", signature ? app_settings_status_signature() : app_settings_device_name());
+    ui_text_edit_init(&s_editor_input, s_editor, sizeof(s_editor));
+    s_editor_notice[0] = 0;
+    ui_keyboard_begin(&s_editor_input, false);
+    s_page = SETTINGS_TEXT_EDIT;
+}
+static void collage_name_editor_open(void) {
+    s_editor_signature = false;
+    s_editor_collage = true;
+    snprintf(s_editor, sizeof(s_editor), "%s", app_settings_collage_name());
     ui_text_edit_init(&s_editor_input, s_editor, sizeof(s_editor));
     s_editor_notice[0] = 0;
     ui_keyboard_begin(&s_editor_input, false);
@@ -906,12 +1047,13 @@ static void settings_value(uint8_t *fb,int x,int cy,int px,const char *value) {
     if (arrow) {
         shown[n-=3]=0;
         while (n && shown[n-1]==' ') shown[--n]=0;
-        ui_draw_icon(fb,x-4,cy,26,UI_ICON_CHEVRON_RIGHT,UI_GRAY_BLACK);
+        ui_draw_icon(fb,x-4,cy,26,UI_ICON_CHEVRON_RIGHT,0x60);
     }
-    ui_text_vc(fb,x-(arrow?28:0),cy,px,shown,EPD_DRAW_ALIGN_RIGHT,false);
+    ui_text_composite_vc(fb,x-(arrow?28:0),cy,ui_text_effective_px(px),shown,EPD_DRAW_ALIGN_RIGHT,ui_contrast_gray(0x50));
 }
 static void section(uint8_t *fb, int y, const char *title) {
-    ui_text(fb, 40, y, 22, title, EPD_DRAW_ALIGN_LEFT, false);
+    ui_text_composite_vc(fb, 40, ui_text_ink_center_y(y, 22, title), ui_text_effective_px(22),
+                         title, EPD_DRAW_ALIGN_LEFT, ui_contrast_gray(0x50));
 }
 
 /* ---- 蓝牙翻页器子页的版式 / Layout of the Bluetooth sub-page ---- */
@@ -1196,9 +1338,9 @@ static void draw_device_sync(uint8_t *fb) {
         snprintf(progress, sizeof(progress), "%u%% · %u / %u KB", st.percent,
                  (unsigned)(st.done / 1024u), (unsigned)(st.total / 1024u));
         ui_text(fb, 60, 372, 22, progress, EPD_DRAW_ALIGN_LEFT, false);
-        ui_fill_round_rect(fb, (EpdRect){60, 418, 564, 18}, 9, 0xd8);
+        ui_fill_round_rect_aa(fb, (EpdRect){60, 418, 564, 18}, 9, UI_SURFACE_SHADE(0xd8));
         const int width = (int)((564u * st.percent) / 100u);
-        if (width > 0) ui_fill_round_rect(fb, (EpdRect){60, 418, width, 18}, 9, UI_GRAY_BLACK);
+        if (width > 0) ui_fill_round_rect_aa(fb, (EpdRect){60, 418, width, 18}, 9, UI_GRAY_BLACK);
         ui_text(fb, 60, 460, 19, receive ? "请勿退出此页或关机" : "请保持两台设备靠近",
                 EPD_DRAW_ALIGN_LEFT, false);
     } else if (st.state == KIIKO_SYNC_DONE) {
@@ -1247,14 +1389,37 @@ static void settings_fit_text(char *value, int px, int width) {
 static void fit_value(char *value, int width) { settings_fit_text(value,20,width); }
 
 static EpdRect settings_switch_rect(int center_y) {
-    return (EpdRect){555, center_y - 19, 69, 39};
+    return (EpdRect){556, center_y - 19, 68, 38};
+}
+
+static EpdRect settings_switch_dirty(int top, int height) {
+    const EpdRect r = settings_switch_rect(top + height / 2);
+    // 仅刷新开关本身（四周留 2px 覆盖 AA 描边），不再重刷整行文字与分隔线。
+    return (EpdRect){r.x - 2, r.y - 2, r.width + 4, r.height + 4};
+}
+
+static EpdRect settings_check_pair_dirty(int old_row, int new_row) {
+    int first = new_row, last = new_row;
+    if (old_row >= 0 && old_row < first) first = old_row;
+    if (old_row >= 0 && old_row > last) last = old_row;
+    const int y0 = SETTINGS_GROUP_Y + first * SETTINGS_ROW_H + SETTINGS_ROW_H / 2 - 16;
+    const int y1 = SETTINGS_GROUP_Y + last * SETTINGS_ROW_H + SETTINGS_ROW_H / 2 + 16;
+    // 仅刷新右侧对勾窄列（x=592..626，避开卡片外框与左侧文案），由 fast26 差分保持底白/分隔线静止。
+    return (EpdRect){592, y0, 34, y1 - y0};
 }
 
 static void settings_switch(uint8_t *fb, int center_y, bool active) {
     const EpdRect track = settings_switch_rect(center_y);
-    ui_fill_round_rect_aa(fb, track, 19, active ? UI_GRAY_BLACK : UI_MAIN_SURFACE_GRAY);
-    const int cx = track.x + (active ? 49 : 20);
-    ui_fill_round_rect_aa(fb, (EpdRect){cx - 16, center_y - 16, 33, 33}, 16, UI_GRAY_WHITE);
+    if (active) {
+        ui_fill_round_rect_aa(fb, track, 19, UI_GRAY_BLACK);
+        ui_fill_round_rect_aa(fb, (EpdRect){track.x + 34, track.y + 4, 30, 30}, 15, UI_GRAY_WHITE);
+    } else {
+        ui_fill_round_rect_aa(fb, track, 19, UI_GRAY_WHITE);
+        ui_draw_round_rect(fb, track, 19, 0x80);
+        const EpdRect knob = {track.x + 4, track.y + 4, 30, 30};
+        ui_fill_round_rect_aa(fb, knob, 15, UI_GRAY_WHITE);
+        ui_draw_round_rect(fb, knob, 15, 0x90);
+    }
 }
 
 static void settings_menu_value(uint8_t *fb, int left, int cy, const char *label, const char *value) {
@@ -1263,14 +1428,14 @@ static void settings_menu_value(uint8_t *fb, int left, int cy, const char *label
     snprintf(shown, sizeof(shown), "%s", value);
     const int max_width = 574 - left - ui_text_fixed_width_px(ui_text_effective_px(25), label);
     fit_value(shown, max_width < 245 ? max_width : 245);
-    ui_text_vc(fb, 592, cy, 20, shown, EPD_DRAW_ALIGN_RIGHT, false);
+    ui_text_composite_vc(fb, 592, cy, ui_text_effective_px(20), shown, EPD_DRAW_ALIGN_RIGHT, ui_contrast_gray(0x50));
 }
 
 static void settings_menu_line(uint8_t *fb, int left, int cy, const char *label,
                                const char *value, bool arrow) {
     ui_text_vc(fb, left, cy, 25, label, EPD_DRAW_ALIGN_LEFT, false);
     settings_menu_value(fb, left, cy, label, value);
-    if (arrow) ui_draw_icon(fb, 620, cy, 26, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
+    if (arrow) ui_draw_icon(fb, 620, cy, 26, UI_ICON_CHEVRON_RIGHT, 0x60);
 }
 
 static void settings_toggle_line(uint8_t *fb, int left, int cy, const char *label, bool active) {
@@ -1287,21 +1452,6 @@ static const char *nav_style_label(app_nav_style_t style) {
     case APP_NAV_MINIMAL: return PICO_SETTINGS_TEXT("极简", "Minimal");
     default: return PICO_SETTINGS_TEXT("圆润", "Rounded");
     }
-}
-
-static const char *night_mode_label(app_night_mode_t mode) {
-    if (mode == APP_NIGHT_AUTO) return PICO_SETTINGS_TEXT("自动", "Automatic");
-    if (mode == APP_NIGHT_ON) return PICO_SETTINGS_TEXT("开启", "On");
-    return PICO_SETTINGS_TEXT("关闭", "Off");
-}
-
-static bool s_night_edit_end;
-static unsigned s_night_edit_value;
-static const EpdRect night_save_button = {124, 705, 436, 70};
-enum { NIGHT_SETTINGS_HOURS_Y = 538 };
-
-static EpdRect night_step_rect(bool minute, bool increase) {
-    return (EpdRect){minute ? 392 : 172, increase ? 384 : 566, 120, 60};
 }
 
 static const char *main_setting_value(settings_item_id_t id, char *buffer) {
@@ -1340,9 +1490,18 @@ static const char *main_setting_value(settings_item_id_t id, char *buffer) {
         for (int i = 0; i < 3; ++i)
             if (s_auto_lock_minutes[i] == app_settings_auto_lock_minutes()) return s_auto_lock_choices[i];
         return s_auto_lock_choices[3];
-    case SETTING_NIGHT: return night_mode_label(app_settings_night_preference());
+#if KIIKO_BOARD_METALIO47
+    case SETTING_POWER:
+        switch (app_settings_lock_sleep_mode()) {
+        case APP_LOCK_SLEEP_TIMED: return PICO_SETTINGS_TEXT("浅睡转深睡", "Light -> Deep");
+        case APP_LOCK_SLEEP_DEEP_NOW: return PICO_SETTINGS_TEXT("锁屏即深睡", "Deep sleep");
+        case APP_LOCK_SLEEP_KEEP_LIGHT: return PICO_SETTINGS_TEXT("保持浅睡", "Keep light");
+        default: return PICO_SETTINGS_TEXT("彻底断电", "Power off");
+        }
+#else
     case SETTING_POWER: return app_settings_staged_shutdown() ? PICO_SETTINGS_TEXT("30 分钟", "30 minutes")
         : PICO_SETTINGS_TEXT("立即关机", "Shut down now");
+#endif
     case SETTING_UPDATE: return PICO_SETTINGS_TEXT("维护模式", "Maintenance");
     default: return NULL;
     }
@@ -1352,7 +1511,8 @@ static bool main_setting_switch(settings_item_id_t id) {
     switch (id) {
     case SETTING_COVER_PROGRESS: return app_settings_shelf_progress_badges();
     case SETTING_BATTERY: return app_settings_battery_percent();
-    case SETTING_SOUND: return app_settings_sound_feedback();
+    case SETTING_SOUND:
+        return app_settings_sound_feedback();
     case SETTING_DOUBLE_UNLOCK: return app_settings_wake_presses() == 2;
     default: return false;
     }
@@ -1365,7 +1525,9 @@ static const char *settings_item_label(const settings_item_t *item) {
 static void settings_group_art(uint8_t *fb, unsigned id, unsigned step) {
     const settings_group_t *group = &s_settings_groups[id - 1];
     if (!step) {
-        ui_text(fb, 42, 171, 21, PICO_SETTINGS_TEXT(group->title, group->english_title), EPD_DRAW_ALIGN_LEFT, false);
+        const char *title = PICO_SETTINGS_TEXT(group->title, group->english_title);
+        ui_text_composite_vc(fb, 42, ui_text_ink_center_y(171, 21, title), ui_text_effective_px(21),
+                             title, EPD_DRAW_ALIGN_LEFT, ui_contrast_gray(0x50));
         settings_group_frame(fb, SETTINGS_MAIN_Y, group->count, SETTINGS_ROW_H);
         return;
     }
@@ -1399,7 +1561,7 @@ static void settings_main_group(uint8_t *fb) {
         } else {
             char buffer[96];
             settings_menu_value(fb, 100, cy, settings_item_label(item), main_setting_value(item->id, buffer));
-            ui_draw_icon(fb, 620, cy, 26, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
+            ui_draw_icon(fb, 620, cy, 26, UI_ICON_CHEVRON_RIGHT, 0x60);
         }
     }
 }
@@ -1407,7 +1569,7 @@ static void settings_main_group(uint8_t *fb) {
 static void draw_style_thumbnail(uint8_t *fb, int style, int top) {
     if (top < 242 || top + 170 >= settings_viewport_end()) return;
     if (style == 5) {
-        ui_fill_round_rect(fb, (EpdRect){68,top,548,170}, 12, UI_GRAY_WHITE);
+        ui_fill_round_rect_aa(fb, (EpdRect){68,top,548,170}, 12, UI_GRAY_WHITE);
         for (int i=0;i<3;++i) {
             int y=top+9+i*52;
             ui_fill_rect_fast((EpdRect){86,y,31,43},i==1?0x80:0x40,fb);
@@ -1463,6 +1625,34 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     // 保留 ui_clear_page 的白底，灰阶只由头像、卡片与字形生成。
     // Keep ui_clear_page's white background; avatars, cards and glyphs alone generate grays.
     if (s_page != SETTINGS_MAIN) ui_nav_status(fb);
+#if KIIKO_S31_SINGLE_READER
+    if (s_page == SETTINGS_KEYS) {
+        back_header(fb, PICO_SETTINGS_TEXT("按键", "Keys"));
+        settings_group_frame(fb, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
+        const int cy = SETTINGS_GROUP_Y + SETTINGS_ROW_H / 2;
+        settings_toggle_line(fb, 60, cy, PICO_SETTINGS_TEXT("触控音", "Touch sounds"), app_settings_sound_feedback());
+        settings_toggle_line(fb, 60, cy + SETTINGS_ROW_H, PICO_SETTINGS_TEXT("振动", "Vibration"), metalio_haptic_enabled());
+        if (s_notice[0]) ui_text_vc(fb, 60, 454, 24, s_notice, EPD_DRAW_ALIGN_LEFT, false);
+        return;
+    }
+    if (s_page == SETTINGS_FRONTLIGHT) {
+        back_header(fb, PICO_SETTINGS_TEXT("前光", "Frontlight"));
+        settings_group_frame(fb, SETTINGS_GROUP_Y, 1, SETTINGS_ROW_H);
+        settings_toggle_line(fb, 60, SETTINGS_GROUP_Y + SETTINGS_ROW_H / 2,
+                             PICO_SETTINGS_TEXT("启用前光", "Frontlight enabled"), metalio_frontlight_enabled());
+        for (int i = 0; i < 2; ++i) {
+            const int y = 366 + i * 160;
+            char value[8];
+            snprintf(value, sizeof(value), "%u%%", i ? metalio_warmth() : metalio_brightness());
+            ui_text_vc(fb, 60, y + 24, 27, i ? PICO_SETTINGS_TEXT("暖光比例", "Warmth") :
+                       PICO_SETTINGS_TEXT("亮度", "Brightness"), EPD_DRAW_ALIGN_LEFT, false);
+            ui_text_fixed_vc(fb, 624, y + 24, 27, value, EPD_DRAW_ALIGN_RIGHT, false);
+            settings_button(fb, (EpdRect){36, y + 54, 296, 66}, PICO_SETTINGS_TEXT("减少 10%", "−10%"), false);
+            settings_button(fb, (EpdRect){352, y + 54, 296, 66}, PICO_SETTINGS_TEXT("增加 10%", "+10%"), false);
+        }
+        return;
+    }
+#endif
     if (s_page == SETTINGS_LOCK_PIN) {
         back_header(fb, "锁屏密码");
         const bool available = lock_pin_available();
@@ -1489,9 +1679,10 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         return;
     }
     if (s_page == SETTINGS_TEXT_EDIT) {
-        back_header(fb, s_editor_signature ? "状态栏签名" : "设备名称");
+        back_header(fb, s_editor_collage ? "拼贴名字" : s_editor_signature ? "状态栏签名" : "设备名称");
         ui_text(fb, 642, 95, 24, "完成", EPD_DRAW_ALIGN_RIGHT, false);
-        ui_text(fb, 36, 201, 21, s_editor_signature ? "状态栏中间显示，留空则隐藏" : "显示在设置页的资料卡", EPD_DRAW_ALIGN_LEFT, false);
+        ui_text(fb, 36, 201, 21, s_editor_collage ? "显示在拼贴锁屏左上角「名字的书架」，留空跟随设备名"
+                : s_editor_signature ? "状态栏中间显示，留空则隐藏" : "显示在设置页的资料卡", EPD_DRAW_ALIGN_LEFT, false);
         ui_keyboard_draw_field(fb, &s_editor_input, (EpdRect){36, 243, 612, 82}, 28, false, NULL);
         if (s_editor_notice[0]) ui_text_fixed_vc(fb, 36, 510, 22, s_editor_notice, EPD_DRAW_ALIGN_LEFT, false);
         ui_keyboard_draw(fb, UI_SYSTEM_KEYBOARD_TOP);
@@ -1555,7 +1746,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         snprintf(size, sizeof(size), "%u%%", app_settings_system_font_size());
         settings_menu_line(fb, 60, l.size.y + l.size.height / 2, "系统字号", size, true);
         section(fb,l.preview_title,"效果预览");
-        ui_fill_round_rect(fb, l.preview, 22, ui_main_module_gray());
+        ui_fill_round_rect_aa(fb, l.preview, 22, ui_main_module_gray());
         ui_text_vc(fb,60,l.preview.y+(settings_stacked()?68:51),29,"阅读，让时间慢下来",EPD_DRAW_ALIGN_LEFT,false);
         ui_text_vc(fb,60,l.preview.y+(settings_stacked()?151:107),25,"Aa 123",EPD_DRAW_ALIGN_LEFT,false);
         section(fb,l.font_title,"选择字体");
@@ -1609,43 +1800,6 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         for (int style = 0; style < APP_NAV_STYLE_COUNT; ++style) choices[style] = nav_style_label(style);
         settings_choices(fb, choices, APP_NAV_STYLE_COUNT, app_settings_nav_style());
         if (s_notice[0]) ui_text_vc(fb, 342, 540, 23, s_notice, EPD_DRAW_ALIGN_CENTER, false);
-        return;
-    }
-    if (s_page == SETTINGS_NIGHT_THEME) {
-        back_header(fb, PICO_SETTINGS_TEXT("夜间模式", "Night mode"));
-        const char *const choices[] = {
-            night_mode_label(APP_NIGHT_OFF), night_mode_label(APP_NIGHT_ON), night_mode_label(APP_NIGHT_AUTO)
-        };
-        settings_choices(fb, choices, 3, app_settings_night_preference());
-        settings_group_frame(fb, NIGHT_SETTINGS_HOURS_Y, 2, SETTINGS_ROW_H);
-        for (int i = 0; i < 2; ++i) {
-            const unsigned start = app_settings_night_start(i != 0);
-            char value[8];
-            snprintf(value, sizeof(value), "%02u:%02u", start / 60, start % 60);
-            settings_menu_line(fb, 60, NIGHT_SETTINGS_HOURS_Y + i * SETTINGS_ROW_H + SETTINGS_ROW_H / 2,
-                               i ? PICO_SETTINGS_TEXT("夜间开始", "Night starts")
-                                 : PICO_SETTINGS_TEXT("白天开始", "Day starts"), value, true);
-        }
-        if (s_notice[0]) ui_text_vc(fb, 342, 760, 22, s_notice, EPD_DRAW_ALIGN_CENTER, false);
-        return;
-    }
-    if (s_page == SETTINGS_NIGHT_TIME) {
-        back_header(fb, s_night_edit_end ? PICO_SETTINGS_TEXT("夜间开始", "Night starts")
-                                         : PICO_SETTINGS_TEXT("白天开始", "Day starts"));
-        char hour[8], minute[8];
-        snprintf(hour, sizeof(hour), "%02u", s_night_edit_value / 60);
-        snprintf(minute, sizeof(minute), "%02u", s_night_edit_value % 60);
-        for (int column = 0; column < 2; ++column) {
-            EpdRect up = night_step_rect(column, true), down = night_step_rect(column, false);
-            settings_card(fb, up, 22); settings_card(fb, down, 22);
-            ui_draw_icon(fb, up.x + 60, up.y + 30, 31, UI_ICON_ARROW_UP, UI_GRAY_BLACK);
-            ui_draw_icon(fb, down.x + 60, down.y + 30, 31, UI_ICON_ARROW_DOWN, UI_GRAY_BLACK);
-            ui_text_vc(fb, up.x + 60, 507, 64, column ? minute : hour, EPD_DRAW_ALIGN_CENTER, false);
-        }
-        ui_text_vc(fb, 342, 507, 50, ":", EPD_DRAW_ALIGN_CENTER, false);
-        ui_fill_round_rect_aa(fb, night_save_button, 23, UI_GRAY_BLACK);
-        ui_text_box(fb, night_save_button, 26, PICO_SETTINGS_TEXT("保存", "Save"), EPD_DRAW_ALIGN_CENTER, true);
-        if (s_notice[0]) ui_text_vc(fb, 342, 828, 21, s_notice, EPD_DRAW_ALIGN_CENTER, false);
         return;
     }
     if (s_page == SETTINGS_MAIN_REFRESH) {
@@ -1703,18 +1857,42 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     }
     if (s_page == SETTINGS_POWER_SLEEP) {
         back_header(fb, "关机睡眠");
+#if KIIKO_BOARD_METALIO47
+        static const app_lock_sleep_mode_t modes[] = {
+            APP_LOCK_SLEEP_TIMED,
+            APP_LOCK_SLEEP_DEEP_NOW,
+            APP_LOCK_SLEEP_OFF,
+            APP_LOCK_SLEEP_KEEP_LIGHT,
+        };
+        const char *const choices[] = {
+            PICO_SETTINGS_TEXT("浅睡 10 分钟后深睡", "Deep sleep after 10 min"),
+            PICO_SETTINGS_TEXT("锁屏直接进深睡", "Deep sleep right away"),
+            PICO_SETTINGS_TEXT("彻底断电（长按开机）", "Power off (long press)"),
+            PICO_SETTINGS_TEXT("保持浅睡", "Keep light sleep"),
+        };
+        int selected = 0;
+        const app_lock_sleep_mode_t current = app_settings_lock_sleep_mode();
+        for (int i = 0; i < 4; ++i)
+            if (modes[i] == current) selected = i;
+        settings_choices(fb, choices, 4, selected);
+        ui_text_box(fb, (EpdRect){44, SETTINGS_GROUP_Y + 4 * SETTINGS_ROW_H + 28, 596, 120}, 21,
+                    PICO_SETTINGS_TEXT("深睡模式关闭主控与内存并保留 RTC，单按电源键即可唤醒；彻底断电续航最长，需长按开机。",
+                                       "Deep sleep powers off MCU/RAM with RTC kept and single-press wake; power-off needs a long press."),
+                    EPD_DRAW_ALIGN_LEFT, false);
+#else
         const char *const choices[] = {
             PICO_SETTINGS_TEXT("30 分钟后关机", "Shut down after 30 min"),
             PICO_SETTINGS_TEXT("立即关机", "Shut down now")
         };
         settings_choices(fb, choices, 2, !app_settings_staged_shutdown());
+#endif
         return;
     }
     if (s_page == SETTINGS_BOOT) {
         back_header(fb, "电脑刷机");
-        ui_fill_round_rect(fb, (EpdRect){590, 79, 58, 58}, 29, ui_main_module_gray());
+        ui_fill_round_rect_aa(fb, (EpdRect){590, 79, 58, 58}, 29, ui_main_module_gray());
         ui_draw_icon(fb, 619, 108, 29, UI_ICON_CPU, UI_GRAY_BLACK);
-        ui_fill_round_rect(fb, (EpdRect){36, 254, 612, 298}, 22, ui_main_module_gray());
+        ui_fill_round_rect_aa(fb, (EpdRect){36, 254, 612, 298}, 22, ui_main_module_gray());
         ui_text(fb, 60, 288, 29, "进入 BOOT 模式", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 60, 350, 22, "用于官网完整刷机或故障恢复", EPD_DRAW_ALIGN_LEFT, false);
         settings_button(fb, (EpdRect){60, 438, 564, 78}, s_boot_pending ? "正在进入" : "进入 BOOT 模式", false);
@@ -1725,22 +1903,34 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         back_header(fb, "DC 平衡");
         settings_card(fb, (EpdRect){36, 202, 612, 236}, 22);
         ui_text(fb, 60, 228, 29, "平衡面板电荷", EPD_DRAW_ALIGN_LEFT, false);
+#if KIIKO_S31_SINGLE_READER
+        ui_text(fb, 60, 282, 21, "正向小幅压黑补偿", EPD_DRAW_ALIGN_LEFT, false);
+        ui_text(fb, 60, 318, 21, "反向小幅擦白补偿", EPD_DRAW_ALIGN_LEFT, false);
+        settings_button(fb, (EpdRect){60, 470, 564, 78}, "正向平衡", true);
+        settings_button(fb, (EpdRect){60, 566, 564, 78}, "反向平衡", false);
+#else
         ui_text(fb, 60, 282, 21, "正向：压黑后擦白，净负偏置", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 60, 318, 21, "反向：反向推白，一次约为正向的 1/3", EPD_DRAW_ALIGN_LEFT, false);
         settings_button(fb, (EpdRect){60, 470, 564, 78}, "正向平衡（约 6 秒）", true);
         settings_button(fb, (EpdRect){60, 566, 564, 78}, "反向平衡（约 2 秒）", false);
+#endif
         if (s_notice[0]) ui_text(fb, 48, 660, 21, s_notice, EPD_DRAW_ALIGN_LEFT, false);
         // 16 级灰阶条：平衡后看渐变是否均匀、有没有残留条纹。
         // A 16-step gray strip: after a balance run the ramp shows whether the panel settled evenly.
         ui_text(fb, 48, 700, 21, "16 级灰阶：平衡后看渐变与残影", EPD_DRAW_ALIGN_LEFT, false);
         for (int i = 0; i < 16; ++i)
             ui_fill_rect_fast((EpdRect){48 + i * 36, 736, 36, 80}, (uint8_t)(i * 17), fb);
-        ui_text(fb, 48, 828, 20, "左黑 → 右白", EPD_DRAW_ALIGN_LEFT, false);
+#if KIIKO_S31_SINGLE_READER
+        const char *ramp_direction = display_night_active() ? "左白 → 右黑" : "左黑 → 右白";
+#else
+        const char *ramp_direction = "左黑 → 右白";
+#endif
+        ui_text(fb, 48, 828, 20, ramp_direction, EPD_DRAW_ALIGN_LEFT, false);
         return;
     }
     if (s_page == SETTINGS_UPGRADE) {
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         back_header(fb, PICO_SETTINGS_TEXT("系统升级", "System update"));
         settings_group_frame(fb, SETTINGS_GROUP_Y, RESCUE_UPGRADE_ROWS, SETTINGS_ROW_H);
         const int cy = SETTINGS_GROUP_Y + SETTINGS_ROW_H / 2;
@@ -1809,8 +1999,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         settings_menu_line(fb, 60, cy, "保存当前配置到 TF 卡", NULL, false);
         settings_menu_line(fb, 60, cy + SETTINGS_ROW_H,
                            s_config_confirm ? PICO_SETTINGS_TEXT("确认恢复配置", "Confirm restore") : "从 TF 卡恢复配置", NULL, false);
-        if (s_notice[0]) ui_text(fb, 48, 486, 21, s_notice, EPD_DRAW_ALIGN_LEFT, false);
-        ui_text(fb, 48, 567, 19, "备份含 WiFi 密码，请妥善保管 TF 卡。", EPD_DRAW_ALIGN_LEFT, false);
+        settings_notice_card(fb, 464, s_notice, "备份含 WiFi 密码，请妥善保管 TF 卡。");
         return;
     }
     if (s_page == SETTINGS_BLE_SCAN) {
@@ -2266,7 +2455,12 @@ static bool settings_drag_present(app_ctx_t *ctx) {
         s_scroll_drag_consumed=false;
     } else {
         settings_drag_blit(ctx);
-        const EpdWaveform* motion=display_settings_motion_waveform();
+        const EpdWaveform* motion =
+#if KIIKO_S31_SINGLE_READER
+            display_settings_scroll_waveform();
+#else
+            display_settings_motion_waveform();
+#endif
         // 仅变化像素加强擦除，未变白底和静止字均保持，避免按住拖动时整片白闪。
         // Strengthen changed-pixel erasure while holding unchanged backgrounds/glyphs, avoiding whole-background flashes during held dragging.
         guard_draw_result(ctx->hl,update_display_area_diff_with(ctx->hl,
@@ -2345,7 +2539,16 @@ static bool ble_receive_feedback(void) {
 }
 
 static app_redraw_t profile_editor_paint(app_ctx_t *ctx, bool field);
-static app_redraw_t reset_tick(void) {
+static void settings_restart(app_ctx_t *ctx) {
+#if KIIKO_S31_SINGLE_READER
+    (void)ui_loading_centered_show(ctx->hl, PICO_SETTINGS_TEXT("正在重启", "Restarting"));
+#else
+    (void)ctx;
+#endif
+    esp_restart();
+}
+
+static app_redraw_t reset_tick(app_ctx_t *ctx) {
     s_reset_pending=false;
     read_pico_transfer_status_t state;read_pico_transfer_get_status(&state);
     esp_err_t error=ESP_ERR_INVALID_STATE;
@@ -2358,7 +2561,7 @@ static app_redraw_t reset_tick(void) {
             error=app_factory_reset();
         }
     }
-    if(error==ESP_OK) {esp_restart();return APP_REDRAW_NONE;}
+    if(error==ESP_OK) {settings_restart(ctx);return APP_REDRAW_NONE;}
     s_reset_confirm=false;
     snprintf(s_reset_notice,sizeof(s_reset_notice),"恢复未完成，请稍后重试：%s",esp_err_to_name(error));
     return APP_REDRAW_PAGE;
@@ -2396,10 +2599,12 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         snprintf(s_notice, sizeof(s_notice), "DC 平衡完成");
         render(ctx, ctx->fb);
         enum EpdDrawError dc_result = s_dc_balance_reverse ? display_dc_recover_reverse(ctx->hl) : display_dc_recover(ctx->hl);
+#if !KIIKO_S31_SINGLE_READER
         // 平衡后再整屏全刷一次：灰阶条按完整波形重新落屏，才看得出正反向的差别。
         // One full-screen refresh after the balance re-lands the gray strip with the complete waveform,
         // so forward and reverse results are comparable.
         if (dc_result == EPD_DRAW_SUCCESS) dc_result = update_display_full(ctx->hl);
+#endif
         if (dc_result != EPD_DRAW_SUCCESS) {
             snprintf(s_notice, sizeof(s_notice), "屏幕输出未完成，请稍后重试");
             return APP_REDRAW_FULL;
@@ -2409,7 +2614,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
 
     const app_redraw_t lock_preview = lock_style_tick(ctx);
     if (lock_preview != APP_REDRAW_NONE) return lock_preview;
-    if(s_reset_pending && s_page==SETTINGS_FACTORY_RESET)return reset_tick();
+    if(s_reset_pending && s_page==SETTINGS_FACTORY_RESET)return reset_tick(ctx);
     if (s_page == SETTINGS_PIN_ENTRY) return pin_setup_tick(ctx);
     if (s_page == SETTINGS_TEXT_EDIT) {
         if (ctx->consumed) return APP_REDRAW_NONE;
@@ -2453,14 +2658,21 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
     (void)ctx;
     if (s_boot_pending) {
         s_boot_pending = false;
+#if KIIKO_BOARD_METALIO47
+        const esp_err_t error = app_enter_download();
+        if (error != ESP_OK)
+            snprintf(s_notice, sizeof(s_notice), "%s", esp_err_to_name(error));
+        return APP_REDRAW_PAGE;
+#else
         pmu_selftest_prepare_powerdown();
         uint8_t req[2] = {0, 0};
         esp_err_t error = read_pico_pmu_cmd(PMU_CMD_HOST_REQUEST_RESET, req, sizeof(req));
         if (error != ESP_OK) ESP_LOGW(TAG, "BOOT PMU notice: %s", esp_err_to_name(error));
         REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
         esp_restart(); return APP_REDRAW_NONE;
+#endif
     }
-    if (s_upgrade_restart) { s_upgrade_restart = false; esp_restart(); return APP_REDRAW_NONE; }
+    if (s_upgrade_restart) { s_upgrade_restart = false; settings_restart(ctx); return APP_REDRAW_NONE; }
     if (s_page == SETTINGS_UPGRADE) {
 #ifdef PICO_MAINTENANCE_BOOTSTRAP
         if (s_rescue_write_pending) {
@@ -2473,7 +2685,9 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
             return APP_REDRAW_PAGE;
         }
 #endif
+#if !KIIKO_S31_SINGLE_READER
         if (s_upgrade_job != UPGRADE_JOB_NONE) return upgrade_start_pending();
+#endif
         if (s_local_pending) {
             s_local_pending = false;
             esp_err_t error = pico_ota_install(PICO_OTA_UPDATE_PATH, s_upgrade_notice, sizeof(s_upgrade_notice));
@@ -2482,7 +2696,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         }
         pico_online_get_status(&s_update);
         if (s_update.state == PICO_UPDATE_READY && !s_update.busy) {
-            if (pico_online_commit() == ESP_OK) { esp_restart(); return APP_REDRAW_NONE; }
+            if (pico_online_commit() == ESP_OK) { settings_restart(ctx); return APP_REDRAW_NONE; }
             pico_online_get_status(&s_update);
         }
         uint32_t now = esp_timer_get_time() / 1000;
@@ -2560,15 +2774,23 @@ save_text:
         snprintf(s_editor_notice, sizeof(s_editor_notice), "请先选择候选字");
         return APP_REDRAW_PAGE;
     }
-    if (s_editor_signature) app_settings_set_status_signature(s_editor);
+    if (s_editor_collage) app_settings_set_collage_name(s_editor);
+    else if (s_editor_signature) app_settings_set_status_signature(s_editor);
     else if (s_editor[0]) app_settings_set_device_name(s_editor);
     else { snprintf(s_editor_notice, sizeof(s_editor_notice), "设备名称不能为空"); return APP_REDRAW_PAGE; }
-    const char *saved = s_editor_signature ? app_settings_status_signature() : app_settings_device_name();
+    const char *saved = s_editor_collage ? app_settings_collage_name()
+        : s_editor_signature ? app_settings_status_signature() : app_settings_device_name();
     if (strcmp(saved, s_editor)) {
         snprintf(s_editor_notice, sizeof(s_editor_notice), "保存失败，请检查设置存储空间");
         return APP_REDRAW_PAGE;
     }
     ui_keyboard_end();
+    if (s_editor_collage) {
+        s_editor_collage = false;
+        s_page = SETTINGS_LOCK_STYLE;
+        lock_style_refresh();
+        return APP_REDRAW_PAGE;
+    }
     s_page = s_editor_signature ? SETTINGS_MAIN : SETTINGS_PROFILE;
     return APP_REDRAW_PAGE;
 }
@@ -2652,7 +2874,6 @@ static app_redraw_t settings_open_item(app_ctx_t *ctx, settings_item_id_t id) {
         if (!app_settings_set_battery_percent(!app_settings_battery_percent()))
             snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
         break;
-    case SETTING_NIGHT: s_page = SETTINGS_NIGHT_THEME; break;
     case SETTING_REFRESH: s_page = SETTINGS_MAIN_REFRESH; break;
     case SETTING_WIFI: {
         extern const app_desc_t app_transfer;
@@ -2671,12 +2892,16 @@ static app_redraw_t settings_open_item(app_ctx_t *ctx, settings_item_id_t id) {
     case SETTING_SYNC: devsync_open(); break;
     case SETTING_TIME: s_page = SETTINGS_TIME; break;
     case SETTING_LANGUAGE: s_page = SETTINGS_LANGUAGE; break;
+    case SETTING_FRONTLIGHT: s_page = SETTINGS_FRONTLIGHT; break;
+    case SETTING_KEYS: s_page = SETTINGS_KEYS; break;
     case SETTING_SOUND: {
         const bool enabled = !app_settings_sound_feedback();
         if (!app_settings_set_sound_feedback(enabled))
             snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
+#if !KIIKO_BOARD_METALIO47
         else if (!enabled)
             read_pico_buzzer_feedback_stop();
+#endif
         break;
     }
     case SETTING_LOCK_STYLE:
@@ -2791,8 +3016,15 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 5, SETTINGS_ROW_H);
         if (choice < 0) return APP_REDRAW_NONE;
+        const int prev = (int)app_settings_pin_grace_code();
+        if (choice == prev) return APP_REDRAW_NONE;
         app_settings_set_pin_grace_code(choice);
+#if KIIKO_S31_SINGLE_READER
+        s_settings_control_dirty = settings_check_pair_dirty(prev < 5 ? prev : -1, choice);
+        return APP_REDRAW_AREA;
+#else
         return APP_REDRAW_PAGE;
+#endif
     }
 
     if (s_page == SETTINGS_DC_BALANCE) {
@@ -2817,7 +3049,7 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     }
     if (s_page == SETTINGS_UPGRADE) {
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
         const int item = settings_group_hit(ev, SETTINGS_GROUP_Y, RESCUE_UPGRADE_ROWS, SETTINGS_ROW_H);
 #ifdef PICO_MAINTENANCE_BOOTSTRAP
@@ -2913,6 +3145,52 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         if (redraw != APP_REDRAW_NONE) return redraw;
     }
     if (ev->type != UI_GESTURE_TAP) return APP_REDRAW_NONE;
+#if KIIKO_S31_SINGLE_READER
+    if (s_page == SETTINGS_KEYS) {
+        const int row = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
+        if (row < 0) return APP_REDRAW_NONE;
+        const bool clear_notice = s_notice[0] != 0;
+        s_notice[0] = 0;
+        const bool enabled = row == 0 ? !app_settings_sound_feedback() : !metalio_haptic_enabled();
+        const bool saved = row == 0 ? app_settings_set_sound_feedback(enabled) : metalio_haptic_set_enabled(enabled);
+        if (!saved) {
+            snprintf(s_notice, sizeof(s_notice), "%s", PICO_SETTINGS_TEXT("保存失败，请重试", "Could not save. Try again."));
+            return APP_REDRAW_PAGE;
+        }
+        if (row == 0) {
+            if (!enabled) metalio_touch_sound_clear();
+            metalio_touch_feedback(enabled ? METALIO_TOUCH_ON : METALIO_TOUCH_OFF, true);
+        } else {
+            ui_s31_switch_feedback(enabled);
+        }
+        if (clear_notice) return APP_REDRAW_PAGE;
+        s_settings_control_dirty = settings_switch_dirty(SETTINGS_GROUP_Y + row * SETTINGS_ROW_H, SETTINGS_ROW_H);
+        return APP_REDRAW_AREA;
+    }
+    if (s_page == SETTINGS_FRONTLIGHT) {
+        if (settings_group_hit(ev, SETTINGS_GROUP_Y, 1, SETTINGS_ROW_H) >= 0) {
+            metalio_frontlight_toggle();
+            ui_s31_switch_feedback(metalio_frontlight_enabled());
+            s_settings_control_dirty = settings_switch_dirty(SETTINGS_GROUP_Y, SETTINGS_ROW_H);
+            return APP_REDRAW_AREA;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int top = 420 + i * 160;
+            const EpdRect lower = {36, top, 296, 66}, higher = {352, top, 296, 66};
+            const int change = ui_rect_hit(higher, ev->x0, ev->y0) ? 10 :
+                               ui_rect_hit(lower, ev->x0, ev->y0) ? -10 : 0;
+            if (!change) continue;
+            int brightness = metalio_brightness(), warmth = metalio_warmth();
+            int *value = i ? &warmth : &brightness;
+            *value += change;
+            if (*value < 0) *value = 0;
+            if (*value > 100) *value = 100;
+            metalio_frontlight_save(brightness, warmth);
+            return APP_REDRAW_PAGE;
+        }
+        return APP_REDRAW_NONE;
+    }
+#endif
     if (s_page == SETTINGS_LANGUAGE) {
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
         if (choice < 0) return APP_REDRAW_NONE;
@@ -2952,8 +3230,17 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     if (s_page == SETTINGS_AUTO_LOCK) {
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 4, SETTINGS_ROW_H);
         if (choice < 0) return APP_REDRAW_NONE;
+        int prev = -1;
+        for (int i = 0; i < 4; ++i)
+            if (app_settings_auto_lock_minutes() == s_auto_lock_minutes[i]) prev = i;
+        if (choice == prev) return APP_REDRAW_NONE;
         app_settings_set_auto_lock_minutes(s_auto_lock_minutes[choice]);
+#if KIIKO_S31_SINGLE_READER
+        s_settings_control_dirty = settings_check_pair_dirty(prev, choice);
+        return APP_REDRAW_AREA;
+#else
         return APP_REDRAW_PAGE;
+#endif
     }
 
     if (s_page == SETTINGS_SYSTEM_FONT) {
@@ -2983,74 +3270,44 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     }
     if (s_page == SETTINGS_NAV_STYLE) {
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, APP_NAV_STYLE_COUNT, SETTINGS_ROW_H);
-        if (choice < 0 || choice == (int)app_settings_nav_style()) return APP_REDRAW_NONE;
-        if (!app_settings_set_nav_style(choice)) snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
-        else s_notice[0] = 0;
-        return APP_REDRAW_PAGE;
-    }
-    if (s_page == SETTINGS_NIGHT_THEME) {
-        const int mode = settings_group_hit(ev, SETTINGS_GROUP_Y, 3, SETTINGS_ROW_H);
-        if (mode >= 0) {
-            const bool previous = app_settings_night_mode();
-            if (!app_settings_set_night_preference((app_night_mode_t)mode))
-                snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
-            else s_notice[0] = 0;
-            if (previous != app_settings_night_mode()) {
-                display_request_full_refresh();
-                return APP_REDRAW_FULL;
-            }
+        const int prev = (int)app_settings_nav_style();
+        if (choice < 0 || choice == prev) return APP_REDRAW_NONE;
+        const bool had_notice = s_notice[0] != 0;
+        if (!app_settings_set_nav_style(choice)) {
+            snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
             return APP_REDRAW_PAGE;
         }
-        const int row = settings_group_hit(ev, NIGHT_SETTINGS_HOURS_Y, 2, SETTINGS_ROW_H);
-        if (row < 0) return APP_REDRAW_NONE;
-        s_night_edit_end = row != 0;
-        s_night_edit_value = app_settings_night_start(s_night_edit_end);
         s_notice[0] = 0;
-        s_page = SETTINGS_NIGHT_TIME;
-        return APP_REDRAW_PAGE;
-    }
-    if (s_page == SETTINGS_NIGHT_TIME) {
-        if (ui_rect_hit(night_save_button, ev->x0, ev->y0) && ui_rect_hit(night_save_button, ev->x, ev->y)) {
-            if (s_night_edit_value == app_settings_night_start(!s_night_edit_end)) {
-                snprintf(s_notice, sizeof(s_notice), "%s", PICO_SETTINGS_TEXT("两段开始时间不能相同", "Choose different start times"));
-                return APP_REDRAW_PAGE;
-            }
-            const bool previous = app_settings_night_mode();
-            if (!app_settings_set_night_start(s_night_edit_end, s_night_edit_value)) {
-                snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
-                return APP_REDRAW_PAGE;
-            }
-            s_notice[0] = 0;
-            s_page = SETTINGS_NIGHT_THEME;
-            if (previous != app_settings_night_mode()) {
-                display_request_full_refresh();
-                return APP_REDRAW_FULL;
-            }
-            return APP_REDRAW_PAGE;
-        }
-        for (int i = 0; i < 4; ++i) {
-            const EpdRect key = night_step_rect(i >= 2, i % 2 == 0);
-            if (!ui_rect_hit(key, ev->x0, ev->y0) || !ui_rect_hit(key, ev->x, ev->y)) continue;
-            unsigned hour = s_night_edit_value / 60, minute = s_night_edit_value % 60;
-            if (i >= 2) minute = (minute + (i % 2 ? 59 : 1)) % 60;
-            else hour = (hour + (i % 2 ? 23 : 1)) % 24;
-            s_night_edit_value = hour * 60 + minute;
-            // Imported system fonts can use wider digits than the adjustment button.
-            s_settings_control_dirty = (EpdRect){84, 440, 516, 134};
+#if KIIKO_S31_SINGLE_READER
+        if (!had_notice) {
+            s_settings_control_dirty = settings_check_pair_dirty(prev, choice);
             return APP_REDRAW_AREA;
         }
-        return APP_REDRAW_NONE;
+#else
+        (void)had_notice;
+#endif
+        return APP_REDRAW_PAGE;
     }
     if (s_page == SETTINGS_MAIN_REFRESH) {
         const int mode = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
         if (mode >= 0) {
+            const int prev = app_settings_main_refresh_mode() == APP_MAIN_REFRESH_WATER ? 1 : 0;
+            if (mode == prev) return APP_REDRAW_NONE;
             app_settings_set_main_refresh_mode(mode ? APP_MAIN_REFRESH_WATER : APP_MAIN_REFRESH_NORMAL);
+#if KIIKO_S31_SINGLE_READER
+            s_settings_control_dirty = settings_check_pair_dirty(prev, mode);
+            return APP_REDRAW_AREA;
+#else
             return APP_REDRAW_PAGE;
+#endif
         }
         const int toggle = settings_group_hit(ev, SETTINGS_REFRESH_SWITCH_Y, 1, SETTINGS_ROW_H);
         if (toggle < 0) return APP_REDRAW_NONE;
         app_settings_set_home_full_refresh(!app_settings_home_full_refresh());
-        s_settings_control_dirty = settings_switch_rect(SETTINGS_REFRESH_SWITCH_Y + SETTINGS_ROW_H / 2);
+#if KIIKO_S31_SINGLE_READER
+        ui_s31_switch_feedback(app_settings_home_full_refresh());
+#endif
+        s_settings_control_dirty = settings_switch_dirty(SETTINGS_REFRESH_SWITCH_Y, SETTINGS_ROW_H);
         return APP_REDRAW_AREA;
     }
     if (s_page == SETTINGS_SYSTEM_SIZE) {
@@ -3081,7 +3338,7 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
             s_page = SETTINGS_LOCK_STYLE_FULLSCREEN;
             return APP_REDRAW_PAGE;
         }
-        const uint8_t selected = app_settings_lock_style();
+        const uint8_t selected = s_lock_reader ? app_settings_reader_lock_style() : app_settings_lock_style();
         if (!s_lock_reader && ui_lock_pattern_style(selected)) {
             if (ui_rect_hit(lock_pattern_source_rect(0), ev->x0, y))
                 return settings_open_lock_image(ctx, selected);
@@ -3093,6 +3350,18 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
                     snprintf(s_notice, sizeof(s_notice), "图源保存失败");
                 return APP_REDRAW_PAGE;
             }
+        } else if (selected == APP_LOCK_TICKET) {
+            for (int i = 0; i < 2; ++i) {
+                if (!ui_rect_hit(lock_pattern_source_rect(i), ev->x0, y)) continue;
+                s_notice[0] = 0;
+                if (app_settings_set_ticket_dark(i == 1)) lock_style_refresh();
+                else snprintf(s_notice, sizeof(s_notice), "保存失败，请重试");
+                return APP_REDRAW_PAGE;
+            }
+        } else if (!s_lock_reader && selected == APP_LOCK_COLLAGE &&
+                   ui_rect_hit(lock_pattern_source_rect(0), ev->x0, y)) {
+            collage_name_editor_open();
+            return APP_REDRAW_PAGE;
         }
         if (ui_rect_hit(lock_style_choice(0), ev->x0, y))
             return settings_open_lock_image(ctx, s_lock_reader ? APP_LOCK_PNG_COVER : APP_LOCK_WALLPAPER);
@@ -3114,6 +3383,14 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         switch (settings_group_hit(ev, SETTINGS_TIME_ROWS_Y, 3, SETTINGS_ROW_H)) {
         case 0:
             app_settings_set_clock_12h(!app_settings_clock_12h());
+#if KIIKO_S31_SINGLE_READER
+            ui_s31_switch_feedback(!app_settings_clock_12h());
+            {
+                const int sw_bottom = SETTINGS_TIME_ROWS_Y + SETTINGS_ROW_H / 2 + 21;
+                s_settings_control_dirty = (EpdRect){36, 286, 612, sw_bottom - 286};
+                return APP_REDRAW_AREA;
+            }
+#endif
             break;
         case 1:
             s_sync_pending = true;
@@ -3147,10 +3424,33 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         return APP_REDRAW_NONE;
     }
     if (s_page == SETTINGS_POWER_SLEEP) {
+#if KIIKO_BOARD_METALIO47
+        static const app_lock_sleep_mode_t modes[] = {
+            APP_LOCK_SLEEP_TIMED,
+            APP_LOCK_SLEEP_DEEP_NOW,
+            APP_LOCK_SLEEP_OFF,
+            APP_LOCK_SLEEP_KEEP_LIGHT,
+        };
+        const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 4, SETTINGS_ROW_H);
+        if (choice < 0 || choice >= 4) return APP_REDRAW_NONE;
+        const app_lock_sleep_mode_t current = app_settings_lock_sleep_mode();
+        int prev = 0;
+        for (int i = 0; i < 4; ++i)
+            if (modes[i] == current) prev = i;
+        if (choice == prev) return APP_REDRAW_NONE;
+        (void)app_settings_set_lock_sleep_mode(modes[choice]);
+#if KIIKO_S31_SINGLE_READER
+        s_settings_control_dirty = settings_check_pair_dirty(prev, choice);
+        return APP_REDRAW_AREA;
+#else
+        return APP_REDRAW_PAGE;
+#endif
+#else
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
         if (choice < 0) return APP_REDRAW_NONE;
         app_settings_set_staged_shutdown(choice == 0);
         return APP_REDRAW_PAGE;
+#endif
     }
     if (s_page == SETTINGS_CONFIG) {
         const int choice = settings_group_hit(ev, SETTINGS_GROUP_Y, 2, SETTINGS_ROW_H);
@@ -3215,6 +3515,9 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
 
         if (l.toggle_top >= 0 && settings_group_hit(ev, l.toggle_top, 1, BLE_ROW_H) == 0) {
             app_settings_set_ble_turner(!app_settings_ble_turner());
+#if KIIKO_S31_SINGLE_READER
+            ui_s31_switch_feedback(app_settings_ble_turner());
+#endif
             // 明确关掉时把失败计数和原因一起清掉：否则自锁之后用户没有重试的途径。
             // Switching it off explicitly clears the failure count and reason; without this a
             // self-locked stack leaves the user no way to try again.
@@ -3238,7 +3541,10 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
         }
         if (settings_group_hit(ev, l.reverse_top, 1, BLE_ROW_H) == 0) {
             app_settings_set_ble_reverse(!app_settings_ble_reverse());
-            s_settings_control_dirty = settings_switch_rect(l.reverse_top + BLE_ROW_H / 2);
+#if KIIKO_S31_SINGLE_READER
+            ui_s31_switch_feedback(app_settings_ble_reverse());
+#endif
+            s_settings_control_dirty = settings_switch_dirty(l.reverse_top, BLE_ROW_H);
             return APP_REDRAW_AREA;
         }
         for (int i = 0; i < 2; ++i) {
@@ -3313,10 +3619,17 @@ static app_redraw_t settings_handle_gesture(app_ctx_t *ctx, const ui_gesture_eve
     if (index < 0) return APP_REDRAW_NONE;
     const settings_item_t *item = &group->items[index];
     const bool had_notice = s_notice[0] != 0;
+#if KIIKO_S31_SINGLE_READER
+    const bool was_enabled = item->toggle && main_setting_switch(item->id);
+#endif
     const app_redraw_t redraw = settings_open_item(ctx, item->id);
+#if KIIKO_S31_SINGLE_READER
+    if (item->toggle && was_enabled != main_setting_switch(item->id))
+        ui_s31_switch_feedback(!was_enabled);
+#endif
     if (item->toggle && redraw == APP_REDRAW_PAGE && s_page == SETTINGS_MAIN &&
         !had_notice && !s_notice[0]) {
-        s_settings_control_dirty = settings_switch_rect(SETTINGS_MAIN_Y + index * SETTINGS_ROW_H + SETTINGS_ROW_H / 2);
+        s_settings_control_dirty = settings_switch_dirty(SETTINGS_MAIN_Y + index * SETTINGS_ROW_H, SETTINGS_ROW_H);
         return APP_REDRAW_AREA;
     }
     return redraw;
@@ -3326,9 +3639,13 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     const bool tap = ev->type == UI_GESTURE_TAP && s_page != SETTINGS_TEXT_EDIT &&
         s_page != SETTINGS_PIN_ENTRY && !ctx->request_app && !ctx->request_return;
     const app_redraw_t redraw = settings_handle_gesture(ctx, ev);
+#if !KIIKO_BOARD_METALIO47
     if (tap && (redraw != APP_REDRAW_NONE || ctx->request_app || ctx->request_return) &&
         app_settings_sound_feedback())
         read_pico_buzzer_feedback_play(READ_PICO_BUZZER_BUTTON);
+#else
+    (void)tap;
+#endif
     return redraw;
 }
 
@@ -3382,10 +3699,14 @@ static app_redraw_t on_key(app_ctx_t *ctx, int key) {
     if(s_page==SETTINGS_SHELF_STYLE&&s_shelf_style_from_manage)return shelf_style_finish(ctx);
     if (s_page == SETTINGS_LOCK_STYLE_FULLSCREEN) { s_page = SETTINGS_LOCK_STYLE; return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_AVATAR) { s_page = SETTINGS_PROFILE; return APP_REDRAW_PAGE; }
-    if (s_page == SETTINGS_TEXT_EDIT) { ui_keyboard_end(); s_page = s_editor_signature ? SETTINGS_MAIN : SETTINGS_PROFILE; return APP_REDRAW_PAGE; }
+    if (s_page == SETTINGS_TEXT_EDIT) {
+        ui_keyboard_end();
+        if (s_editor_collage) { s_editor_collage = false; s_page = SETTINGS_LOCK_STYLE; lock_style_refresh(); }
+        else s_page = s_editor_signature ? SETTINGS_MAIN : SETTINGS_PROFILE;
+        return APP_REDRAW_PAGE;
+    }
     if (s_page == SETTINGS_PROFILE) { s_page = SETTINGS_MAIN; (void)read_pico_transfer_get_saved_wifi(s_main_wifi,&s_main_wifi_saved); return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_TIME_EDIT) { s_page = SETTINGS_TIME; return APP_REDRAW_PAGE; }
-    if (s_page == SETTINGS_NIGHT_TIME) { s_notice[0] = 0; s_page = SETTINGS_NIGHT_THEME; return APP_REDRAW_PAGE; }
     if (s_page == SETTINGS_SYSTEM_SIZE || s_page == SETTINGS_PIN_GRACE) {
         s_notice[0] = 0;
         s_page = s_page == SETTINGS_SYSTEM_SIZE ? SETTINGS_SYSTEM_FONT : SETTINGS_LOCK_PIN;
@@ -3438,13 +3759,28 @@ static bool settings_navigation_enabled(app_ctx_t *ctx) {
 static void settings_present_frame(app_ctx_t *ctx, bool group_only) {
     if (group_only) {
         const EpdRect pager = settings_index_pager();
+#if KIIKO_S31_SINGLE_READER
+        const int top = 152;
+        const EpdRect body = {0, top, UI_LOCK_WIDTH, pager.y - top};
+        const enum EpdDrawError result = update_display_settings_surface(ctx->hl, body);
+        guard_draw_result(ctx->hl, result);
+        // 数字走书架同款差分；三个按钮底色始终是同一组像素。
+        // Use the shelf's differential scan for the numbers, holding the three button backgrounds.
+        if (result == EPD_DRAW_SUCCESS)
+            guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, pager));
+#else
         const EpdRect body_and_pager = {0, 0, UI_LOCK_WIDTH, pager.y + pager.height};
         guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, body_and_pager));
+#endif
     } else {
         // View changes can replace the pager and the navigation style. Their changed pixels
         // settle in the same pass as the content, without reconditioning the footer background.
         const EpdRect frame = {0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT};
+#if KIIKO_S31_SINGLE_READER
+        guard_draw_result(ctx->hl, update_display_settings_surface(ctx->hl, frame));
+#else
         guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, frame));
+#endif
     }
 }
 
@@ -3457,9 +3793,16 @@ static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
         if (redraw == APP_REDRAW_AREA && !ctx->request_app) {
             display_main_transition_cancel();
             render(ctx, ctx->fb);
+#if KIIKO_S31_SINGLE_READER
+            const enum EpdDrawError error = update_display_ui_surface(ctx->hl, dirty);
+            guard_draw_result(ctx->hl, error);
+            if (error == EPD_DRAW_SUCCESS)
+                guard_draw_result(ctx->hl, update_display_ui_surface(ctx->hl, ui_nav_status_area()));
+#else
             EpdRect regions[1 + UI_STATUS_REGION_COUNT] = {dirty};
             ui_nav_status_regions(regions + 1);
             guard_draw_result(ctx->hl, update_display_ui_rects(ctx->hl, regions, 1 + UI_STATUS_REGION_COUNT, false));
+#endif
             return true;
         }
     }
@@ -3477,6 +3820,11 @@ static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
         keyboard_seen = keyboard;
         confirm_seen = confirm;
         if (redraw == APP_REDRAW_PAGE && display_main_root_switch_active()) {
+#if KIIKO_S31_SINGLE_READER
+            const int bottom = SETTINGS_MAIN_Y + s_settings_groups[s_index_page].count * SETTINGS_ROW_H;
+            const EpdRect modules = {0, SETTINGS_MAIN_Y, UI_LOCK_WIDTH, bottom - SETTINGS_MAIN_Y};
+            display_main_transition_gray_bands(&modules, 1);
+#endif
             settings_drag_reset();
             return false;
         }
@@ -3571,6 +3919,9 @@ const app_desc_t app_device_settings = {
     .title = "设置 Settings", .detail = "显示、连接与设备", .enter_full = false,
     .owns_keys = true, .menu_handle_enabled = no_menu_handle,
     .main_page_visible = main_page_visible,
+#if KIIKO_S31_SINGLE_READER
+    .white_child_transition = true,
+#endif
     .persistent_navigation=true,.navigation_visible=main_page_visible,.navigation_enabled=settings_navigation_enabled,
     .on_enter = on_enter, .on_exit = settings_exit, .on_before_lock = on_before_lock, .render = render, .on_tick = on_tick, .on_gesture = on_gesture, .on_key = on_key,
     .present = settings_present, .on_media_lost=settings_media_lost, .on_media_ready=settings_media_ready,

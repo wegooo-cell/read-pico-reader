@@ -37,7 +37,7 @@
 #define STORAGE_REPAIR_ROOT "/sdcard/kiikoread-recovery"
 #endif
 #define REPAIR_CHUNK 8192u
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #define REPAIR_LABEL BOOK_STORE_FONT_LABEL
 #define REPAIR_SUBTYPE BOOK_STORE_FONT_SUBTYPE
 #define REPAIR_ADDRESS BOOK_STORE_FONT_ADDRESS
@@ -220,7 +220,7 @@ bool app_storage_repair_tick(int64_t now_ms) {
             esp_err_t mounts = book_store_roots(roots, &count);
             unsigned root_errors = book_store_root_errors();
             if (root_errors & BOOK_STORE_ROOT_ERROR_CARD) s_status.card_error = ESP_FAIL;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
             (void)mounts;
             s_status.flash_error = book_store_retry_flash();
 #else
@@ -240,7 +240,7 @@ bool app_storage_repair_tick(int64_t now_ms) {
         if (book_store_flash_ready()) return finish(STORAGE_REPAIR_DONE, ESP_OK);
         if (s_status.card_error != ESP_OK || !partition_valid())
             return fail(ESP_ERR_INVALID_STATE);
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         if (!s_recheck) {
             // Check before reading the snapshot: mounting can update wear-levelling metadata.
             s_status.flash_error = book_store_retry_flash();
@@ -305,20 +305,22 @@ bool app_storage_repair_tick(int64_t now_ms) {
     s_status.erase_started = true;
     esp_err_t erased = esp_partition_erase_range(s_partition, 0, s_partition->size);
     if (erased != ESP_OK) return fail(erased);
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     // The previous failed mount may still be within its normal retry interval.
     s_status.flash_error = book_store_retry_flash();
     if (s_status.flash_error != ESP_OK) return fail(s_status.flash_error);
 #else
+    esp_err_t retried = book_store_retry_flash();
     book_store_root_t roots[BOOK_STORE_ROOT_MAX]; int count = 0;
     esp_err_t mounted = book_store_roots(roots, &count);
-    if (mounted != ESP_OK || !book_store_flash_ready()) return fail(mounted != ESP_OK ? mounted : ESP_FAIL);
+    if (retried != ESP_OK || mounted != ESP_OK || !book_store_flash_ready())
+        return fail(retried != ESP_OK ? retried : mounted != ESP_OK ? mounted : ESP_FAIL);
     s_status.flash_error = ESP_OK;
 #endif
     s_status.progress_error = book_progress_prepare_storage();
     s_status.card_progress = book_progress_using_card_storage();
     book_store_notify_changed(); book_library_invalidate();
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     return finish(STORAGE_REPAIR_DONE, ESP_OK);
 #else
     return finish(s_status.progress_error == ESP_OK ? STORAGE_REPAIR_DONE : STORAGE_REPAIR_FAILED,

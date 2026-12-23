@@ -123,9 +123,10 @@ static enum EpdDrawError animate_ring(EpdiyHighlevelState *hl, int cx, int cy, i
                                      bool during_conversion) {
     const EpdRect bounds = ui_loading_ring_rect(cx, cy, radius);
     const EpdRect physical = continuous_du_rect_from_logical(bounds);
-    bool night = false;
-#if !KIIKO_BOARD_METALIO47
-    night = display_night_active();
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
+    const bool night = display_night_active();
+#else
+    const bool night = false;
 #endif
     const int phases = night ? -continuous_du_light_phases() : continuous_du_dark_phases();
     const uint8_t committed_ink = night ? UI_GRAY_WHITE : UI_GRAY_BLACK;
@@ -293,6 +294,9 @@ static void finish_loading(EpdiyHighlevelState *hl, bool completed) {
     }
     if (completed && (!s_font_ring_started || s_font_ring_error != EPD_DRAW_SUCCESS))
         finish_centered_ring(hl, s_font_ring_error);
+    else if (s_font_ring_error != EPD_DRAW_SUCCESS)
+        guard_draw_result(hl, s_font_ring_error);
+    s_font_ring_started = false;
 }
 
 void ui_loading_centered_finish_labeled(EpdiyHighlevelState *hl) {
@@ -302,6 +306,14 @@ void ui_loading_centered_finish_labeled(EpdiyHighlevelState *hl) {
 void ui_loading_centered_finish(EpdiyHighlevelState *hl, bool completed) {
     finish_loading(hl, completed);
     guard_draw_result(hl, update_display_white(hl));
+}
+
+void ui_loading_centered_stop(EpdiyHighlevelState *hl) {
+    finish_loading(hl, false);
+}
+
+void ui_boot_progress_cancel(void) {
+    s_finish_pending = false;
 }
 
 void ui_boot_progress_finish(EpdiyHighlevelState *hl) {

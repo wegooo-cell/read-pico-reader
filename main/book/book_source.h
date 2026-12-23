@@ -16,7 +16,14 @@
 typedef enum {
     BOOK_KIND_TXT, ///< 文本 / Plain text
     BOOK_KIND_EPUB, ///< EPUB 容器 / EPUB container
+    BOOK_KIND_MOBI, ///< MOBI / PalmDOC 电子书 / MOBI container
+    BOOK_KIND_AZW3, ///< AZW3 / KF8 电子书 / AZW3 (KF8) container
+    BOOK_KIND_FB2, ///< FB2 / FictionBook 2.0 XML
 } book_kind_t;
+static inline bool book_kind_is_structured(book_kind_t kind) {
+    return kind == BOOK_KIND_EPUB || kind == BOOK_KIND_MOBI ||
+           kind == BOOK_KIND_AZW3 || kind == BOOK_KIND_FB2;
+}
 /// 打开并替换当前书源。/ Open and replace the current source.
 esp_err_t book_open(const char *path);
 /// 关闭书源并释放目录。/ Close the source and free its index.
@@ -31,6 +38,7 @@ size_t book_chapter_count(void);
 /// Keep corroborated authored navigation, recovering weak indexes from body headings while retaining spine progress.
 /// TXT目录按需读标题并定位到旧阅读分段内，保留已有进度/书签编号。/ TXT titles load on demand and target offsets inside legacy reading segments, preserving progress/bookmark IDs.
 size_t book_navigation_count(void);
+bool book_navigation_is_fallback(void);
 size_t book_navigation_chapter(size_t position);
 esp_err_t book_navigation_title(size_t position, char *buf, size_t cap);
 const char *book_navigation_anchor(size_t position);
@@ -80,7 +88,7 @@ uint32_t book_chapter_byte_offset(size_t i);
 book_kind_t book_kind(void);
 
 esp_err_t book_chapter_image_dimensions(size_t chapter, const char *src, unsigned *width, unsigned *height);
-#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#if defined(ESP_PLATFORM) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
 /// PICO 正文直接 PNG 的探测和逐行解码。/ Pico inline direct-PNG probe and row decode.
 esp_err_t book_chapter_png_info(size_t chapter, const char *src, size_t *bytes, unsigned *width, unsigned *height);
 esp_err_t book_chapter_png_grayscale(size_t chapter, const char *src, unsigned width, unsigned height, uint8_t *out);

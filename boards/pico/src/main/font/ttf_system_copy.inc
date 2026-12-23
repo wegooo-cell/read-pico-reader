@@ -67,7 +67,7 @@ static void system_copy_try_glyph(system_glyphs_t *glyphs, uint32_t cp, bool req
     glyphs->valid = system_copy_add(glyphs->keep, glyphs->queue, &glyphs->count, id);
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 static void system_copy_visit_label(const char *label, void *context) {
     system_glyphs_t *glyphs = context;
     while (*label) system_copy_try_glyph(glyphs, decode_utf8(&label), true);
@@ -84,14 +84,18 @@ static bool system_copy_collect(uint8_t *keep, uint16_t *queue, uint8_t *scratch
     if (!system_copy_add(keep, queue, &count, 0)) return false;
     system_glyphs_t glyphs = {keep, queue, count, budget > 1024 ? budget - 1024 : 0, true};
     for (uint32_t cp = 0x20; cp <= 0x7e; ++cp) system_copy_try_glyph(&glyphs, cp, true);
-#if KIIKO_PICO_RESCUE_LAYOUT
-    (void)include_common;
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     ui_locale_visit_labels(system_copy_visit_label, &glyphs);
     system_copy_visit_label("夜间模式电池状态栏签名首页最近阅读继续书架文件管理传输个性化锁屏与电源连接通用维护"
                             "设置保存失败请重试字体加载转换机身空间不足存储卡闪退恢复配置进度书签年月日周基础界面字已保存仅转换些交午协古另己护拒极核池润程端绝被角送错匹国决迁值批"
+                            "正在启动正在重启正在打开书籍正在载入书架"
                             "，。！？、：；（）《》〈〉【】「」『』“”‘’—…·℃°×←→□", &glyphs);
-#else
-    // Legacy layouts retain the larger local fallback repertoire.
+#if KIIKO_PICO_RESCUE_LAYOUT
+    (void)include_common;
+#endif
+#endif
+#if !KIIKO_PICO_RESCUE_LAYOUT
+    // Use remaining space for common glyphs after the interface labels.
     // Prioritize labels, then the bundled outline and bitmap repertoires for titles, filenames and IME.
     for (int cp = 0x7f; cp <= 0x2ffff && glyphs.budget; ++cp) {
         if (cp == 0x10000) cp = 0x20000;
@@ -283,6 +287,32 @@ static bool system_copy_finish(FILE *out, const system_copy_table_t *tables) {
         fflush(out) == 0 && fsync(fileno(out)) == 0;
 }
 
+#if KIIKO_S31_SINGLE_READER
+static esp_err_t system_copy_complete(const system_copy_t *job, const struct stat *source) {
+    enum { BLOCK = 16 * 1024 };
+    uint8_t *buffer = heap_caps_malloc(BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) return ESP_ERR_NO_MEM;
+    FILE *out = fopen(job->path, "wb");
+    bool ok = out != NULL;
+    for (uint32_t offset = 0; ok && offset < (uint32_t)source->st_size;) {
+        size_t count = (uint32_t)source->st_size - offset;
+        if (count > BLOCK) count = BLOCK;
+        ok = file_read_at(offset, buffer, count) && fwrite(buffer, 1, count, out) == count;
+        offset += count;
+    }
+    if (out) {
+        if (ok) ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
+        if (fclose(out)) ok = false;
+    }
+    struct stat latest;
+    ok = ok && stat(job->source, &latest) == 0 &&
+        latest.st_size == source->st_size && latest.st_mtime == source->st_mtime;
+    if (!ok) unlink(job->path);
+    heap_caps_free(buffer);
+    return ok ? ESP_OK : ESP_FAIL;
+}
+#endif
+
 static bool system_copy_current(void *context) {
     system_copy_t *job = context;
     struct stat source, opened;
@@ -294,10 +324,18 @@ static bool system_copy_current(void *context) {
         return false;
     }
 #endif
-    if (cff_outline || font_fd < 0 || num_glyphs < 2 || num_glyphs > UINT16_MAX ||
+    if (font_fd < 0 || num_glyphs < 2 || num_glyphs > UINT16_MAX ||
         stat(job->source, &source) != 0 || fstat(font_fd, &opened) != 0 ||
         source.st_size != opened.st_size || source.st_size < (off_t)sizeof(header) ||
         (uint64_t)source.st_size > UINT32_MAX || !file_read_at(0, header, sizeof(header))) return false;
+#if KIIKO_S31_SINGLE_READER
+    if ((uint64_t)source.st_size <= job->max_bytes) {
+        job->result = system_copy_complete(job, &source);
+        return job->result == ESP_OK;
+    }
+    if (cff_outline) job->result = ESP_ERR_NOT_SUPPORTED;
+#endif
+    if (cff_outline) return false;
     uint32_t source_size = (uint32_t)source.st_size;
 #if KIIKO_PICO_RESCUE_LAYOUT
     if (s_cur->f_pack) source_size = pico_mfpk_length(s_cur->f_pack);
@@ -341,11 +379,21 @@ static bool system_copy_current(void *context) {
     const size_t table_count = sizeof(tables) / sizeof(tables[0]);
     bool fits = false;
     unsigned glyphs = 0, metrics = 0;
-    for (int common = !KIIKO_PICO_RESCUE_LAYOUT; common >= 0 && !fits; --common) {
+#if KIIKO_PICO_RESCUE_LAYOUT
+    const int try_common = 0;
+#elif KIIKO_S31_SINGLE_READER
+    const int try_common = 2;
+#else
+    const int try_common = 1;
+#endif
+    for (int common = try_common; common >= 0 && !fits; --common) {
         memset(keep, 0, (size_t)num_glyphs);
         job->result = ESP_ERR_INVALID_RESPONSE;
 #if KIIKO_PICO_RESCUE_LAYOUT
         const size_t budget = common ? job->max_bytes : job->max_bytes - job->max_bytes / 12;
+#elif KIIKO_S31_SINGLE_READER
+        const size_t budget = common == 2 ? job->max_bytes - job->max_bytes / 12 :
+                              common == 1 ? job->max_bytes - job->max_bytes / 4 : 0;
 #else
         const size_t budget = SIZE_MAX;
 #endif

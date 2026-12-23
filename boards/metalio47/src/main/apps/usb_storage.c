@@ -7,6 +7,9 @@
  * Frozen: Firmware and host never mount SD together, including host eject; never auto-format.
  */
 #include "usb_storage.h"
+#include "app_font_context.h"
+#include "book_shelf_page_cache.h"
+#include "book_source.h"
 #include "ui_avatar.h"
 #include "book_cover_jobs.h"
 #include "book_lock_collage.h"
@@ -99,6 +102,11 @@ static void restore_local(void) {
     if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED) ESP_LOGW(TAG, "SD remount: %s", esp_err_to_name(err));
 }
 
+static void resume_local_media_ui(void) {
+    if (ttf_font_io_pending()) (void)ttf_font_resume_io();
+    (void)app_font_recover_media();
+}
+
 esp_err_t usb_storage_start(void) {
     book_lock_collage_invalidate();
     if (!(book_cover_jobs_quiesce(2000) && ui_avatar_quiesce(2000))) return ESP_ERR_NOT_FINISHED;
@@ -106,13 +114,21 @@ esp_err_t usb_storage_start(void) {
     if (s_active) return ESP_OK;
     read_pico_sd_info_t info = {0};
     if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted) return ESP_ERR_INVALID_STATE;
-    // 字体文件在 SD 上，先关闭句柄再卸载。/ Close the SD-backed font before unmounting.
-    if (!ttf_font_is_builtin()) ttf_font_open_builtin();
+    // 先排空书架页缓存与书籍句柄，再释放 SD 字库及 /flash/sysfont* 代理原文句柄，避免 SD 过渡长期忙碌。
+    // Pause shelf/book readers and close SD/original font handles before unmounting SD.
+    book_shelf_page_pause();
+    book_close();
+    ttf_font_close_embedded();
+    if (!ttf_font_is_builtin()) (void)ttf_font_open_builtin();
+    if (ttf_font_suspend_io() != ESP_OK) return ESP_ERR_NOT_FINISHED;
     esp_err_t err = read_pico_sd_usb_acquire(&s_card);
     if (err != ESP_OK) {
         read_pico_sd_info_t retained={0};
         (void)read_pico_sd_get_info(&retained);
-        if(retained.mounted)return err;
+        if(retained.mounted){
+            if (err != ESP_ERR_NOT_FINISHED) resume_local_media_ui();
+            return err;
+        }
         goto fail;
     }
     // 电脑弹出磁盘时不可让 MSC 驱动自动挂载 /data；本机只通过 read_pico_sd 恢复 /sdcard。
@@ -148,6 +164,7 @@ fail:
 
 esp_err_t usb_storage_stop(void) {
     if (!s_active && !s_storage && !s_usb_ready && !s_msc_ready) {
+        resume_local_media_ui();
         return restore_serial_phy();
     }
     s_cleanup_pending = true;

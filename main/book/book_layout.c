@@ -182,6 +182,7 @@ static const blk_t* block_at(size_t off) {
 #define LINE_RUN_MAX 64u
 static ttf_run_t s_line_runs[LINE_RUN_MAX];
 static size_t s_line_run_count;
+static size_t s_line_visible_off;
 
 void book_layout_set_runs(const html_run_t* runs, size_t count) {
     s_runs = (runs != NULL && count > 0) ? runs : NULL;
@@ -565,9 +566,13 @@ static int begin_heading_weight(const blk_t *block) {
     return old;
 }
 
+static bool s_show_footnotes = true;
 void book_layout_set_inline_images(const html_note_t* notes, size_t count) {
     s_inline_notes = notes;
     s_inline_note_count = count;
+}
+void book_layout_set_show_footnotes(bool show) {
+    s_show_footnotes = show;
 }
 void book_layout_set_image_dims(book_layout_image_dims_fn fn, void* ctx) {
     s_dims_fn = fn;
@@ -625,6 +630,142 @@ static bool inline_icon_at(size_t offset, int* image, int* w, int* h) {
         if (w) *w = iw;
         if (h) *h = ih;
         return true;
+    }
+    return false;
+}
+
+static bool note_cp_is_wrapper_char(uint32_t cp) {
+    return cp <= ' ' || cp == 0xa0 || cp == 0x200b || cp == 0x200c || cp == 0x200d ||
+           cp == 0x2060 || cp == 0xfeff || cp == 0x3000 ||
+           cp == '[' || cp == ']' || cp == '(' || cp == ')' || cp == '{' || cp == '}' ||
+           cp == 0x3014 || cp == 0x3015 || cp == 0xff08 || cp == 0xff09 ||
+           cp == 0x3010 || cp == 0x3011 || cp == 0x300c || cp == 0x300d ||
+           cp == 0xff3b || cp == 0xff3d;
+}
+
+static bool note_cp_is_hws(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == 0xa0 || cp == 0x3000 ||
+           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f;
+}
+
+// Compute compact circular-badge slot width (matching reader_footnote_badge_pill in app_book.c).
+// Returns 0 for non-badge phrase markers so they stay rendered inline with an underline.
+static int inline_badge_slot_width(const char* src, size_t len, int px) {
+    if (!src || !len || len > 32) return 0;
+    uint32_t cps[8];
+    int count = 0;
+    for (size_t i = 0; i < len && count < 8;) {
+        size_t step = codepoint_size(src + i, len - i);
+        if (!step) return 0;
+        uint32_t cp = codepoint_value(src + i, step);
+        i += step;
+        if (note_cp_is_wrapper_char(cp)) continue;
+        cps[count++] = cp;
+    }
+    if (!count || count > 4) return 0;
+    int chars = 0;
+    if (count == 1) {
+        uint32_t c = cps[0];
+        if ((c >= 0x2460 && c <= 0x2468) || (c >= 0x2474 && c <= 0x247c) ||
+            (c >= 0x2488 && c <= 0x2490) || (c >= 0x2776 && c <= 0x277e) ||
+            (c >= '0' && c <= '9') || (c >= 0xff10 && c <= 0xff19) ||
+            c == '*' || c == 0x2020 || c == 0x2021 || c == 0x203b || c == 0x00a7 || c == 0x6ce8) {
+            chars = 1;
+        } else if ((c >= 0x2469 && c <= 0x2473) || (c >= 0x247d && c <= 0x2487) ||
+                   (c >= 0x2491 && c <= 0x249b) || c == 0x277f) {
+            chars = 2;
+        } else return 0;
+    } else {
+        int start = (cps[0] == 0x6ce8) ? 1 : 0;
+        if (count - start <= 0 || count - start > 3) return 0;
+        int val = 0;
+        for (int k = start; k < count; ++k) {
+            int d = -1;
+            if (cps[k] >= '0' && cps[k] <= '9') d = (int)(cps[k] - '0');
+            else if (cps[k] >= 0xff10 && cps[k] <= 0xff19) d = (int)(cps[k] - 0xff10);
+            if (d < 0) return 0;
+            val = val * 10 + d;
+        }
+        if (val > 999) return 0;
+        chars = val >= 100 ? 3 : (val >= 10 ? 2 : 1);
+    }
+    int d = (px > 0 ? px : 44) * 60 / 100;
+    if (d < 24) d = 24;
+    if (d > 30) d = 30;
+    int pw = chars >= 3 ? d + 16 : (chars >= 2 ? d + 8 : d);
+    return pw + 4; // tight 2 px horizontal padding on each side, matching Option A mockup
+}
+
+static bool inline_badge_bounds_for_note(size_t ni, size_t min_off, size_t max_off, int px,
+                                         size_t* out_start, size_t* out_end, int* out_slot_w) {
+    if (s_vertical || ni >= s_inline_note_count || s_inline_notes[ni].image >= 0) return false;
+    const size_t moff = s_inline_notes[ni].marker_offset;
+    const size_t mlen = s_inline_notes[ni].marker_len;
+    if (!mlen || moff < min_off || moff + mlen > max_off || moff + mlen > s_len) return false;
+    int slot_w = inline_badge_slot_width(s_text + moff, mlen, px);
+    if (slot_w <= 0) return false;
+    size_t start = moff;
+    size_t scan = start;
+    size_t floor_off = (start > min_off && start - min_off > 6) ? start - 6 : min_off;
+    while (scan > floor_off) {
+        size_t p = scan;
+        do { --p; } while (p > floor_off && ((unsigned char)s_text[p] & 0xc0) == 0x80);
+        size_t step = codepoint_size(s_text + p, scan - p);
+        if (!step || p + step != scan) break;
+        if (!note_cp_is_hws(codepoint_value(s_text + p, step))) break;
+        start = p;
+        scan = p;
+    }
+    size_t end = moff + mlen;
+    if (end < max_off && end < s_len) {
+        size_t step = codepoint_size(s_text + end, max_off - end);
+        if (step && note_cp_is_hws(codepoint_value(s_text + end, step))) {
+            size_t after = end + step;
+            if (after <= max_off && after < s_len) {
+                size_t astep = codepoint_size(s_text + after, s_len - after);
+                if (astep) {
+                    uint32_t acp = codepoint_value(s_text + after, astep);
+                    if (acp >= 0x2e80 && acp <= 0xffef) end = after;
+                }
+            }
+        }
+    }
+    if (out_start) *out_start = start;
+    if (out_end) *out_end = end;
+    if (out_slot_w) *out_slot_w = s_show_footnotes ? slot_w : -1;
+    return true;
+}
+
+static bool inline_badge_at_pos(size_t pos, size_t min_off, size_t limit, int px,
+                                size_t* out_len, int* out_slot_w) {
+    if (s_vertical || !s_inline_note_count || !s_inline_notes) return false;
+    unsigned char c = (unsigned char)s_text[pos];
+    if (c >= 0x80) {
+        size_t n = codepoint_size(s_text + pos, limit - pos);
+        if (!n) return false;
+        uint32_t cp = codepoint_value(s_text + pos, n);
+        if (!note_cp_is_wrapper_char(cp) && !note_cp_is_hws(cp) &&
+            !(cp >= 0xff10 && cp <= 0xff19) &&
+            !(cp >= 0x2460 && cp <= 0x249b) && !(cp >= 0x2776 && cp <= 0x277f) &&
+            cp != 0x6ce8 && cp != 0x2020 && cp != 0x2021 && cp != 0x203b && cp != 0x00a7) {
+            return false;
+        }
+    } else if (!(c == '[' || c == '(' || c == '{' || c == ' ' || c == '\t' ||
+                 c == '*' || (c >= '0' && c <= '9'))) {
+        return false;
+    }
+    for (size_t ni = 0; ni < s_inline_note_count; ++ni) {
+        if (s_inline_notes[ni].image >= 0) continue;
+        const size_t moff = s_inline_notes[ni].marker_offset;
+        if (moff < pos || moff - pos > 6) continue;
+        size_t bs = 0, be = 0;
+        int sw = 0;
+        if (!inline_badge_bounds_for_note(ni, min_off, limit, px, &bs, &be, &sw)) continue;
+        if (bs == pos && be > pos) {
+            if (out_len) *out_len = be - bs;
+            if (out_slot_w) *out_slot_w = sw;
+            return true;
+        }
     }
     return false;
 }
@@ -1123,8 +1264,19 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         // to the next line.
         if (cp == 0xFFFC) {
             int iw = 0, ih = 0;
-            if (!inline_icon_at(end, NULL, &iw, &ih)) iw = *px;
-            int64_t cand = width + iw + (end > visible_off && !*heading ? s_tracking_px : 0);
+            bool is_icon = inline_icon_at(end, NULL, &iw, &ih);
+            if (is_icon && !s_show_footnotes) {
+                if (!line_append(end - visible_off, glyph, n)) return false;
+                last_width = width;
+                last_start = end;
+                end += n;
+                before_last_ink = ink_end; before_last_ink_width = ink_width;
+                ink_end = end; ink_width = width; ink_stretch = stretch; ink_shrink = shrink;
+                previous_word = false;
+                continue;
+            }
+            if (!is_icon) iw = *px;
+            int64_t cand = width + iw + (glyph_count > 0 && !*heading ? s_tracking_px : 0);
             if (cand < 0) return false;
             if (cand > available && end != visible_off) {
                 s_line[end - visible_off] = 0;
@@ -1142,13 +1294,42 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
             previous_word = false;
             continue;
         }
+        // 短注号角标按紧凑圆丸槽宽排版，跳过原文字形及紧贴的空白，避免前后出现大段留白。
+        // Reserve the compact pill width for short footnote badges so surrounding prose stays tight.
+        {
+            size_t badge_len = 0;
+            int badge_w = 0;
+            if (inline_badge_at_pos(end, visible_off, limit, *px, &badge_len, &badge_w)) {
+                const bool hidden = badge_w < 0;
+                const int eff_w = hidden ? 0 : badge_w;
+                int64_t cand = width + eff_w + (!hidden && glyph_count > 0 && !*heading ? s_tracking_px : 0);
+                if (cand < 0) return false;
+                if (cand > available && end != visible_off) {
+                    s_line[end - visible_off] = 0;
+                    break;
+                }
+                if (!line_append(end - visible_off, s_text + end, badge_len)) return false;
+                last_width = width;
+                width = cand;
+                if (!hidden) {
+                    ++glyph_count;
+                    last_cp = 0xFFFC;
+                }
+                last_start = end;
+                end += badge_len;
+                before_last_ink = ink_end; before_last_ink_width = ink_width;
+                ink_end = end; ink_width = width; ink_stretch = stretch; ink_shrink = shrink;
+                previous_word = false;
+                continue;
+            }
+        }
         // 每个字都按自己那一段的字体量宽：行宽、字距和对齐算法一个字没改。
         // Every glyph is measured in its own span's face; width, tracking and alignment math
         // are untouched.
         slot_select_for(end);
         int glyph_advance = ttf_text_width_px(*px, glyph);
         int64_t candidate = width + glyph_advance +
-                            (end > visible_off && !*heading ? s_tracking_px : 0);
+                            (glyph_count > 0 && !*heading ? s_tracking_px : 0);
         if (candidate < 0) return false;
         bool english_body = !s_vertical && !*heading && !*align && english_line;
         if (candidate > available && !(english_body && candidate <= available + shrink)) {
@@ -1181,7 +1362,12 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
                 if (hang > hang_margin - 4) hang = hang_margin - 4;
                 if (hang < 0) hang = 0;
                 int squeeze = glyph_count > 1 ? (glyph_count - 1) * 3 : 0;
-                if (candidate <= (int64_t)available + hang + squeeze) {
+                size_t after_n = end + n < limit
+                    ? codepoint_size(s_text + end + n, limit - (end + n)) : 0;
+                const bool chained_closer = after_n &&
+                    prohibited_line_start(codepoint_value(s_text + end + n, after_n));
+                // 若后一字符仍禁作行首（如 。” 或 ……”），不单独悬挂当前标点，避免右引号孤立落到下一行首。
+                if (!chained_closer && candidate <= (int64_t)available + hang + squeeze) {
                     if (!line_append(end - visible_off, glyph, n)) return false;
                     width = candidate;
                     end += n;
@@ -1237,6 +1423,7 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         if (resume == SIZE_MAX) resume = end;
         end = ink_end; width = ink_width; s_line[end - visible_off] = 0;
     }
+    s_line_visible_off = visible_off;
     line_runs_build(block, visible_off, end);
     *line_width = (int)width;
     *next = resume == SIZE_MAX ? end : resume;
@@ -1619,37 +1806,78 @@ static int layout_step_horizontal(size_t *off_io, size_t *checked, int64_t *used
         if ((uint8_t)s_text[p] != 0xEF || (uint8_t)s_text[p + 1] != 0xBF || (uint8_t)s_text[p + 2] != 0xBC)
             continue;
         int image = -1, iw = 0, ih = 0;
-        if (!inline_icon_at(p, &image, &iw, &ih)) continue;
+        if (!s_show_footnotes || !inline_icon_at(p, &image, &iw, &ih)) continue;
         char prefix[256];
         size_t plen = p - off;
         if (plen >= sizeof(prefix)) plen = sizeof(prefix) - 1;
         memcpy(prefix, s_text + off, plen);
         prefix[plen] = 0;
         int px_w = 0;
-        if (plen) { slot_select_for(off); px_w = ttf_text_width_px(line_px, prefix); }
+        if (plen) {
+            slot_select_for(off);
+            px_w = ttf_text_width_px(line_px, prefix);
+            int points = 0;
+            for (size_t pi = 0; pi < plen; ++pi)
+                if (((unsigned char)prefix[pi] & 0xc0) != 0x80) ++points;
+            if (points > 0) px_w += s_tracking_px * points;
+        }
         int icon_x = rect.x + indent + px_w;
         int icon_y = (int)used + leading + (line_height - ih) / 2;
         if (icon_y < 0) icon_y = 0;
         if (!record_page_image(image, icon_x, icon_y, iw, ih)) return -1;
     }
-    // 文字注号没有图标占位，按行内位置记下命中矩形（宽约一个字）。
-    // Text markers carry no placeholder; record their in-line rect (about one em wide).
+    // 文字注号没有图标占位，按行内位置记下命中矩形（含字距补偿与实际注号宽度）。
+    // Text markers carry no placeholder; record their in-line rect with tracking and marker width.
     for (size_t ni = 0; ni < s_inline_note_count; ++ni) {
         if (s_inline_notes[ni].image >= 0) continue;
-        const size_t marker = s_inline_notes[ni].marker_offset;
-        if (marker < off || marker >= next) continue;
+        const size_t base_off = (s_line_visible_off >= off && s_line_visible_off < next) ? s_line_visible_off : off;
+        size_t marker = s_inline_notes[ni].marker_offset;
+        if (marker < base_off || marker >= next) continue;
+        size_t badge_start = marker, badge_end = marker;
+        int badge_slot_w = 0;
+        (void)inline_badge_bounds_for_note(ni, base_off, next, line_px,
+                                           &badge_start, &badge_end, &badge_slot_w);
         char prefix[256];
-        size_t plen = marker - off;
+        size_t plen = badge_start - base_off;
         if (plen >= sizeof(prefix)) continue;
-        memcpy(prefix, s_text + off, plen);
+        memcpy(prefix, s_text + base_off, plen);
         prefix[plen] = 0;
         int px_w = 0;
-        if (plen) { slot_select_for(off); px_w = ttf_text_width_px(line_px, prefix); }
+        if (plen) {
+            slot_select_for(base_off);
+            px_w = ttf_text_width_px(line_px, prefix);
+            int points = 0;
+            for (size_t pi = 0; pi < plen; ++pi)
+                if (((unsigned char)prefix[pi] & 0xc0) != 0x80) ++points;
+            if (points > 0) px_w += s_tracking_px * points;
+        }
         int marker_x = rect.x + indent + px_w;
+        int marker_w = badge_slot_w > 0 ? badge_slot_w : (badge_slot_w < 0 ? 0 : line_px);
+        size_t mlen = s_inline_notes[ni].marker_len;
+        if (badge_slot_w == 0 && mlen > 0 && marker < next) {
+            size_t avail = next - marker;
+            if (mlen > avail) mlen = avail;
+            char mstr[128];
+            if (mlen < sizeof(mstr)) {
+                memcpy(mstr, s_text + marker, mlen);
+                mstr[mlen] = 0;
+                slot_select_for(marker);
+                int mw = ttf_text_width_px(line_px, mstr);
+                int mpts = 0;
+                for (size_t mi = 0; mi < mlen; ++mi)
+                    if (((unsigned char)mstr[mi] & 0xc0) != 0x80) ++mpts;
+                if (mpts > 1) mw += s_tracking_px * (mpts - 1);
+                if (mw > 0) marker_w = mw;
+            }
+        }
+        if (badge_slot_w >= 0 && marker_w < line_px / 2) marker_w = line_px / 2;
+        if (marker_x < rect.x) marker_x = rect.x;
+        int max_w = rect.x + rect.width - marker_x;
+        if (max_w > 0 && marker_w > max_w) marker_w = max_w;
         int marker_y = (int)used + leading;
         if (marker_y < 0) marker_y = 0;
         if (!record_note_marker(s_count ? s_count - 1 : 0, ni, marker_x, marker_y,
-                                line_px, fit_height)) return -1;
+                                marker_w, fit_height)) return -1;
     }
     if (s_line[0]) {
         s_page_has_text = true;
@@ -2064,7 +2292,7 @@ static void draw_line_with_icons(uint8_t* fb, int x, int baseline, int line_px,
             ++source;
         }
         int iw = 0, ih = 0;
-        if (icon_off != SIZE_MAX && inline_icon_at(icon_off, NULL, &iw, &ih)) cursor += iw;
+        if (icon_off != SIZE_MAX && inline_icon_at(icon_off, NULL, &iw, &ih)) cursor += s_show_footnotes ? iw : 0;
         else cursor += line_px;
         p = q + 3;
     }
@@ -2204,6 +2432,45 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // only the slot each glyph comes from changes.
             int saved_weight = begin_heading_weight(line_block);
             ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
+#if defined(ESP_PLATFORM)
+            size_t probe_starts[16], probe_ends[16], probe_rec[16];
+            int probe_slots[16], probe_x0[16], probe_x1[16], probe_count = 0;
+            const bool probe_ok = s_note_marker_count && s_inline_notes && !line_has_inline_icon(s_line);
+            if (probe_ok) {
+                const size_t line_len = strlen(s_line);
+                const size_t base_off = (s_line_visible_off >= off && s_line_visible_off < next) ? s_line_visible_off : off;
+                for (size_t k = 0; k < s_note_marker_count && probe_count < 16; ++k) {
+                    if (s_note_markers[k].page != page) continue;
+                    const size_t ni = s_note_markers[k].note;
+                    if (ni >= s_inline_note_count || s_inline_notes[ni].image >= 0) continue;
+                    const size_t moff = s_inline_notes[ni].marker_offset;
+                    if (moff < base_off || moff >= next) continue;
+                    size_t bs = moff, be = moff + s_inline_notes[ni].marker_len;
+                    int slot_w = 0;
+                    if (!inline_badge_bounds_for_note(ni, base_off, next, line_px, &bs, &be, &slot_w)) {
+                        bs = moff;
+                        be = moff + s_inline_notes[ni].marker_len;
+                        slot_w = 0;
+                    }
+                    if (be <= bs) continue;
+                    size_t start = bs - base_off;
+                    size_t mlen = be - bs;
+                    if (start >= line_len) continue;
+                    if (mlen > line_len - start) mlen = line_len - start;
+                    if (memcmp(s_line + start, s_text + bs, mlen) != 0) continue;
+                    probe_starts[probe_count] = start;
+                    probe_ends[probe_count] = start + mlen;
+                    probe_slots[probe_count] = slot_w;
+                    probe_x0[probe_count] = INT_MAX;
+                    probe_x1[probe_count] = INT_MIN;
+                    probe_rec[probe_count] = k;
+                    ++probe_count;
+                }
+                if (probe_count)
+                    ttf_draw_set_span_probe(probe_starts, probe_ends, probe_slots,
+                                            probe_x0, probe_x1, probe_count);
+            }
+#endif
             if (line_has_inline_icon(s_line))
                 draw_line_with_icons(fb, x, baseline, line_px, off, next);
             else if (fitted)
@@ -2213,6 +2480,21 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
                 ttf_draw_text_px_spaced(fb, x, baseline, line_px, s_line, s_tracking_px, 0, 15);
             else
                 ttf_draw_text_px(fb, x, baseline, line_px, s_line, EPD_DRAW_ALIGN_LEFT, 0, 15);
+#if defined(ESP_PLATFORM)
+            if (probe_count) {
+                ttf_draw_set_span_probe(NULL, NULL, NULL, NULL, NULL, 0);
+                for (int j = 0; j < probe_count; ++j) {
+                    if (probe_slots[j] < 0) continue;
+                    if (probe_x0[j] == INT_MAX || probe_x1[j] == INT_MIN || probe_x1[j] <= probe_x0[j]) continue;
+                    int x0 = probe_x0[j] < 0 ? 0 : probe_x0[j];
+                    int x1 = probe_x1[j];
+                    if (x1 > x0) {
+                        s_note_markers[probe_rec[j]].x = x0;
+                        s_note_markers[probe_rec[j]].w = x1 - x0;
+                    }
+                }
+            }
+#endif
 #if !KIIKO_BOARD_METALIO47
             if (s_reading_line && line_has_ink(s_line)) {
                 int above = 0, below = 0;

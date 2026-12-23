@@ -17,6 +17,7 @@ u=r'''
 #define ESP_OK 0
 #define ESP_ERR_NOT_FINISHED 1
 #define APP_LOCK_IGNORE_BOOT_MS 1000
+#define APP_WAKE_KEY 1
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define pdMS_TO_TICKS(x) (x)
@@ -27,8 +28,10 @@ typedef struct{bool mounted;}read_pico_sd_info_t;
 typedef struct{bool active;}app_lock_font_t;
 static uint8_t pixels[FRAME_BYTES],panel[FRAME_BYTES],style,background=0x32;
 static bool pin,decode_ok=true,transfer_ok=true,ble_ok=true,output_ok=true,white_ok=true,boot_cache,cache_ok,system_binary;
-static unsigned old_style,draws[4],presents,outputs,auths,begins,ends,resumes,cleared,waits,saves,lamp_off,lamp_restore,white_outputs,white_faults,image_clears;
-static bool s_lock_feedback_started,s_lock_deep_ready,s_lock_frame_cached,s_boot_lock_draw,s_boot_power_on,s_boot_power_wake;
+static unsigned old_style,draws[4],presents,outputs,auths,begins,ends,resumes,cleared,waits,saves,lamp_off,lamp_restore,white_outputs,white_faults,image_clears,clear_requests;
+static bool s_lock_feedback_started,s_lock_deep_ready,s_lock_frame_cached,s_boot_lock_draw,s_boot_power_on,s_boot_power_wake,s_boot_lock_known;
+static int64_t s_lock_io_retry_us;
+static EpdiyHighlevelState *s_boot_lock_hl;
 static void lock_resume_service(void){}
 static bool app_lock_resume_frame(void*h){(void)h;return false;}
 static cst836u_handle_t s_lock_sleep_touch;
@@ -49,6 +52,12 @@ static void epd_hl_set_all_white(EpdiyHighlevelState*h){(void)h;memset(pixels,25
 static uint8_t*epd_hl_get_framebuffer(EpdiyHighlevelState*h){(void)h;return pixels;}
 static void ui_lock_fallback_draw(uint8_t*f){memset(f,255,FRAME_BYTES);}
 static bool display_system_binary_set(bool enabled){bool old=system_binary;system_binary=enabled;return old;}
+static void display_request_clear_refresh(void){++clear_requests;}
+static void display_request_full_refresh(void){}
+static void app_settings_set_last_wake(uint8_t wake){assert(wake==APP_WAKE_KEY);}
+static void lock_clear_wake_target(EpdiyHighlevelState*h){memset(epd_hl_get_framebuffer(h),255,FRAME_BYTES);}
+static void epd_poweron(void){}
+static void epd_clear(void){memset(panel,255,FRAME_BYTES);}
 static enum EpdDrawError update_display_full(EpdiyHighlevelState*h){(void)h;if(style==1)assert(!system_binary);++outputs;if(!output_ok)return EPD_DRAW_FAULT;memcpy(panel,pixels,FRAME_BYTES);++presents;return EPD_DRAW_SUCCESS;}
 static enum EpdDrawError update_display_image_gray(EpdiyHighlevelState*h){assert(style==3&&draws[3]);uint8_t before=pixels[0];memset(panel,255,FRAME_BYTES);++image_clears;assert(pixels[0]==before);return update_display_full(h);}
 static enum EpdDrawError update_display_white(EpdiyHighlevelState*h){(void)h;assert((style==0||style==2)&&lamp_off);++white_outputs;if(!white_ok)return EPD_DRAW_FAULT;memset(pixels,255,FRAME_BYTES);memset(panel,255,FRAME_BYTES);return EPD_DRAW_SUCCESS;}
@@ -68,7 +77,6 @@ static bool pico_boot_has_resume(void){return boot_cache;}
 static bool pico_boot_lock_pending(void){return false;}
 static bool metalio_boot_power_key(void){return false;}
 static unsigned app_settings_wake_presses(void){return 1;}
-static void read_pico_pmu_latch_power_wakeup(void){assert(false);}
 static void app_settings_record_pin_lock(uint32_t at){assert(at==0||at>=1704067200);}
 static void pico_boot_ready(void){}
 static void pico_boot_hold_resume(void){}
@@ -84,11 +92,14 @@ static int epd_height(void){return 684;}
 static int read_pico_sd_get_info(read_pico_sd_info_t*i){i->mounted=true;return 0;}
 static void vTaskDelay(int ms){assert(ms==20);}
 '''
-for name in ['lock_present_art','draw_wallpaper','enter_lock_and_sleep','app_lock_boot_gate']:u+=function(name,r/'main/sleep.c')+'\n'
+sleep_path = r/'main/sleep.c'
+if not sleep_path.exists():
+ sleep_path = Path(__file__).resolve().parents[2]/'src/main/sleep.c'
+for name in ['lock_present_art','draw_wallpaper','enter_lock_and_sleep','app_lock_boot_gate']:u+=function(name,sleep_path)+'\n'
 u+=r'''
-static void reset(void){media_resumes=0;memset(draws,0,sizeof(draws));presents=outputs=auths=begins=ends=resumes=cleared=waits=saves=lamp_off=lamp_restore=white_outputs=white_faults=image_clears=0;system_binary=pin=boot_cache=s_lock_feedback_started=s_lock_deep_ready=s_lock_frame_cached=false;s_lock_sleep_touch=NULL;decode_ok=transfer_ok=ble_ok=output_ok=white_ok=true;cache_ok=false;background=0x32;memset(panel,background,FRAME_BYTES);memset(pixels,0x99,FRAME_BYTES);}
+static void reset(void){media_resumes=clear_requests=0;memset(draws,0,sizeof(draws));presents=outputs=auths=begins=ends=resumes=cleared=waits=saves=lamp_off=lamp_restore=white_outputs=white_faults=image_clears=0;system_binary=pin=boot_cache=s_lock_feedback_started=s_lock_deep_ready=s_lock_frame_cached=s_boot_lock_known=false;s_boot_lock_hl=NULL;s_lock_sleep_touch=NULL;decode_ok=transfer_ok=ble_ok=output_ok=white_ok=true;cache_ok=false;background=0x32;memset(panel,background,FRAME_BYTES);memset(pixels,0x99,FRAME_BYTES);}
 int main(void){EpdiyHighlevelState hl={panel};
- for(int s=0;s<4;++s)for(int password=0;password<2;++password)for(int reader=0;reader<2;++reader){reset();style=s;pin=password;int64_t ignore=0;enter_lock_and_sleep(&hl,&ignore,(void*)1,(void*)2,reader);assert(white_outputs==(unsigned)(s==0||s==2)&&!white_faults);assert(draws[s]==1&&presents==1&&outputs==1&&auths==(unsigned)password&&waits==(unsigned)!password);assert(begins==(unsigned)(s==0||s==2||password)&&ends==begins&&resumes==1&&cleared==1&&lamp_off&&ignore==3000);assert(!s_lock_sleep_touch&&!s_lock_frame_cached&&saves==1&&media_resumes==1);}
+ for(int s=0;s<4;++s)for(int password=0;password<2;++password)for(int reader=0;reader<2;++reader){reset();style=s;pin=password;int64_t ignore=0;enter_lock_and_sleep(&hl,&ignore,(void*)1,(void*)2,reader);assert(white_outputs==(unsigned)(s==0||s==2)&&!white_faults&&clear_requests==(unsigned)(s==2));assert(draws[s]==1&&presents==1&&outputs==1&&auths==(unsigned)password&&waits==(unsigned)!password);assert(begins==(unsigned)(s==0||s==2||password)&&ends==begins&&resumes==1&&cleared==1&&lamp_off&&ignore==3000);assert(!s_lock_sleep_touch&&!s_lock_frame_cached&&saves==1&&media_resumes==1);}
  // Wallpaper keeps the old optical page throughout preparation, emits one complete image,
  // and restores inherited BW policy even on a failed first output / PIN failure path.
  for(int binary=0;binary<2;++binary)for(int password=0;password<2;++password)for(int failed=0;failed<2;++failed){reset();style=1;system_binary=binary;pin=password;output_ok=!failed;enter_lock_and_sleep(&hl,NULL,(void*)1,(void*)2,false);assert(system_binary==(bool)binary&&!white_outputs&&!image_clears);assert(outputs==(failed?2u:1u)&&presents==(unsigned)!failed&&saves==(unsigned)!failed);if(!failed)assert(panel[0]==0x11);}
@@ -99,7 +110,7 @@ int main(void){EpdiyHighlevelState hl={panel};
  for(int password=0;password<2;++password){reset();style=2;pin=password;white_ok=false;enter_lock_and_sleep(&hl,NULL,(void*)1,(void*)2,false);assert(white_outputs==1&&white_faults==1&&outputs==1&&presents==1&&auths==(unsigned)password&&waits==(unsigned)!password);}
  reset();transfer_ok=false;enter_lock_and_sleep(&hl,NULL,(void*)1,(void*)2,false);assert(!outputs&&!begins&&!resumes&&cleared==1&&lamp_restore==1);
  reset();ble_ok=false;enter_lock_and_sleep(&hl,NULL,(void*)1,(void*)2,false);assert(!outputs&&!begins&&resumes==1&&cleared==1&&lamp_restore==1);
- for(int s=0;s<4;++s)for(int previous=0;previous<4;++previous){reset();style=s;old_style=previous;pin=boot_cache=cache_ok=true;app_lock_boot_gate(&hl,(void*)2,(void*)1);assert(auths==1&&begins==1&&ends==1&&outputs==(unsigned)(s!=previous)&&draws[s]==(unsigned)(s!=previous));}
+ for(int s=0;s<4;++s)for(int previous=0;previous<4;++previous){reset();style=s;old_style=previous;pin=boot_cache=cache_ok=true;app_lock_boot_gate(&hl,(void*)2,(void*)1);assert(auths==1&&begins==1&&ends==1&&outputs==(unsigned)(s!=previous)&&draws[s]==(unsigned)(s!=previous)&&clear_requests==(unsigned)(s==2));}
  reset();app_lock_boot_gate(&hl,(void*)2,(void*)1);assert(!auths&&!begins);
  puts("PASS: S31 wallpaper presents once without white prepass and restores BW policy on failure; ticket/collage/transparent cleanup retained;PIN/failure/current-frame/success-only-cache/transfer/BLE/retained-wait boundaries");}
 '''

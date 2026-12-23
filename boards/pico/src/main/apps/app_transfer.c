@@ -85,6 +85,7 @@ static bool s_usb_requested, s_wifi_setup_requested, s_wifi_settings_only;
 static bool s_wifi_upload_requested, s_hotspot_requested, s_direct_entry, s_usb_entry;
 static bool s_usb_start_pending;
 static int64_t s_usb_retry_ms;
+static int64_t s_usb_start_since_ms;
 static bool s_usb_host_connected;
 static uint64_t s_usb_capacity_bytes;
 
@@ -237,7 +238,7 @@ static void draw_methods(uint8_t *fb) {
         ui_draw_icon(fb, 617, cy, 24, UI_ICON_CHEVRON_RIGHT, UI_GRAY_BLACK);
     }
     if (s_method_message[0]) {
-        ui_fill_round_rect(fb, (EpdRect){36, 478, 612, 76}, 20, 0xd8);
+        ui_fill_round_rect(fb, (EpdRect){36, 478, 612, 76}, 20, UI_SURFACE_SHADE(0xd8));
         ui_text_vc(fb, 342, 516, 20, s_method_message, EPD_DRAW_ALIGN_CENTER, false);
     }
 }
@@ -490,7 +491,11 @@ static app_redraw_t network_ui_tick(app_ctx_t* ctx) {
     if (err != ESP_OK) {
         s_network_count = 0;
         snprintf(s_network_message, sizeof(s_network_message), "%s",
+                 #if KIIKO_S31_SINGLE_READER
+                 err == ESP_ERR_NO_MEM ? "Wi-Fi 扫描资源不足，请重试" : "扫描失败，请点下方按钮重试");
+#else
                  err == ESP_ERR_NO_MEM ? "内存已清理，请点下方按钮重试" : "扫描失败，请点下方按钮重试");
+#endif
     }
     else if (!s_network_count) snprintf(s_network_message, sizeof(s_network_message), "未发现网络，请靠近路由器后重扫");
     else s_network_message[0] = 0;
@@ -756,7 +761,7 @@ static void draw_status(uint8_t* fb) {
     snprintf(line, sizeof(line), "%.1f / %.1f MB", s_status.cur_bytes / 1048576.0, s_status.cur_total / 1048576.0);
     ui_text(fb, area.x + area.width - 28, area.y + 108, 19, line, EPD_DRAW_ALIGN_RIGHT, false);
     EpdRect track = {area.x + 28, area.y + 150, area.width - 56, 10};
-    ui_fill_round_rect(fb, track, 5, 0xc8);
+    ui_fill_round_rect(fb, track, 5, UI_SURFACE_SHADE(0xc8));
     if (s_status.cur_total) {
         uint64_t width = (uint64_t)s_status.cur_bytes * track.width / s_status.cur_total;
         track.width = width > (uint64_t)track.width ? track.width : (int)width;
@@ -898,6 +903,7 @@ static void on_enter(app_ctx_t* ctx) {
     s_usb_message[0] = 0;
     s_usb_start_pending = false;
     s_usb_retry_ms = 0;
+    s_usb_start_since_ms = 0;
     s_usb_host_connected = false;
     s_usb_capacity_bytes = 0;
     s_method_message[0] = 0;
@@ -922,6 +928,7 @@ static void on_enter(app_ctx_t* ctx) {
         s_usb_requested = false;
         s_view = TRANSFER_HOME;
         s_usb_start_pending = true;
+        s_usb_start_since_ms = ctx->now_ms;
         snprintf(s_usb_message, sizeof(s_usb_message), "正在卸载本机 TF 卡并启动 USB…");
     } else if (s_hotspot_requested) {
         s_hotspot_requested = false;
@@ -1002,11 +1009,13 @@ static void transfer_on_media_lost(app_ctx_t* ctx) {
 
 static void transfer_on_exit(app_ctx_t* ctx) {
     (void)ctx;
+    const bool usb_was_pending = s_usb_start_pending;
     s_usb_start_pending = s_start_pending = false;
-    if (usb_storage_active()) {
+    s_usb_start_since_ms = 0;
+    if (usb_storage_active() || usb_was_pending) {
         esp_err_t err = usb_storage_stop();
-        if (err == ESP_OK) s_any_changed = true;
-        else ESP_LOGW(TAG, "USB remained active on page exit: %s", esp_err_to_name(err));
+        if (err == ESP_OK && usb_was_pending == false) s_any_changed = true;
+        else if (err != ESP_OK) ESP_LOGW(TAG, "USB remained active on page exit: %s", esp_err_to_name(err));
     }
     clear_password();
     s_scan_pending = s_network_connect_pending = false;
@@ -1061,6 +1070,15 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
             s_usb_host_connected = connected;
             return APP_REDRAW_PAGE;
         }
+        if (!s_usb_start_since_ms) s_usb_start_since_ms = ctx->now_ms;
+        if (ctx->now_ms - s_usb_start_since_ms >= 15000) {
+            s_usb_start_pending = false;
+            s_usb_start_since_ms = 0;
+            (void)usb_storage_stop();
+            s_usb_host_connected = usb_storage_connected();
+            snprintf(s_usb_message, sizeof(s_usb_message), "USB 模式启动超时：TF 卡仍被占用，请重试");
+            return APP_REDRAW_PAGE;
+        }
         if (s_usb_retry_ms && ctx->now_ms - s_usb_retry_ms < 250) return APP_REDRAW_NONE;
         if (!transfer_can_start_this_tick(ctx)) return APP_REDRAW_NONE;
         s_usb_retry_ms = ctx->now_ms;
@@ -1068,6 +1086,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         esp_err_t err = usb_storage_start();
         if (err == ESP_ERR_NOT_FINISHED) return APP_REDRAW_NONE;
         s_usb_start_pending = false;
+        s_usb_start_since_ms = 0;
         s_usb_host_connected = usb_storage_connected();
         if (err != ESP_OK)
             snprintf(s_usb_message, sizeof(s_usb_message), "USB 模式启动失败：%s", esp_err_to_name(err));
@@ -1152,7 +1171,9 @@ static int hit_method(uint16_t x, uint16_t y) {
 }
 
 static app_redraw_t stop_usb_for_navigation(app_ctx_t *ctx, bool home) {
+    const bool usb_was_pending = s_usb_start_pending;
     s_usb_start_pending = false;
+    s_usb_start_since_ms = 0;
     if (usb_storage_active()) {
         esp_err_t err = usb_storage_stop();
         if (err != ESP_OK) {
@@ -1160,6 +1181,8 @@ static app_redraw_t stop_usb_for_navigation(app_ctx_t *ctx, bool home) {
             return APP_REDRAW_PAGE;
         }
         s_any_changed = true;
+    } else if (usb_was_pending) {
+        (void)usb_storage_stop();
     }
     if (home) ui_nav_request(ctx, 0);
     else if (s_direct_entry) ctx->request_return = true;

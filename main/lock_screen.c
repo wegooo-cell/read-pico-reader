@@ -33,6 +33,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if KIIKO_S31_SINGLE_READER
+#include "ui_lock_pattern.h"
+#include "book_weread_cover.h"
+#include "book_cover_auto.h"
+#include "lock_art_cache.inc"
+#else
 #define FRAME_BYTES (684u*1216u/2u)
 #ifndef LOCK_SCREEN_CACHE_PARENT
 #define LOCK_SCREEN_CACHE_PARENT "/sdcard/.readpico"
@@ -89,6 +95,7 @@ bool lock_screen_save(const uint8_t *frame){
     }
     (void)remove(LOCK_ART_PATH ".tmp");return false;
 }
+#endif
 static void restore_art(uint8_t *fb,const uint8_t *original){
     if(original)memcpy(fb,original,FRAME_BYTES);
     else if(!lock_screen_restore(fb))ui_lock_fallback_draw(fb);

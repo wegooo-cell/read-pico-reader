@@ -9,6 +9,9 @@
  * English: Stream progress, reading time, bookmarks, favorites, titles and shelf removals to TF.
  */
 #include "book_history_backup.h"
+#if KIIKO_S31_SINGLE_READER
+#include "book_store.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "nvs.h"
@@ -238,6 +241,50 @@ esp_err_t book_history_backup_write(FILE *file) {
            fwrite(seal, 1, sizeof(seal), file) == sizeof(seal) ? ESP_OK : ESP_FAIL;
 }
 
+#if KIIKO_S31_SINGLE_READER
+static esp_err_t remap_s31_history(unsigned ns, char key[16], uint8_t **record, size_t *length) {
+    size_t offset = 0, capacity = *length;
+    if (ns == 1 && !strcmp(key, "position")) {
+        offset = 15;
+        capacity = BOOK_STORE_PATH_MAX;
+    } else if (ns == 2) {
+        uint32_t magic;
+        memcpy(&magic, *record, sizeof(magic));
+        if (magic == UINT32_C(0x52504d31)) offset = 14;
+        else if (magic == UINT32_C(0x52504d32)) offset = 12;
+        else return ESP_ERR_INVALID_RESPONSE;
+        capacity = BOOK_STORE_PATH_MAX;
+    } else if (ns != 4 && ns != 5 && (ns != 0 || strcmp(key, "last"))) return ESP_OK;
+    if (offset + capacity > *length) return ESP_ERR_INVALID_RESPONSE;
+    const char *old_path = (const char *)*record + offset;
+    const size_t old_size = strnlen(old_path, capacity);
+    if (old_size == capacity) return ESP_ERR_INVALID_RESPONSE;
+    char mapped[BOOK_STORE_PATH_MAX];
+    const int mapped_size = book_store_migrate_internal_path(old_path, mapped, sizeof(mapped));
+    if (mapped_size < 0) return ESP_ERR_INVALID_SIZE;
+    if (!mapped_size) return ESP_OK;
+    if (offset) {
+        memset(*record + offset, 0, capacity);
+        memcpy(*record + offset, mapped, mapped_size);
+    } else {
+        const size_t old_prefix = old_size + 1;
+        const size_t suffix = *length - old_prefix;
+        uint8_t *updated = malloc((size_t)mapped_size + suffix);
+        if (!updated) return ESP_ERR_NO_MEM;
+        memcpy(updated, mapped, mapped_size);
+        memcpy(updated + mapped_size, *record + old_prefix, suffix);
+        free(*record);
+        *record = updated;
+        *length = (size_t)mapped_size + suffix;
+    }
+    if (ns == 2 || ns == 4 || ns == 5) {
+        const uint32_t hash = hash_bytes(UINT32_C(2166136261), (const uint8_t *)mapped, mapped_size - 1);
+        snprintf(key + 2, 14, "%08lx", (unsigned long)hash);
+    }
+    return ESP_OK;
+}
+#endif
+
 static esp_err_t read_stream(FILE *file, bool restore) {
     char magic[8];
     if (fread(magic, 1, sizeof(magic), file) != sizeof(magic) || memcmp(magic, "RPHIST1", 8))
@@ -271,6 +318,13 @@ static esp_err_t read_stream(FILE *file, bool restore) {
         hash = hash_bytes(hash, value, len);
         ++count;
         if (restore) {
+#if KIIKO_S31_SINGLE_READER
+            result = remap_s31_history(ns, key, &value, &len);
+            if (result != ESP_OK) {
+                free(value);
+                break;
+            }
+#endif
 #if KIIKO_PICO_RESCUE_LAYOUT
             book_card_group_t group;
             if (card_record_group(ns, key, &group)) {

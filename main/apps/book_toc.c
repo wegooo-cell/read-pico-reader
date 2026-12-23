@@ -24,7 +24,7 @@
 enum { TOC_LEFT = 36, TOC_RIGHT = 648, TOC_ROW_TOP = 252,
        TOC_ROW_STEP = 108, TOC_ROW_HEIGHT = 94 };
 enum { TOC_VOLUME_HIT = -1000 };
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
 enum { TOC_PAGE_GRAY = 0xe0, TOC_TILE_GRAY = UI_GRAY_WHITE, TOC_CURRENT_GRAY = 0xc0,
        TOC_VOLUME_OPEN_GRAY = 0xd8, TOC_POPUP_GRAY = UI_GRAY_WHITE, TOC_TARGET_GRAY = 0xe8,
        TOC_JUMP_HEIGHT = 74, TOC_VOLUME_TITLE_PX = 29 };
@@ -180,7 +180,21 @@ static void toc_title(uint8_t *fb, EpdRect box, int preferred_px, const char *te
         return;
     }
 #endif
+#if KIIKO_S31_SINGLE_READER
+    // 内建字体下保持目录各行原生有效字号一致，不再因个别行含 ui_hanzi 补充字而降到 24px；超宽按同字号省略。
+    if (ui_text_title_width_px(px, shown, sample) > box.width) {
+        const int available = box.width - ui_text_title_width_px(px, "…", sample);
+        size_t length = strlen(shown);
+        while (length && ui_text_title_width_px(px, shown, sample) > (available > 0 ? available : 0)) {
+            do { --length; } while (length && ((uint8_t)shown[length] & 0xc0) == 0x80);
+            shown[length] = 0;
+        }
+        if (length + sizeof("…") <= sizeof(shown))
+            memcpy(shown + length, "…", sizeof("…"));
+    }
+#else
     px = ui_text_title_fit(shown, px, box.width, sample);
+#endif
     if (background == UI_GRAY_BLACK)
         ui_text_fixed_context_vc(fb, box.x, box.y + box.height / 2, px, shown, sample,
                                  EPD_DRAW_ALIGN_LEFT, true);
@@ -190,7 +204,7 @@ static void toc_title(uint8_t *fb, EpdRect box, int preferred_px, const char *te
 }
 
 int book_toc_hit(uint16_t x, uint16_t y, int page, size_t chapters) {
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     if (x < 100 && y >= 76 && y < 151) return BOOK_TOC_BACK;
     if (y >= 1018 && y < 1086) {
         if (x >= 36 && x < 136) return BOOK_TOC_SKIP_PREV;
@@ -246,10 +260,10 @@ int book_toc_page_from_percent(int percent, int pages) {
     return page < pages ? page : pages - 1;
 }
 
-// 双像素深色轮廓让白色卡片在墨水屏上仍有清晰边界。/ Dark two-pixel outlines keep white cards legible on e-paper.
+// 旧版 S31 保留双线边框，新版与 Pico 共用填充式卡片。/ Legacy S31 uses double outlines; the current layout shares filled Pico cards.
 static void toc_card(uint8_t *fb, EpdRect rect, int radius, uint8_t fill, bool selected) {
     ui_fill_round_rect(fb, rect, radius, fill);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     uint8_t gray = selected ? 0x38 : 0x60;
     ui_draw_round_rect(fb, rect, radius, gray);
     ui_draw_round_rect(fb, (EpdRect){rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2},
@@ -268,7 +282,7 @@ static void toc_pill(uint8_t *fb, EpdRect rect, const char *text, int px, bool s
 }
 
 static void volume_chevron(uint8_t *fb,EpdRect r,bool open) {
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     for(int i=0;i<8;++i) {
         int x=r.x+24+i,y=r.y+39+i;
         ui_fill_rect_fast((EpdRect){x,y,2,2},0x30,fb);
@@ -281,10 +295,25 @@ static void volume_chevron(uint8_t *fb,EpdRect r,bool open) {
 #endif
 }
 
+static int s_jump_body_percent = -1;
+static size_t s_jump_body_chapters;
+
+void book_toc_set_body_jump(bool enabled, int current_percent, size_t chapters) {
+    if (!enabled) {
+        s_jump_body_percent = -1;
+        s_jump_body_chapters = 0;
+        return;
+    }
+    if (current_percent < 0) current_percent = 0;
+    if (current_percent > 100) current_percent = 100;
+    s_jump_body_percent = current_percent;
+    s_jump_body_chapters = chapters;
+}
+
 void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
                      size_t current, int page, const char *message) {
     ui_clear_page(fb);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     const uint8_t page_gray = TOC_PAGE_GRAY;
     ui_fill_rect_fast((EpdRect){0, 0, UI_LOCK_WIDTH, UI_LOCK_HEIGHT}, page_gray, fb);
     ui_nav_status(fb);
@@ -308,7 +337,7 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
     if(volumes)snprintf(total,sizeof(total),"%u 卷",(unsigned)(volumes-front));
     else snprintf(total, sizeof(total), "%u 节", (unsigned)chapters);
     ui_text_box(fb,(EpdRect){482,160,166,48},23,total,EPD_DRAW_ALIGN_RIGHT,false);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     ui_fill_rect_fast((EpdRect){TOC_LEFT, 213, TOC_RIGHT - TOC_LEFT, 2}, 0x68, fb);
 #endif
     if(volumes) {
@@ -377,7 +406,7 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
         }
     }
     const int pages = book_toc_pages(chapters);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     toc_pill(fb, (EpdRect){36, 1018, 100, 68}, "« 10页", 24, false);
     toc_pill(fb, (EpdRect){146, 1018, 112, 68}, "‹ 上页", 26, false);
     char position[32]; snprintf(position, sizeof(position), "%02d / %02d", page + 1, pages);
@@ -405,21 +434,23 @@ void book_toc_render(uint8_t *fb, const char *book_title, size_t chapters,
     toc_card(fb, jump, 21, TOC_TILE_GRAY, false);
     ui_text_box(fb,(EpdRect){58,1100+(TOC_JUMP_HEIGHT-56)/2,388,56},28,"按百分比跳转",EPD_DRAW_ALIGN_LEFT,false);
     char percent[24];
-    snprintf(percent, sizeof(percent), "%d%%  ›", (page + 1) * 100 / pages);
+    const int shown_percent = s_jump_body_percent >= 0 ? s_jump_body_percent : (page + 1) * 100 / pages;
+    snprintf(percent, sizeof(percent), "%d%%  ›", shown_percent);
     ui_text_box(fb,(EpdRect){468,1100+(TOC_JUMP_HEIGHT-56)/2,158,56},28,percent,EPD_DRAW_ALIGN_RIGHT,false);
 }
 
 void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
+    const bool body_jump = s_jump_body_percent >= 0;
     EpdRect card = {44, 356, 596, 572};
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     toc_card(fb, card, 30, TOC_POPUP_GRAY, true);
 #else
     toc_card(fb, card, 30, ui_main_module_gray(), true);
 #endif
-    ui_text_box(fb,(EpdRect){(342)-250,393,500,44},32,"跳到目录位置",EPD_DRAW_ALIGN_CENTER,false);
-    ui_text_box(fb,(EpdRect){(342)-250,450,500,44},24,"选择百分比，先预览目标位置",
+    ui_text_box(fb,(EpdRect){(342)-250,393,500,44},32,body_jump ? "跳到阅读进度" : "跳到目录位置",EPD_DRAW_ALIGN_CENTER,false);
+    ui_text_box(fb,(EpdRect){(342)-250,450,500,44},24,body_jump ? "拖动滑块，按全书进度直接跳入正文" : "选择百分比，先预览目标位置",
                   EPD_DRAW_ALIGN_CENTER, false);
     char value[24]; snprintf(value, sizeof(value), "%d%%", percent);
     ui_text_fixed(fb, 342, 515, 55, value,EPD_DRAW_ALIGN_CENTER,false);
@@ -427,7 +458,7 @@ void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     int width = 500 * percent / 100;
     if (width) ui_fill_round_rect(fb, (EpdRect){92, 637, width, 8}, 4, 0x40);
     int knob = 92 + width;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     epd_fill_circle(knob, 641, 25, UI_GRAY_WHITE, fb);
     epd_draw_circle(knob, 641, 25, 0x40, fb);
 #else
@@ -445,7 +476,14 @@ void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     size_t last = first + BOOK_TOC_ROWS - 1;
     if (last > visible_count(chapters)) last = visible_count(chapters);
     char summary[160];
-    if (chapters)
+    if (body_jump) {
+        if (percent <= 0) snprintf(summary, sizeof(summary), "全书开头（第 1 页）");
+        else if (percent >= 100) snprintf(summary, sizeof(summary), "全书末尾");
+        else if (s_jump_body_chapters > 1)
+            snprintf(summary, sizeof(summary), "约全书 %d%% 位置（共 %u 段）",
+                     percent, (unsigned)s_jump_body_chapters);
+        else snprintf(summary, sizeof(summary), "约全书 %d%% 位置（直接定位正文）", percent);
+    } else if (chapters)
         snprintf(summary, sizeof(summary), book_navigation_volume_count()?"约第 %d / %d 页 · 第 %u～%u 行":"约第 %d / %d 页 · 第 %u～%u 节",
                  target + 1, pages, (unsigned)first, (unsigned)last);
     else snprintf(summary, sizeof(summary), "这本书没有可用目录");
@@ -454,4 +492,7 @@ void book_toc_render_jump(uint8_t *fb, size_t chapters, int percent) {
     toc_pill(fb, (EpdRect){75, 850, 255, 57}, "取消", 26, false);
     ui_fill_round_rect(fb, (EpdRect){354, 850, 255, 57}, 20, 0x40);
     ui_text_box(fb,(EpdRect){362,858,239,41},26,"跳转",EPD_DRAW_ALIGN_CENTER,true);
+#if KIIKO_S31_SINGLE_READER
+    ui_nav_draw_page_keys(fb, percent, 101);
+#endif
 }

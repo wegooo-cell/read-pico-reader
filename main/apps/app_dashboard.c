@@ -133,7 +133,11 @@ static enum { HOME_ROOT,HOME_COMPONENT,HOME_GOAL,HOME_TIME } s_view;
 static app_home_component_t s_component_browse;
 static bool s_component_pending;
 static EpdRect s_component_dirty;
-static const app_home_component_t s_components[]={APP_HOME_MOON,APP_HOME_CLOCK,APP_HOME_KEHAI,APP_HOME_CAT,APP_HOME_DALI,APP_HOME_ASTERISK,APP_HOME_HOUSE,APP_HOME_FOLDER};
+static const app_home_component_t s_components[]={APP_HOME_MOON,APP_HOME_CLOCK,APP_HOME_KEHAI,APP_HOME_CAT,APP_HOME_DALI,APP_HOME_ASTERISK,APP_HOME_HOUSE,APP_HOME_FOLDER
+#if KIIKO_S31_SINGLE_READER
+    ,APP_HOME_DOT
+#endif
+};
 #define HOME_COMPONENT_OPTIONS (sizeof(s_components)/sizeof(s_components[0]))
 static bool s_time_pending;
 static struct tm s_time_date;
@@ -156,12 +160,22 @@ static bool s_avatar_ready,s_avatar_pending;
 static char s_avatar_path[288];
 static EpdRect s_pressed;
 static bool s_press_pending;
+#if KIIKO_S31_SINGLE_READER
+static const EpdRect root_clock_box = {36, 156, 310, 330};
+static const EpdRect root_cover_box = {404, 170, 192, 278};
+static const EpdRect root_recent_box = {36, 662, 612, 354};
+static EpdRect continue_card_rect(void) { return (EpdRect){36, 544, 612, 90}; }
+static EpdRect continue_card_hit_rect(void) { return continue_card_rect(); }
+static bool continue_card_pressed(void) { return s_press_pending && s_pressed.height == continue_card_rect().height; }
+static EpdRect control_feedback_area(EpdRect control) { return control; }
+#else
 static EpdRect continue_card_rect(void) { return (EpdRect){36,184,612,378}; }
 static EpdRect continue_card_hit_rect(void) { return (EpdRect){24,172,636,402}; }
 static bool continue_card_pressed(void) { return s_press_pending && s_pressed.height == 378; }
 static EpdRect control_feedback_area(EpdRect control) {
     return control.height == 378 ? (EpdRect){56,270,184,252} : control;
 }
+#endif
 static bool s_reading_days_valid;
 static bool s_home_force_full_once;
 static uint32_t s_cached_progress_revision=UINT32_MAX;
@@ -442,9 +456,11 @@ static void label(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFl
     if (gray >= 0xf0) ui_text_fixed_vc(fb,x,y,px,text,align,true);
     else ui_text_fixed_ink_vc(fb,x,y,px,text,align,gray);
 }
+#if !KIIKO_S31_SINGLE_READER
 static void label_on(uint8_t *fb,int x,int y,int px,const char *text,enum EpdFontFlags align,uint8_t gray,uint8_t background) {
     ui_text_fixed_context_aa_vc(fb,x,y,px,text,text,align,gray,background);
 }
+#endif
 // 三像素边线均向内加粗，保持点击及局部刷新边界。/ Three-pixel rules grow inward, preserving hit and dirty bounds.
 static void home_frame(uint8_t *fb,EpdRect box,int radius) {
     for(int i=0;i<3;++i)ui_draw_round_rect(fb,ui_inset_rect(box,i),radius>i?radius-i:0,0x30);
@@ -481,7 +497,42 @@ static ui_home_clock_style_t clock_style(app_home_component_t component) {
         default:return UI_HOME_CLOCK_PS1995;
     }
 }
+#if KIIKO_S31_SINGLE_READER
+static void draw_dot_clock(uint8_t *fb, EpdRect box, unsigned hour, unsigned minute, bool binary) {
+    static const uint8_t digits[10][7] = {
+        {14, 17, 19, 21, 25, 17, 14}, {4, 12, 4, 4, 4, 4, 14},
+        {14, 17, 1, 2, 4, 8, 31}, {30, 1, 1, 14, 1, 1, 30},
+        {2, 6, 10, 18, 31, 2, 2}, {31, 16, 16, 30, 1, 1, 30},
+        {14, 16, 16, 30, 17, 17, 14}, {31, 1, 2, 4, 8, 8, 8},
+        {14, 17, 17, 14, 17, 17, 14}, {14, 17, 17, 15, 1, 1, 14},
+    };
+    const unsigned values[] = {hour / 10, hour % 10, minute / 10, minute % 10};
+    const int stride_x = box.width / 12;
+    const int stride_y = box.height / 16;
+    const int gap = (stride_x < stride_y ? stride_x : stride_y);
+    const int radius = gap / 3;
+    const int x0 = box.x + (box.width - 11 * gap) / 2 + gap / 2;
+    const int y0 = box.y + (box.height - 15 * gap) / 2 + gap / 2;
+    ui_fill_rect_fast(box, UI_GRAY_WHITE, fb);
+    for (unsigned n = 0; n < 4; ++n)
+        for (int row = 0; row < 7; ++row)
+            for (int column = 0; column < 5; ++column) {
+                const bool on = digits[values[n]][row] & (16 >> column);
+                if (!on && binary) continue;
+                epd_fill_circle(x0 + (column + 6 * (n % 2)) * gap,
+                                y0 + (row + 8 * (n / 2)) * gap,
+                                radius, on ? UI_GRAY_BLACK : 0xa0, fb);
+            }
+}
+#endif
 static void clock_draw_region(uint8_t *fb,EpdRect bounds,const struct tm *date,bool binary,ui_home_clock_style_t style,EpdRect clip,unsigned phase){
+#if KIIKO_S31_SINGLE_READER
+    const app_home_component_t active = s_view == HOME_COMPONENT ? s_component_browse : app_settings_home_component();
+    if (active == APP_HOME_DOT) {
+        draw_dot_clock(fb, bounds, (unsigned)date->tm_hour % 24, (unsigned)date->tm_min % 60, binary);
+        return;
+    }
+#endif
     clock_trail_t *trail=s_view==HOME_TIME?&s_time_trail:&s_widget_trail;
     int64_t stamp=date_stamp(date);
     if(style!=UI_HOME_CLOCK_KEHAI){trail->valid=false;ui_home_clock_phase_draw_region(fb,bounds,date,binary,style,clip,phase);return;}
@@ -491,10 +542,53 @@ static void clock_draw_region(uint8_t *fb,EpdRect bounds,const struct tm *date,b
     // Retain the ring on this page through minute hand updates; start anew on a view change.
     ui_home_clock_trail_draw_region(fb,bounds,date,binary,style,clip,phase,trail->start,trail->steps);
 }
-static const char *component_name(app_home_component_t component) {return component==APP_HOME_FOLDER?"最近阅读书夹":ui_home_clock_name(clock_style(component));}
+static const char *component_name(app_home_component_t component) {
+#if KIIKO_S31_SINGLE_READER
+    if (component == APP_HOME_DOT) return "点阵时钟";
+#endif
+    return component == APP_HOME_FOLDER ? "最近阅读书夹" : ui_home_clock_name(clock_style(component));
+}
 static EpdRect time_clock_bounds(void) {return(EpdRect){122,275,460,503};}
-static EpdRect component_clock_bounds(void){return s_view==HOME_COMPONENT?(EpdRect){141,294,420,460}:(EpdRect){24,640,320,350};}
-static EpdRect component_clock_graphics(void){return s_view==HOME_COMPONENT?component_clock_bounds():(EpdRect){24,640,320,326};}
+static EpdRect component_clock_bounds(void) {
+    if (s_view == HOME_COMPONENT) return (EpdRect){141, 294, 420, 460};
+#if KIIKO_S31_SINGLE_READER
+    return root_clock_box;
+#else
+    return (EpdRect){24, 640, 320, 350};
+#endif
+}
+static EpdRect component_clock_graphics(void) {
+#if KIIKO_S31_SINGLE_READER
+    return component_clock_bounds();
+#else
+    return s_view == HOME_COMPONENT ? component_clock_bounds() : (EpdRect){24, 640, 320, 326};
+#endif
+}
+
+static EpdRect root_clock_hit_rect(void) {
+#if KIIKO_S31_SINGLE_READER
+    return root_clock_box;
+#else
+    return (EpdRect){24, 640, 320, 365};
+#endif
+}
+
+static EpdRect root_featured_cover_rect(void) {
+#if KIIKO_S31_SINGLE_READER
+    return root_cover_box;
+#else
+    return (EpdRect){60, 278, 176, 240};
+#endif
+}
+
+static EpdRect root_clock_dirty(ui_home_clock_style_t style) {
+#if KIIKO_S31_SINGLE_READER
+    (void)style;
+    return root_clock_box;
+#else
+    return style == UI_HOME_CLOCK_PS1995 ? (EpdRect){78, 684, 198, 198} : component_clock_graphics();
+#endif
+}
 static bool visible_motion_clock(void){
     return(s_view==HOME_ROOT&&ui_home_clock_has_motion(clock_style(app_settings_home_component())))
 #if KIIKO_BOARD_METALIO47
@@ -634,6 +728,7 @@ static void header(uint8_t *fb,const char *title) {
     char t[96];snprintf(t,sizeof(t),"%s",title);int px=ui_text_title_fit(t,42,530,title);
     ui_text_title_vc(fb,120,113,px,t,title,EPD_DRAW_ALIGN_LEFT);
 }
+#if !KIIKO_S31_SINGLE_READER
 static int title_lines(uint8_t *fb,const char *text,uint8_t background) {
     char lines[2][128]={{0}};unsigned row=0;int px=40;
     for(const uint8_t *p=(const uint8_t *)text;*p&&row<2;) {
@@ -662,6 +757,56 @@ static int title_lines(uint8_t *fb,const char *text,uint8_t background) {
     for(unsigned i=0;i<2;++i)if(lines[i][0])ui_text_fixed_context_aa_vc(fb,264,312+44*i,px,lines[i],text,EPD_DRAW_ALIGN_LEFT,0,background);
     return lines[1][0]?2:1;
 }
+#endif
+#if KIIKO_S31_SINGLE_READER
+static void render_root(uint8_t *fb) {
+    ui_nav_status(fb);
+    const unsigned seconds = today_seconds();
+    ring(fb, 540, 118, 24, 5, seconds, app_settings_home_goal_minutes() * 60);
+    if (s_avatar_ready) ui_wallpaper_draw_avatar(fb, s_avatar, (EpdRect){588, 88, 60, 60}, 30);
+    else {
+        epd_fill_circle(618, 118, 25, 0xd0, fb);
+        ui_draw_icon(fb, 618, 118, 31, UI_ICON_SLIDERS_HORIZONTAL, UI_GRAY_BLACK);
+    }
+    home_book_t *book = featured();
+    if (app_settings_home_component() == APP_HOME_FOLDER)
+        ui_home_folder_draw(fb, s_folder, s_folder_fast, root_clock_box);
+    else
+        clock_draw_region(fb, root_clock_box, &s_date, app_settings_main_fast_refresh(),
+                          clock_style(app_settings_home_component()), root_clock_box, s_widget_phase);
+    if (book->path[0]) draw_cover(fb, book, root_cover_box);
+    const EpdRect card = continue_card_rect();
+    const bool pressed = continue_card_pressed();
+    ui_fill_round_rect(fb, card, 45, pressed ? 0xb0 : 0xd0);
+    if (book->path[0]) {
+        epd_fill_circle(83, 589, 26, 0x30, fb);
+        ui_draw_icon(fb, 83, 589, 27, UI_ICON_CHEVRON_RIGHT, UI_GRAY_WHITE);
+        char title[BOOK_STORE_PATH_MAX + 24];
+        snprintf(title, sizeof(title), "继续阅读《%s》", book->title);
+        fit(title, 28, 490);
+        ui_text_vc(fb, 125, 577, 28, title, EPD_DRAW_ALIGN_LEFT, false);
+        const unsigned progress = book->has_progress ? book->progress.pct : 0;
+        ui_fill_round_rect(fb, (EpdRect){125, 606, 405, 7}, 3, 0x80);
+        if (progress) ui_fill_round_rect(fb, (EpdRect){125, 606, (int)(405 * progress / 100), 7}, 3, 0x30);
+        char percent[6];
+        snprintf(percent, sizeof(percent), "%u%%", progress);
+        ui_text_vc(fb, 609, 609, 24, percent, EPD_DRAW_ALIGN_RIGHT, false);
+    } else ui_text_vc(fb, 342, 589, 25, "还没有阅读记录", EPD_DRAW_ALIGN_CENTER, false);
+    ui_fill_round_rect(fb, root_recent_box, 44, 0xd0);
+    ui_text(fb, 68, 690, 32, "最近阅读", EPD_DRAW_ALIGN_LEFT, false);
+    if (s_excerpt[0]) {
+        char excerpt[BOOK_EXCERPT_CAP];
+        snprintf(excerpt, sizeof(excerpt), "%s", s_excerpt);
+        fit(excerpt, 19, 344);
+        ui_text_vc(fb, 614, 709, 19, excerpt, EPD_DRAW_ALIGN_RIGHT, false);
+    }
+    home_book_t *recent[3];
+    unsigned count = folder_books(recent);
+    for (unsigned i = 0; i < count; ++i)
+        draw_cover(fb, recent[i], (EpdRect){67 + (int)i * 188, 759, 176, 234});
+    ui_nav_draw(fb, 0);
+}
+#else
 static void render_root(uint8_t *fb) {
 #ifdef KIIKO_LOCAL_LATENCY
     int64_t probe_home=esp_timer_get_time();
@@ -733,6 +878,7 @@ static void render_root(uint8_t *fb) {
     HOME_STAGE("nav");
 #undef HOME_STAGE
 }
+#endif
 static void render_goal(uint8_t *fb) {
     header(fb,"月阅读记录");char value[64];
     snprintf(value,sizeof(value),s_reading_days_valid?"%d年%d月":"日期未设置",s_date.tm_year+1900,s_date.tm_mon+1);
@@ -786,14 +932,23 @@ static void render_components_body(uint8_t *fb) {
     if(s_component_browse==APP_HOME_FOLDER)ui_home_folder_draw(fb,s_folder,s_folder_fast,(EpdRect){132,282,420,459});
     else {
 #if KIIKO_BOARD_METALIO47
-        ui_home_clock_preview_draw(fb,(EpdRect){141,294,420,460},app_settings_main_fast_refresh(),clock_style(s_component_browse));
+#if KIIKO_S31_SINGLE_READER
+        if (s_component_browse == APP_HOME_DOT)
+            draw_dot_clock(fb, (EpdRect){141, 294, 420, 460}, 10, 10, app_settings_main_fast_refresh());
+        else
+#endif
+            ui_home_clock_preview_draw(fb,(EpdRect){141,294,420,460},app_settings_main_fast_refresh(),clock_style(s_component_browse));
 #else
         clock_draw_region(fb,(EpdRect){141,294,420,460},&s_date,app_settings_main_fast_refresh(),clock_style(s_component_browse),(EpdRect){141,294,420,460},s_widget_phase);
 #endif
     }
     label(fb,342,787,36,component_name(s_component_browse),EPD_DRAW_ALIGN_CENTER,0);
     unsigned selected=component_index(s_component_browse);
-    static const char *const details[]={"圆形表盘，十二个月相刻度","圆滑短底座，清晰数字表盘","短时针、长分针，圆点为秒针","猫眼左右转动，没有尾巴","柔软轮廓，弯曲的罗马数字","深灰放射图案，白色指针配细描边","尖屋顶、圆形开口，四个数字刻度","三本最近阅读，透过磨砂书夹显示"};
+    static const char *const details[]={"圆形表盘，十二个月相刻度","圆滑短底座，清晰数字表盘","短时针、长分针，圆点为秒针","猫眼左右转动，没有尾巴","柔软轮廓，弯曲的罗马数字","深灰放射图案，白色指针配细描边","尖屋顶、圆形开口，四个数字刻度","三本最近阅读，透过磨砂书夹显示"
+#if KIIKO_S31_SINGLE_READER
+        ,"小时与分钟用点阵呈现"
+#endif
+    };
     label(fb,342,838,23,details[selected],EPD_DRAW_ALIGN_CENTER,0x60);
     for(unsigned i=0;i<HOME_COMPONENT_OPTIONS;++i)epd_fill_circle(342-(HOME_COMPONENT_OPTIONS-1)*12+i*24,909,i==selected?6:4,i==selected?0x20:app_settings_main_fast_refresh()?0x60:0xc0,fb);
     char value[24];snprintf(value,sizeof(value),"%u / %u",selected+1,(unsigned)HOME_COMPONENT_OPTIONS);label(fb,342,953,23,value,EPD_DRAW_ALIGN_CENTER,0x60);
@@ -825,7 +980,14 @@ static void render(app_ctx_t *ctx,uint8_t *fb) {
     (void)ctx;ui_clear_page(fb);ui_fill_rect_fast((EpdRect){0,0,UI_LOCK_WIDTH,UI_LOCK_HEIGHT},0xff,fb);
     if(s_view==HOME_GOAL){s_widget_trail.valid=s_time_trail.valid=false;}
     s_widget_phase=s_time_phase=clock_phase_now(&s_date);
-    if(s_view==HOME_ROOT){ui_root_background(fb);ui_fill_round_rect(fb,(EpdRect){24,632,320,374},24,UI_GRAY_WHITE);ui_fill_round_rect(fb,(EpdRect){354,632,300,374},24,UI_GRAY_WHITE);render_root(fb);}else if(s_view==HOME_GOAL)render_goal(fb);else if(s_view==HOME_TIME)render_time(fb);else render_components(fb);
+    if (s_view == HOME_ROOT) {
+#if !KIIKO_S31_SINGLE_READER
+        ui_root_background(fb);
+        ui_fill_round_rect(fb, (EpdRect){24, 632, 320, 374}, 24, UI_GRAY_WHITE);
+        ui_fill_round_rect(fb, (EpdRect){354, 632, 300, 374}, 24, UI_GRAY_WHITE);
+#endif
+        render_root(fb);
+    }else if(s_view==HOME_GOAL)render_goal(fb);else if(s_view==HOME_TIME)render_time(fb);else render_components(fb);
     if(s_press_pending && !continue_card_pressed())ui_draw_selected_round_rect(fb,s_pressed,s_pressed.width==60?30:s_pressed.width==64?32:s_pressed.width==2*UI_HOME_GOAL_ADJUST_RADIUS?UI_HOME_GOAL_ADJUST_RADIUS:s_pressed.height==76?38:20);
     if(s_view!=HOME_ROOT)ui_nav_draw(fb,0);
 }
@@ -895,8 +1057,8 @@ static bool present(app_ctx_t *ctx,app_redraw_t redraw) {
             EpdRect dirty={24,18,156,44};
             if(s_view==HOME_ROOT&&app_settings_home_component()!=APP_HOME_FOLDER) {
                 date_now(&s_date);ui_home_clock_style_t style=clock_style(app_settings_home_component());
-                clock_draw_region(ctx->fb,(EpdRect){24,640,320,350},&s_date,app_settings_main_fast_refresh(),style,(EpdRect){24,640,320,326},s_widget_phase);
-                dirty=ui_rect_union(dirty,style==UI_HOME_CLOCK_PS1995?(EpdRect){78,684,198,198}:component_clock_graphics());
+                clock_draw_region(ctx->fb, component_clock_bounds(), &s_date, app_settings_main_fast_refresh(), style, component_clock_graphics(), s_widget_phase);
+                dirty=ui_rect_union(dirty,root_clock_dirty(style));
             }
             enum EpdDrawError result=present_clock_area(ctx,dirty);
             guard_draw_result(ctx->hl,result);if(result==EPD_DRAW_SUCCESS)s_clock_minute=minute;return true;
@@ -905,8 +1067,8 @@ static bool present(app_ctx_t *ctx,app_redraw_t redraw) {
         enum EpdDrawError result=update_display_area_diff_with(ctx->hl,&E0470_WAVEFORM,MODE_GL16,(EpdRect){24,18,156,44});
         if(result==EPD_DRAW_SUCCESS&&s_view==HOME_ROOT&&app_settings_home_component()!=APP_HOME_FOLDER) {
             date_now(&s_date);ui_home_clock_style_t style=clock_style(app_settings_home_component());
-            clock_draw_region(ctx->fb,(EpdRect){24,640,320,350},&s_date,app_settings_main_fast_refresh(),style,(EpdRect){24,640,320,326},s_widget_phase);
-            result=present_clock_area(ctx,style==UI_HOME_CLOCK_PS1995?(EpdRect){78,684,198,198}:component_clock_graphics());
+            clock_draw_region(ctx->fb, component_clock_bounds(), &s_date, app_settings_main_fast_refresh(), style, component_clock_graphics(), s_widget_phase);
+            result=present_clock_area(ctx,root_clock_dirty(style));
         }
         guard_draw_result(ctx->hl,result);if(result==EPD_DRAW_SUCCESS)s_clock_minute=minute;return true;
     }
@@ -1013,7 +1175,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
     if (app_touch_input_pending(ctx)) return APP_REDRAW_NONE;
     if (s_view == HOME_ROOT && s_featured_cover_dirty) {
         s_featured_cover_dirty = false;
-        s_area = (EpdRect){60,278,176,240};
+        s_area = root_featured_cover_rect();
         return APP_REDRAW_AREA;
     }
 #endif
@@ -1056,7 +1218,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
 #if KIIKO_BOARD_METALIO47
                 if (app_touch_input_pending(ctx)) { s_featured_cover_dirty=true; return APP_REDRAW_NONE; }
 #endif
-                s_area=(EpdRect){60,278,176,240};return APP_REDRAW_AREA;
+                s_area=root_featured_cover_rect();return APP_REDRAW_AREA;
             }if(s_cover_waiting)s_cover_next=0;}
         }
     }
@@ -1094,11 +1256,18 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         unsigned i=s_cover_next++;home_book_t *b=i?books[i-1]:featured();
         if(b->path[0]&&!b->cover) {
             int slot=b==&s_current?0:(int)(b-s_recent)+1;
-            if(load_cover(b,slot)&&!i&&s_view==HOME_ROOT){
+            const bool loaded = load_cover(b, slot);
+#if KIIKO_S31_SINGLE_READER
+            if (loaded && i && s_view == HOME_ROOT) {
+                s_area = root_recent_box;
+                return APP_REDRAW_AREA;
+            }
+#endif
+            if(loaded&&!i&&s_view==HOME_ROOT){
 #if KIIKO_BOARD_METALIO47
                 if (app_touch_input_pending(ctx)) { s_featured_cover_dirty=true; return APP_REDRAW_NONE; }
 #endif
-                s_area=(EpdRect){60,278,176,240};return APP_REDRAW_AREA;
+                s_area=root_featured_cover_rect();return APP_REDRAW_AREA;
             }
             if(s_cover_waiting)--s_cover_next;
         }
@@ -1108,7 +1277,7 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
     if(needs_folder&&!s_folder&&!s_folder_attempted) {
         if(prepare_folder()){
             if(folder_preview){s_component_pending=true;s_area=s_component_dirty=(EpdRect){36,260,612,812};}
-            else s_area=(EpdRect){24,604,320,350};
+            else s_area=root_clock_hit_rect();
             return APP_REDRAW_AREA;
         }
         s_folder_attempted=true;
@@ -1162,7 +1331,7 @@ static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
 #if KIIKO_BOARD_METALIO47
     s_component_warm_after_ms=ctx->now_ms+600;
 #endif
-    if(ev->type==UI_GESTURE_LONG_PRESS&&s_view==HOME_ROOT&&hit((EpdRect){24,640,320,365},ev->x0,ev->y0)) {
+    if(ev->type==UI_GESTURE_LONG_PRESS&&s_view==HOME_ROOT&&hit(root_clock_hit_rect(),ev->x0,ev->y0)) {
         s_component_browse=app_settings_home_component();s_view=HOME_COMPONENT;s_save_error=false;return APP_REDRAW_PAGE;
     }
     if(s_view==HOME_COMPONENT&&ev->y0>=250&&ev->y0<970){
@@ -1219,14 +1388,23 @@ static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
         if(old!=s_goal_draft){s_area=(EpdRect){36,198,612,830};return APP_REDRAW_AREA;}
     }else {
         int tab=ui_nav_hit(x,y);if(tab>=0){ui_nav_request(ctx,tab);return APP_REDRAW_NONE;}
-        if(hit((EpdRect){24,640,320,365},x,y)){
+        if(hit(root_clock_hit_rect(),x,y)){
             if(app_settings_home_component()==APP_HOME_FOLDER){ui_nav_request(ctx,1);return APP_REDRAW_NONE;}
             s_time_trail.valid=false;s_view=HOME_TIME;s_time_pending=false;s_time_stamp=-1;refresh_days();return APP_REDRAW_PAGE;
         }
+#if KIIKO_S31_SINGLE_READER
+        if (hit(root_recent_box, x, y)) { ui_nav_request(ctx, 1); return APP_REDRAW_NONE; }
+        if (hit((EpdRect){510, 88, 60, 60}, x, y)) {
+#else
         if(hit((EpdRect){354,640,294,365},x,y)||hit((EpdRect){510,88,60,60},x,y)) {
+#endif
             refresh_days();s_goal_draft=app_settings_home_goal_minutes();s_view=HOME_GOAL;s_save_error=false;return APP_REDRAW_PAGE;
         }
-        if(hit(continue_card_hit_rect(),x,y)) {
+        if(hit(continue_card_hit_rect(),x,y)
+#if KIIKO_S31_SINGLE_READER
+           || hit(root_cover_box, x, y)
+#endif
+        ) {
             home_book_t *b=featured();
             if(b->path[0] && app_book_request_open_from_home(b->path)){
 #if KIIKO_BOARD_METALIO47

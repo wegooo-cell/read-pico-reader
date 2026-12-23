@@ -36,8 +36,13 @@ esp_err_t app_settings_set_ai_short(app_ai_action_t action);
 void app_settings_set_sleep_mode(app_sleep_mode_t mode);
 const char* app_sleep_mode_name(app_sleep_mode_t mode);
 #if KIIKO_BOARD_METALIO47
-typedef enum {APP_LOCK_SLEEP_TIMED, APP_LOCK_SLEEP_OFF, APP_LOCK_SLEEP_KEEP_LIGHT} app_lock_sleep_mode_t;
-/// S31锁屏策略；保持浅睡不设置自动断电截止，手动关机独立。/ S31 lock policy; keep-light has no automatic power-off deadline, independent of manual off.
+typedef enum {
+    APP_LOCK_SLEEP_TIMED = 0,
+    APP_LOCK_SLEEP_OFF = 1,
+    APP_LOCK_SLEEP_KEEP_LIGHT = 2,
+    APP_LOCK_SLEEP_DEEP_NOW = 3,
+} app_lock_sleep_mode_t;
+/// S31锁屏策略；保持浅睡不设置自动深睡/断电截止，手动关机独立。/ S31 lock policy; keep-light has no automatic deep/off deadline, independent of manual off.
 app_lock_sleep_mode_t app_settings_lock_sleep_mode(void);
 esp_err_t app_settings_set_lock_sleep_mode(app_lock_sleep_mode_t mode);
 bool app_settings_keep_light_sleep(void);
@@ -67,21 +72,25 @@ void app_settings_set_clock_12h(bool enabled);
 bool app_settings_low_ghost(void);
 #if KIIKO_BOARD_METALIO47
 void app_settings_set_low_ghost(bool enabled);
-#else
+#endif
 typedef enum {
     APP_NAV_ROUNDED, APP_NAV_SQUARE, APP_NAV_MINIMAL, APP_NAV_STYLE_COUNT
 } app_nav_style_t;
 app_nav_style_t app_settings_nav_style(void);
 bool app_settings_set_nav_style(app_nav_style_t style);
-#endif
 void app_settings_set_home_full_refresh(bool enabled);
 /// 首页组件无配置时默认Moon Clock；选择与每日目标掉电保存。/ Default to Moon Clock when unconfigured; persist the widget and daily goal.
 typedef enum {
     APP_HOME_FOLDER = 0, APP_HOME_CLOCK = 1, APP_HOME_ASTERISK = 2,
     // 3为旧组件的保留编号，不能重排已有配置。/ ID 3 is retired; preserve existing persisted IDs.
-    APP_HOME_MOON = 4, APP_HOME_KEHAI = 5, APP_HOME_DALI = 6, APP_HOME_CAT = 7, APP_HOME_HOUSE = 8, APP_HOME_COMPONENT_COUNT = 9
+    APP_HOME_MOON = 4, APP_HOME_KEHAI = 5, APP_HOME_DALI = 6, APP_HOME_CAT = 7, APP_HOME_HOUSE = 8,
+#if KIIKO_S31_SINGLE_READER
+    APP_HOME_DOT = 9, APP_HOME_COMPONENT_COUNT = 10
+#else
+    APP_HOME_COMPONENT_COUNT = 9
+#endif
 } app_home_component_t;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 typedef enum {
     APP_HOME_WIDGET_COVER, APP_HOME_WIDGET_CLOCK, APP_HOME_WIDGET_WEATHER, APP_HOME_WIDGET_PAIR,
     APP_HOME_WIDGET_PAIR_WEATHER_FIRST,
@@ -97,7 +106,7 @@ home_clock_style_t app_settings_home_compact_clock(void);
 bool app_settings_home_dot_weather(void);
 bool app_settings_sound_feedback(void);
 bool app_settings_set_sound_feedback(bool enabled);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool app_settings_battery_percent(void);
 bool app_settings_set_battery_percent(bool enabled);
 typedef enum { APP_NIGHT_OFF, APP_NIGHT_ON, APP_NIGHT_AUTO } app_night_mode_t;
@@ -156,10 +165,10 @@ uint8_t app_settings_system_contrast(void);
 void app_settings_set_system_contrast(uint8_t percent);
 /// 锁屏样式和壁纸路径。/ Lock style and wallpaper image path.
 /// 锁屏：0阅读票根、1壁纸、2书架拼贴、3透明书封。/ Lock: ticket (0), wallpaper (1), collage (2), PNG cover (3).
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 enum { APP_LOCK_TICKET, APP_LOCK_WALLPAPER, APP_LOCK_COLLAGE, APP_LOCK_PNG_COVER,
        APP_LOCK_PRESS, APP_LOCK_RINGS };
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 typedef enum { APP_LOCK_ART_IMAGE, APP_LOCK_ART_BOOK } app_lock_art_source_t;
 app_lock_art_source_t app_settings_lock_art_source(uint8_t style);
 const char *app_settings_lock_art_wallpaper(uint8_t style);
@@ -173,7 +182,8 @@ void app_settings_set_lock_style(uint8_t style);
 const char* app_settings_bookmark_path(void);
 #if KIIKO_BOARD_METALIO47
 void app_settings_set_bookmark_path(const char *path);
-#else
+#endif
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool app_settings_use_reader_bookmark(const char *path);
 bool app_settings_use_lock_wallpaper(const char *path);
 #endif
@@ -203,8 +213,53 @@ bool app_settings_set_book_antialias(bool enabled);
 uint8_t app_settings_book_px(void);
 /// 无效字号恢复 48。/ Invalid sizes fall back to 48.
 void app_settings_set_book_px(uint8_t px);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool app_settings_try_book_background_layout(const char *path, uint32_t edges);
+typedef enum {
+    APP_BOOK_THEME_NONE = 0,
+    APP_BOOK_THEME_GRIDNOTE = 1,
+    APP_BOOK_THEME_JOURNAL = 2,
+    APP_BOOK_THEME_MODERNIST = 3,
+    APP_BOOK_THEME_COUNT = 4,
+} app_book_theme_t;
+#define APP_BOOK_CUSTOM_PRESET_COUNT 2
+typedef struct {
+    uint8_t valid;
+    uint8_t px;
+    uint8_t tracking;
+    uint8_t indent;
+    uint8_t reading_line;
+    uint8_t reading_line_full;
+    uint8_t theme;
+    uint8_t reserved;
+    uint16_t line;
+    int8_t para;
+    int8_t indent_adjust;
+    int8_t reading_line_offset;
+    uint8_t pad;
+    uint32_t edges;
+} app_book_layout_preset_t;
+app_book_theme_t app_settings_book_theme(void);
+bool app_settings_set_book_theme(app_book_theme_t theme);
+void app_settings_book_builtin_preset(app_book_theme_t theme, app_book_layout_preset_t *out);
+const app_book_layout_preset_t *app_settings_book_custom_preset(unsigned slot);
+bool app_settings_save_book_custom_preset(unsigned slot);
+bool app_settings_clear_book_custom_preset(unsigned slot);
+bool app_settings_apply_book_layout_values(const app_book_layout_preset_t *p);
+bool app_settings_reader_show_status(void);
+bool app_settings_set_reader_show_status(bool show);
+bool app_settings_reader_status_chapter(void);
+bool app_settings_set_reader_status_chapter(bool chapter);
+/// 阅读背景避让状态栏模式：0=方案A纯白裁顶，1=方案B纯白底+背景等比缩放至状态栏下方。
+uint8_t app_settings_book_background_status_mode(void);
+bool app_settings_set_book_background_status_mode(uint8_t mode);
+/// 阅读脚注角标与点按弹窗开关；默认开启，关闭时不重排正文。
+bool app_settings_reader_show_footnotes(void);
+bool app_settings_set_reader_show_footnotes(bool show);
+bool app_settings_ticket_dark(void);
+bool app_settings_set_ticket_dark(bool dark);
+const char *app_settings_collage_name(void);
+bool app_settings_set_collage_name(const char *name);
 #endif
 /// Reading backgrounds are selected from /sdcard/pictures; empty means white.
 const char *app_settings_book_background_path(void);
@@ -214,7 +269,11 @@ bool app_settings_set_book_background_path(const char *path);
 /// S31另支持20页，所有翻页效果均遵循所选间隔。/ S31 also supports20; every turn effect respects the selected interval.
 uint8_t app_settings_reader_full_pages(void);
 void app_settings_set_reader_full_pages(uint8_t pages);
-/// 阅读翻页效果：0普通、1水波纹；PICO为3快速（旧2迁移到3），S31保留2速读黑白。
+/// S31 周期自动全刷方式：true 为 37 相柔和无黑闪 GL16 清理（默认），false 为标准黑闪 GC16。
+/// S31 periodic reader cleanup mode: true = 37-phase soft no-black-flash GL16 (default), false = standard flashing GC16.
+bool app_settings_reader_soft_cleanup(void);
+void app_settings_set_reader_soft_cleanup(bool soft);
+/// 阅读翻页效果：0普通、1水波纹。/ Reader page-turn effects: 0 ordinary, 1 ripple.
 /// Reader effects:0 ordinary,1 ripple; Pico uses3 fast (legacy2 migrates to3), S31 retains2 FastBW.
 uint8_t app_settings_reader_turn_effect(void);
 void app_settings_set_reader_turn_effect(uint8_t effect);
@@ -286,7 +345,7 @@ void app_settings_set_shelf_recent_sort(bool on);
 /// by default. Turning it off tears the whole stack down and returns NimBLE's memory.
 bool app_settings_ble_turner(void);
 void app_settings_set_ble_turner(bool on);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool app_settings_ble_reverse(void);
 void app_settings_set_ble_reverse(bool reverse);
 #endif

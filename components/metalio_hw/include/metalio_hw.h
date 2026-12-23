@@ -67,12 +67,15 @@ void metalio_frontlight_preview(unsigned brightness, unsigned warmth);
 void metalio_frontlight_toggle(void);
 void metalio_frontlight_commit(void);
 bool metalio_haptic_enabled(void);
-void metalio_haptic_set_enabled(bool enabled);
+bool metalio_haptic_set_enabled(bool enabled);
 esp_err_t metalio_haptic_click(void);
 void metalio_haptic_stop(void);
 /// 失败关机恢复按键反馈。/ Resume feedback after a failed power-off.
 void metalio_haptic_resume(void);
 void metalio_hold_for_deep_sleep(void);
+/// 关闭 S31 VDDPST 电源毛刺复位（保留硬件 BOD），避免深睡唤醒拉轨触发误复位导致 recovery=1。
+/// Disable S31 VDDPST power-glitch reset (retaining hardware BOD) so rail ramp-up on wake cannot trigger false recovery boots.
+void metalio_disable_power_glitch_reset(void);
 void metalio_sd_release_hold(void);
 /// 卸载后将单线模式不用的D1～D3恢复高阻上拉，避免沿用睡眠低电平。
 /// After unmount, release unusedD1–D3 to pulled-up inputs before a single-line mount.

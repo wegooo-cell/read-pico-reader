@@ -37,3 +37,12 @@ static inline void transfer_s31_cover_receive_config(wifi_init_config_t *init) {
     init->ampdu_rx_enable = 0;
     init->ampdu_tx_enable = 0;
 }
+
+// Provisioning uses only low-volume management traffic. Leave internal DMA
+// memory for the receive pool even when the display and setup UI are resident.
+static inline void transfer_s31_provision_receive_config(wifi_init_config_t *init) {
+    transfer_s31_cover_receive_config(init);
+    if (init->static_rx_buf_num > 4) init->static_rx_buf_num = 4;
+    if (init->static_tx_buf_num > 3) init->static_tx_buf_num = 3;
+    if (!init->dynamic_rx_buf_num || init->dynamic_rx_buf_num > 16) init->dynamic_rx_buf_num = 16;
+}

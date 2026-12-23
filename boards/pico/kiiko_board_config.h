@@ -15,6 +15,7 @@
 #if KIIKO_BOARD_METALIO47 != 0 && KIIKO_BOARD_METALIO47 != 1
 #error "KIIKO_BOARD_METALIO47 must be 0 or 1"
 #endif
+#define KIIKO_S31_SINGLE_READER 0
 
 /* ---- 身份 / Identity ---- */
 #define KIIKO_BOARD_ID "pico"

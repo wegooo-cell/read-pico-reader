@@ -27,7 +27,7 @@ enum {
     HOME_WEATHER_CACHE_VERSION = 1,
     HOME_WEATHER_REFRESH_MS = 4 * 60 * 60 * 1000,
     HOME_WEATHER_EXPIRY_MS = 12 * 60 * 60 * 1000,
-    HOME_WEATHER_RETRY_MS = 30 * 60 * 1000,
+    HOME_WEATHER_RETRY_MS = 30 * 1000,
 };
 static const char s_weather_cache_key[] = "home_w_cache";
 static home_widget_menu_t s_widget_menu;
@@ -870,8 +870,9 @@ static bool home_city_lookup(const char *query, home_city_matches_t *matches) {
         const unsigned rank = home_city_rank(&entry, compact, plain);
         if (rank == HOME_CITY_NO_MATCH) continue;
         if (rank == HOME_CITY_EXACT) ++matches->exact_count;
+        const uint8_t score = (uint8_t)(rank * 2u + (entry.place.county[0] != 0 ? 1u : 0u));
         unsigned index = 0;
-        while (index < matches->count && ranks[index] <= rank) ++index;
+        while (index < matches->count && ranks[index] <= score) ++index;
         if (matches->count == HOME_CITY_MATCH_LIMIT) matches->more = true;
         if (index == HOME_CITY_MATCH_LIMIT) continue;
         if (matches->count < HOME_CITY_MATCH_LIMIT) ++matches->count;
@@ -879,7 +880,7 @@ static bool home_city_lookup(const char *query, home_city_matches_t *matches) {
         memmove(matches->places + index + 1, matches->places + index, tail * sizeof(*matches->places));
         memmove(ranks + index + 1, ranks + index, tail * sizeof(*ranks));
         matches->places[index] = entry.place;
-        ranks[index] = rank;
+        ranks[index] = score;
     }
     free(table);
     return true;
@@ -1005,20 +1006,31 @@ static bool home_weather_parse(const char *body, size_t length, const char *stat
 }
 
 static home_weather_response_t *home_weather_http_get(const char *url, size_t capacity) {
+#if KIIKO_S31_SINGLE_READER
+    home_weather_response_t *response = heap_caps_calloc(1, sizeof(*response) + capacity,
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
     home_weather_response_t *response = calloc(1, sizeof(*response) + capacity);
+#endif
     if (!response) return NULL;
     response->capacity = capacity;
-    const esp_http_client_config_t config = {.url = url, .timeout_ms = 4500, .buffer_size = 1024,
-        .user_agent = "Mozilla/5.0", .event_handler = home_weather_http_event,
+    const esp_http_client_config_t config = {.url = url, .timeout_ms = 8000, .buffer_size = 2048,
+        .user_agent = "Mozilla/5.0 (compatible; KiikoRead/1.0)", .event_handler = home_weather_http_event,
         .user_data = response, .disable_auto_redirect = true, .crt_bundle_attach = esp_crt_bundle_attach};
     bool ready = false;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client) {
         if (esp_http_client_set_header(client, "Referer", "https://www.weather.com.cn/") == ESP_OK) {
             const esp_err_t error = esp_http_client_perform(client);
-            ready = error == ESP_OK && esp_http_client_get_status_code(client) == 200 &&
+            const int status = esp_http_client_get_status_code(client);
+            ready = error == ESP_OK && status == 200 &&
                 esp_http_client_is_complete_data_received(client) &&
                 response->length > 0 && !response->overflow;
+#if KIIKO_S31_SINGLE_READER
+            if (!ready)
+                ESP_LOGW("home_weather", "request failed: HTTP=%d result=%s bytes=%u",
+                         status, esp_err_to_name(error), (unsigned)response->length);
+#endif
         }
         esp_http_client_cleanup(client);
     }
@@ -1034,11 +1046,17 @@ static void home_weather_worker(void *argument) {
         char station[16], url[96];
         snprintf(station, sizeof(station), "%u", code);
         snprintf(url, sizeof(url), "https://d1.weather.com.cn/sk_2d/%s.html", station);
-        home_weather_response_t *response = home_weather_http_get(url, 4096);
-        if (response)
-            result.valid = home_weather_parse(response->body, response->length, station, &result);
-        free(response);
+        for (int attempt = 0; attempt < 2 && !result.valid; ++attempt) {
+            if (attempt) vTaskDelay(pdMS_TO_TICKS(300));
+            home_weather_response_t *response = home_weather_http_get(url, 4096);
+            if (response)
+                result.valid = home_weather_parse(response->body, response->length, station, &result);
+            free(response);
+        }
     }
+#if KIIKO_S31_SINGLE_READER
+    ESP_LOGI("home_weather", "observation %s", result.valid ? "accepted" : "unavailable");
+#endif
     portENTER_CRITICAL(&s_weather_lock);
     s_weather_job_result = result;
     s_weather_job_done = true;
@@ -1177,11 +1195,25 @@ static bool home_weather_tick(int64_t now, bool active, bool allow_start, bool f
     }
     if (online) {
         home_weather_fetch(now, revision);
-    } else if (network.wifi_enabled) {
-        if (network.mode == READ_PICO_TRANSFER_MODE_STA && network.state == READ_PICO_TRANSFER_STARTING) {
+        return changed || s_weather_state != previous;
+    }
+    if (network.wifi_enabled && network.mode == READ_PICO_TRANSFER_MODE_STA) {
+        if (network.state == READ_PICO_TRANSFER_STARTING) {
             s_weather_state = HOME_WEATHER_WAITING;
             s_weather_connecting = true;
+            return changed || s_weather_state != previous;
         }
+        // 清理已失败或未就绪的滞留 STA 会话，避免“重试”与自动轮询长期卡死。
+        if (!read_pico_transfer_try_stop_if_idle()) {
+            s_weather_next_attempt = now + HOME_WEATHER_RETRY_MS;
+            s_weather_state = HOME_WEATHER_FAILED;
+            return changed || s_weather_state != previous;
+        }
+        read_pico_transfer_get_status(&network);
+    }
+    if (network.wifi_enabled) {
+        s_weather_next_attempt = now + HOME_WEATHER_RETRY_MS;
+        s_weather_state = HOME_WEATHER_OFFLINE;
     } else {
         bool configured = false;
         char ssid[33] = {0};

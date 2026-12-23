@@ -2,11 +2,14 @@
  * Tap-to-focus e-paper QWERTY. Layout, hit testing and partial feedback use the same keys.
  */
 #ifdef ESP_PLATFORM
+#if !KIIKO_BOARD_METALIO47
 #include "read_pico_buzzer.h"
+#endif
 #include "settings.h"
 #include "ui_locale_format.h"
 #endif
 #include "ui_keyboard.h"
+#include "ui_s31_touch_feedback.h"
 #include "ui_ime.h"
 #include "ui_kit.h"
 #include "display.h"
@@ -75,12 +78,14 @@ static void refresh_candidates(void) {
     if (!load_candidates(0)) snprintf(s_notice, sizeof(s_notice), "内存不足，请缩短拼音后重试");
 }
 
+static bool s_allow_raw_done;
+
 void ui_keyboard_end(void) {
     free(s_candidates);
     s_candidates = NULL;
     s_edit = NULL;
     ui_ime_release();
-    s_visible = s_opening = s_delete_hold = false;
+    s_visible = s_opening = s_delete_hold = s_allow_raw_done = false;
     s_dirty = s_word_updates = 0;
     s_field_settle_area = (EpdRect){0};
     s_words_idle_since = -1;
@@ -126,6 +131,16 @@ void ui_keyboard_draw_field(uint8_t *fb, const ui_text_edit_t *edit, EpdRect fie
 bool ui_keyboard_visible(void) { return s_visible; }
 
 bool ui_keyboard_pending(void) { return s_raw[0] != 0; }
+void ui_keyboard_allow_raw_done(bool allow) { s_allow_raw_done = allow; }
+bool ui_keyboard_commit_raw(void) {
+    if (!s_edit || !s_raw[0]) return false;
+    if (!ui_text_edit_insert(s_edit, s_raw)) return false;
+    s_raw[0] = s_notice[0] = 0;
+    s_page = 0;
+    s_dirty |= DIRTY_FIELD | DIRTY_WORDS;
+    refresh_candidates();
+    return true;
+}
 
 void ui_keyboard_clear(void) {
     if (!s_edit) return;
@@ -368,6 +383,16 @@ bool ui_keyboard_press(int x, int y, int top, int64_t now_ms) {
     return false;
 }
 
+#if KIIKO_BOARD_METALIO47
+void ui_keyboard_hold_start(int x, int y, int top, int64_t now_ms) {
+    (void)ui_keyboard_press(x, y, top, now_ms);
+}
+
+void ui_keyboard_hold_cancel(void) {
+    (void)ui_keyboard_release();
+}
+#endif
+
 static void input_letter(const keyboard_key_t *key) {
     if (!s_chinese) {
         char text[2] = {s_upper ? key->letter - 'a' + 'A' : key->letter, 0};
@@ -387,7 +412,16 @@ static void input_letter(const keyboard_key_t *key) {
 
 static ui_keyboard_result_t keyboard_tap(int x, int y, int top, bool feedback) {
     const keyboard_key_t key = key_at(x, y, top);
-#ifdef ESP_PLATFORM
+#if KIIKO_S31_SINGLE_READER
+    if (feedback && key.action != KEY_NONE) {
+        metalio_touch_sound_t sound = METALIO_TOUCH_KEY;
+        if (key.action == KEY_DELETE) sound = METALIO_TOUCH_DELETE;
+        else if (key.action == KEY_DONE && (!s_raw[0] || s_allow_raw_done)) sound = METALIO_TOUCH_CONFIRM;
+        else if (key.action == KEY_CANDIDATE || (key.action == KEY_SPACE && s_raw[0]))
+            sound = METALIO_TOUCH_CANDIDATE;
+        ui_s31_touch_feedback(sound);
+    }
+#elif defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
     if (feedback && key.action != KEY_NONE && app_settings_sound_feedback())
         read_pico_buzzer_feedback_play(READ_PICO_BUZZER_KEYBOARD);
 #else
@@ -449,6 +483,7 @@ static ui_keyboard_result_t keyboard_tap(int x, int y, int top, bool feedback) {
         }
         break;
     case KEY_DONE:
+        if (s_raw[0] && s_allow_raw_done && ui_keyboard_commit_raw()) return UI_KEYBOARD_DONE;
         if (!s_raw[0]) return UI_KEYBOARD_DONE;
         snprintf(s_notice, sizeof(s_notice), "请先选择词语，再保存");
         break;
@@ -477,7 +512,11 @@ ui_keyboard_result_t ui_keyboard_hold_tick(bool held, int x, int y, int64_t now_
     s_delete_last_ms = now_ms;
     if (now_ms < s_delete_next_ms) return UI_KEYBOARD_NONE;
     s_delete_next_ms = now_ms + DELETE_REPEAT_MS;
+#if KIIKO_S31_SINGLE_READER
+    const bool feedback = true;
+#else
     const bool feedback = !s_delete_repeated;
+#endif
     s_delete_repeated = true;
     return keyboard_tap(x, y, s_delete_top, feedback);
 }

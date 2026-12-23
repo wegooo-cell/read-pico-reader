@@ -9,6 +9,8 @@
 #endif
 #include "book_cover_auto.h"
 #include "book_epub.h"
+#include "book_fb2.h"
+#include "book_mobi.h"
 #include "book_title.h"
 #include "book_weread_cover.h"
 #include <dirent.h>
@@ -591,7 +593,7 @@ static bool webp_gray(const uint8_t *data, size_t size, unsigned out_width, unsi
     return ok;
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 bool book_webp_file_layer(const char *path, unsigned width, unsigned height, uint8_t *gray, uint8_t *alpha) {
     if (!path || !width || !height || width > 684 || height > 1216 || !gray || !alpha) return false;
     struct stat st;
@@ -869,17 +871,25 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
     png_uint_32 width = png_get_image_width(png, info), height = png_get_image_height(png, info);
     if (!width || !height || width > 8192 || height > 8192) goto done;
     int color = png_get_color_type(png, info), depth = png_get_bit_depth(png, info);
+    const bool has_alpha = (color & PNG_COLOR_MASK_ALPHA) || png_get_valid(png, info, PNG_INFO_tRNS);
+    const bool interlaced = png_get_interlace_type(png, info) != PNG_INTERLACE_NONE;
     if (depth == 16) png_set_strip_16(png);
     if (color == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
     if (color == PNG_COLOR_TYPE_GRAY && depth < 8) png_set_expand_gray_1_2_4_to_8(png);
     if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
-    if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-    if (!(color & PNG_COLOR_MASK_ALPHA) && !png_get_valid(png, info, PNG_INFO_tRNS))
-        png_set_filler(png, 0xff, PNG_FILLER_AFTER);
+    // 非交错无透明 PNG 按原 1/3 通道解码，避免强扩 RGBA 与逐像素 /255 混合。
+    const bool raw_opaque = !interlaced && !keep_alpha && !has_alpha;
+    const unsigned bpp = raw_opaque
+        ? ((color == PNG_COLOR_TYPE_GRAY) ? 1u : 3u)
+        : 4u;
+    if (!raw_opaque) {
+        if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+        if (!has_alpha) png_set_filler(png, 0xff, PNG_FILLER_AFTER);
+    }
     const int passes=png_set_interlace_handling(png);
     png_read_update_info(png, info);
     png_size_t stride = png_get_rowbytes(png, info);
-    if (stride < width * 4 || stride > 65536) goto done;
+    if (stride < (png_size_t)width * bpp || stride > 65536) goto done;
     row = cover_alloc(stride);
     if (!row) goto done;
     unsigned next_y = 0;
@@ -922,12 +932,27 @@ static bool png_gray_rows(const uint8_t *data, size_t size, FILE *file, unsigned
             const int wy = (int)y - (int)crop.y;
             if (wy < 0 || wy >= (int)crop.height) continue;
             uint8_t *cur = rows[wy & 1];
-            for (unsigned x = 0; x < crop.width; ++x) {
-                const uint8_t *p = row + (size_t)(crop.x + x) * 4;
-                const uint8_t gray = luminance(p[0], p[1], p[2]);
-                // 透明层保留预乘灰度与独立alpha，避免缩放后出现白边。/ Preserve premultiplied gray and alpha for layers, avoiding white scaling fringes.
-                cur[x] = (uint8_t)(((unsigned)gray * p[3] + (keep_alpha ? 0 : 255u * (255u - p[3])) + 127u) / 255u);
-                if (keep_alpha) masks[wy & 1][x] = p[3];
+            if (bpp == 1u) {
+                memcpy(cur, row + crop.x, crop.width);
+            } else if (bpp == 3u) {
+                const uint8_t *p = row + (size_t)crop.x * 3u;
+                for (unsigned x = 0; x < crop.width; ++x, p += 3)
+                    cur[x] = luminance(p[0], p[1], p[2]);
+            } else {
+                const uint8_t *p = row + (size_t)crop.x * 4u;
+                for (unsigned x = 0; x < crop.width; ++x, p += 4) {
+                    const uint8_t a = p[3];
+                    if (a == 255u) {
+                        cur[x] = luminance(p[0], p[1], p[2]);
+                    } else if (a == 0u) {
+                        cur[x] = keep_alpha ? 0u : 255u;
+                    } else {
+                        const uint8_t gray = luminance(p[0], p[1], p[2]);
+                        // 透明层保留预乘灰度与独立alpha，避免缩放后出现白边。/ Preserve premultiplied gray and alpha for layers, avoiding white scaling fringes.
+                        cur[x] = (uint8_t)(((unsigned)gray * a + (keep_alpha ? 0 : 255u * (255u - a)) + 127u) / 255u);
+                    }
+                    if (keep_alpha) masks[wy & 1][x] = a;
+                }
             }
             // 两行都齐了的目标行可以一次输出完：同一源行可能对应多个目标行（放大时）。
             // Every destination row whose two source rows are now present can be emitted: one source
@@ -1158,8 +1183,13 @@ static metalio_cover_key_t ram_key(const cover_cache_header_t *key,uint64_t vari
 // finished gray covers instead of decoding every book.
 static void cover_cache_write(const char *path, const cover_cache_header_t *header,
                               const uint8_t out[BOOK_COVER_W * BOOK_COVER_H]);
-static bool cover_cache_read(const char *path, const cover_cache_header_t *expected,
-                             uint8_t out[BOOK_COVER_W * BOOK_COVER_H]) {
+static uint64_t cover_epub_empty_author_hash(const char *source, const char *title, const char *author) {
+    const char *ext = source ? strrchr(source, '.') : NULL;
+    if (!ext || strcasecmp(ext, ".epub") || !author || !author[0]) return 0;
+    return cover_hash(cover_hash(UINT64_C(14695981039346656037), title), "");
+}
+static bool cover_cache_read_alt(const char *path, const cover_cache_header_t *expected,
+                                 uint64_t alt_text_hash, uint8_t out[BOOK_COVER_W * BOOK_COVER_H]) {
     FILE *file = fopen(path, "rb");
     const bool moved = !file;
     if (!file) file = cover_legacy_open(path);
@@ -1170,13 +1200,18 @@ static bool cover_cache_read(const char *path, const cover_cache_header_t *expec
               found.template_version == expected->template_version &&
               found.width == expected->width && found.height == expected->height &&
               found.file_size == expected->file_size && found.modified == expected->modified &&
-              found.path_hash == expected->path_hash && found.text_hash == expected->text_hash &&
+              found.path_hash == expected->path_hash &&
+              (found.text_hash == expected->text_hash || (alt_text_hash && found.text_hash == alt_text_hash)) &&
               fread(out, 1, BOOK_COVER_W * BOOK_COVER_H, file) == BOOK_COVER_W * BOOK_COVER_H &&
               fgetc(file) == EOF;
     fclose(file);
     // 旧目录命中后写进分组目录，下次不再查旧目录。/ A legacy hit is copied into its group folder so later reads skip the old folders.
     if (ok && moved) cover_cache_write(path, expected, out);
     return ok;
+}
+static bool cover_cache_read(const char *path, const cover_cache_header_t *expected,
+                             uint8_t out[BOOK_COVER_W * BOOK_COVER_H]) {
+    return cover_cache_read_alt(path, expected, 0, out);
 }
 
 static void cover_cache_write(const char *path, const cover_cache_header_t *header,
@@ -1273,7 +1308,8 @@ static bool book_cover_load_gray_impl(const char *path, const char *title, const
     const metalio_cover_key_t ram=ram_key(&key,0);
     metalio_cover_meta_t meta={BOOK_COVER_W,BOOK_COVER_H,false};
     if(metalio_cover_cache_get(&ram,out,BOOK_COVER_W*BOOK_COVER_H,NULL)) return true;
-    if (cover_cache_read(cache_path, &key, out)) {
+    const uint64_t alt_text_hash = cover_epub_empty_author_hash(path, title, author);
+    if (cover_cache_read_alt(cache_path, &key, alt_text_hash, out)) {
         metalio_cover_cache_put(&ram,out,BOOK_COVER_W*BOOK_COVER_H,meta); return true;
     }
     if (!allow_decode) { if (pending) *pending = true; return false; }
@@ -1282,14 +1318,20 @@ static bool book_cover_load_gray_impl(const char *path, const char *title, const
     bool auto_used = false;
     bool cache_result = true;
     const char *ext = strrchr(path, '.');
-    if (ext && !strcasecmp(ext, ".epub")) {
+    const bool is_epub = ext && !strcasecmp(ext, ".epub");
+    const bool is_fb2 = ext && !strcasecmp(ext, ".fb2");
+    const bool is_mobi = ext && (!strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3"));
+    if (is_epub || is_fb2 || is_mobi) {
         uint8_t *data = NULL;
         size_t size = 0;
         bool png = false;
         size_t budget=cover_decode_budget(2u*1024u*1024u);
         esp_err_t err = ESP_ERR_NOT_FOUND;
         if (!no_art_known(&key)) {
-            err = budget ? book_epub_cover_bounded(path,&data,&size,&png,budget) : ESP_ERR_NO_MEM;
+            err = !budget ? ESP_ERR_NO_MEM
+                : is_epub ? book_epub_cover_bounded(path,&data,&size,&png,budget)
+                : is_fb2  ? book_fb2_cover_bounded(path,&data,&size,&png,budget)
+                          : book_mobi_cover_bounded(path,&data,&size,&png,budget);
             if (err == ESP_ERR_NOT_FOUND) no_art_remember(&key);
         }
         if (err == ESP_OK) good = book_cover_thumbnail(data, size, png, out);
@@ -1415,12 +1457,14 @@ retry_pico_thumb:
 #endif
     // 旧目录只回退完整列表封面；小图可从灰度封面快速重建。/ Only full list covers fall back to old folders; thumbnails rebuild quickly.
     if (!file && !compact) file = cover_legacy_open(cache_path);
+    const uint64_t alt_text_hash = cover_epub_empty_author_hash(path, title, author);
     if (file) {
         cover_cache_header_t found;
         bool good = fread(&found, 1, sizeof(found), file) == sizeof(found) &&
             found.magic == key.magic && found.schema == key.schema &&
             found.template_version == key.template_version && found.file_size == key.file_size &&
-            found.modified == key.modified && found.path_hash == key.path_hash && found.text_hash == key.text_hash &&
+            found.modified == key.modified && found.path_hash == key.path_hash &&
+            (found.text_hash == key.text_hash || (alt_text_hash && found.text_hash == alt_text_hash)) &&
             found.width && found.height && found.width <= limit_w && found.height <= limit_h &&
             (!compact||(found.width==limit_w&&found.height==limit_h));
         size_t bytes = good ? (size_t)found.width * found.height : 0;
@@ -1448,7 +1492,7 @@ retry_pico_thumb:
 #endif
     // 旧网格已经裁剪，只供书架封面复用，不能写成首页用的完整比例封面。
     // A pre-cropped grid raster can serve the shelf, but must not replace uncropped Home artwork.
-    if (grid_hit && cover_cache_read(grid_path, &key, out)) {
+    if (grid_hit && cover_cache_read_alt(grid_path, &key, alt_text_hash, out)) {
         *grid_hit = true;
         *width = BOOK_COVER_W;
         *height = BOOK_COVER_H;
@@ -1471,7 +1515,7 @@ retry_pico_thumb:
             if(cover_cache_key(path,title,author,grid_path,sizeof(grid_path),&grid_key)){
                 grid_ram=ram_key(&grid_key,0);
                 have=metalio_cover_cache_get(&grid_ram,legacy,BOOK_COVER_W*BOOK_COVER_H,NULL)||
-                     cover_cache_read(grid_path,&grid_key,legacy);
+                     cover_cache_read_alt(grid_path,&grid_key,alt_text_hash,legacy);
                 if(have){lw=BOOK_COVER_W;lh=BOOK_COVER_H;}
             }
         }
@@ -1496,13 +1540,19 @@ retry_pico_thumb:
     }
     const char *ext = strrchr(path, '.');
     if (!good && !allow_decode) { if (pending) *pending = true; return false; }
-    if (!good && ext && !strcasecmp(ext, ".epub")) {
+    const bool list_epub = ext && !strcasecmp(ext, ".epub");
+    const bool list_fb2 = ext && !strcasecmp(ext, ".fb2");
+    const bool list_mobi = ext && (!strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3"));
+    if (!good && (list_epub || list_fb2 || list_mobi)) {
         uint8_t *data = NULL; size_t size = 0; bool png = false;
         size_t budget = cover_decode_budget(1536u*1024u);
         if (budget > 4u*1024u*1024u) budget = 4u*1024u*1024u;
         esp_err_t error = ESP_ERR_NOT_FOUND;
         if (!no_art_known(&key)) {
-            error = budget ? book_epub_cover_bounded(path, &data, &size, &png, budget) : ESP_ERR_NO_MEM;
+            error = !budget ? ESP_ERR_NO_MEM
+                  : list_epub ? book_epub_cover_bounded(path, &data, &size, &png, budget)
+                  : list_fb2  ? book_fb2_cover_bounded(path, &data, &size, &png, budget)
+                              : book_mobi_cover_bounded(path, &data, &size, &png, budget);
             if (error == ESP_ERR_NOT_FOUND) no_art_remember(&key);
         }
 #ifdef ESP_PLATFORM
@@ -2072,7 +2122,7 @@ bool book_cover_load_gray(const char *p,const char *t,const char *a,uint8_t out[
 bool book_cover_load_list_gray(const char *p,const char *t,const char *a,uint8_t out[BOOK_COVER_W * BOOK_COVER_H],bool decode,bool *pending,unsigned *w,unsigned *h) {
     return book_cover_load_list_gray_impl(p,t,a,out,decode,pending,w,h,true,NULL);
 }
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 bool book_cover_read_lock_cached(const char *path, const char *title, const char *author,
         uint8_t *out, unsigned *width, unsigned *height) {
     if (!path || !out || !width || !height) return false;

@@ -4,7 +4,7 @@
  */
 typedef enum {
     IMAGE_LOCK_ANY, IMAGE_LOCK_WALLPAPER, IMAGE_LOCK_BOOKMARK,
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     IMAGE_LOCK_PRESS, IMAGE_LOCK_RINGS,
 #endif
 } image_lock_mode_t;
@@ -12,7 +12,7 @@ static image_lock_mode_t s_lock_mode, s_requested_lock_mode;
 static bool s_lock_menu;
 static unsigned image_lock_action_count(void) { return s_lock_mode==IMAGE_LOCK_ANY?2:1; }
 static unsigned image_lock_style(unsigned action) {
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     if (s_lock_mode == IMAGE_LOCK_PRESS) return APP_LOCK_PRESS;
     if (s_lock_mode == IMAGE_LOCK_RINGS) return APP_LOCK_RINGS;
 #endif
@@ -41,7 +41,7 @@ static void image_lock_menu_draw(uint8_t *fb) {
         const unsigned style = image_lock_style(i);
         const unsigned option = style == 3 ? 1 : 0;
         const char *label = labels[option];
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
         if (style == APP_LOCK_PRESS) label = "用作复古波点图源";
         if (style == APP_LOCK_RINGS) label = "用作水波环纹图源";
 #endif

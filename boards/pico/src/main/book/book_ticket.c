@@ -33,6 +33,7 @@
 #include "esp_heap_caps.h"
 #include "nvs.h"
 #include "read_pico_pmu.h"
+#include "settings.h"
 #include "ttf_font.h"
 #include "ui_kit.h"
 #include "ui_image_dither.h"
@@ -148,6 +149,24 @@ static void ticket_shape(ticket_cut_t cuts[TICKET_WIDTH]) {
                                 : ticket_notch(edge, TICKET_BOTTOM_CORNER);
         cuts[x] = (ticket_cut_t){ticket_notch(edge, TICKET_TOP_CORNER), bottom, ticket_notch(edge, 17)};
     }
+}
+
+static const ticket_cut_t *ticket_cuts(void) {
+    static ticket_cut_t cuts[TICKET_WIDTH];
+    static bool ready;
+    if (!ready) {
+        ticket_shape(cuts);
+        ready = true;
+    }
+    return cuts;
+}
+
+bool book_ticket_contains(int x, int y) {
+    if (x < TICKET_LEFT || x >= TICKET_RIGHT) return false;
+    const ticket_cut_t cut = ticket_cuts()[x - TICKET_LEFT];
+    if (y < TICKET_TOP + cut.top || y >= TICKET_BOTTOM - cut.bottom) return false;
+    if (y >= TICKET_STUB_Y - cut.side && y < TICKET_STUB_Y + cut.side) return false;
+    return true;
 }
 
 static int shadow_overlap(int from, int to, int lo, int hi) {
@@ -401,6 +420,33 @@ static void ticket_book_name(const char *path, char title[256], char author[128]
         snprintf(title, 256, "%s", metadata_title);
 }
 
+static void ticket_invert_paper(uint8_t *fb) {
+    ticket_cut_t cuts[TICKET_WIDTH];
+    ticket_shape(cuts);
+    for (int x = 0; x < TICKET_WIDTH; ++x) {
+        if (x < TICKET_STROKE_WIDTH || x >= TICKET_WIDTH - TICKET_STROKE_WIDTH) continue;
+        ticket_cut_t inside = {0};
+        for (int dx = -TICKET_STROKE_WIDTH; dx <= TICKET_STROKE_WIDTH; ++dx) {
+            const ticket_cut_t neighbor = cuts[x + dx];
+            const int inset = TICKET_STROKE_WIDTH - abs(dx);
+            if (inside.top < neighbor.top + inset) inside.top = neighbor.top + inset;
+            if (inside.bottom < neighbor.bottom + inset) inside.bottom = neighbor.bottom + inset;
+            if (neighbor.side && inside.side < neighbor.side + inset) inside.side = neighbor.side + inset;
+        }
+        const int px = TICKET_LEFT + x;
+        const int top = TICKET_TOP + inside.top, bottom = TICKET_BOTTOM - inside.bottom;
+        const int upper_end = TICKET_STUB_Y - inside.side, lower_start = TICKET_STUB_Y + inside.side;
+        for (int y = top; y < upper_end; ++y) {
+            const uint8_t v = ui_read_pixel(fb, px, y);
+            epd_draw_pixel(px, y, (uint8_t)((15u - v) << 4), fb);
+        }
+        for (int y = lower_start; y < bottom; ++y) {
+            const uint8_t v = ui_read_pixel(fb, px, y);
+            epd_draw_pixel(px, y, (uint8_t)((15u - v) << 4), fb);
+        }
+    }
+}
+
 static bool ticket_draw_book(uint8_t *fb, const ticket_book_t *book, bool reader_background,
                              bool from_reader) {
     const char *path = book->path;
@@ -418,10 +464,8 @@ static bool ticket_draw_book(uint8_t *fb, const ticket_book_t *book, bool reader
     unsigned cover_width, cover_height;
     uint8_t *gray = cover_load(path, title, author, &cover_width, &cover_height);
     if (!reader_background) cover_background_draw(fb, gray, cover_width, cover_height, work->blurred);
+    const bool dark = app_settings_ticket_dark();
     ticket_paper(fb, &work->paper, reader_background);
-    if (gray) ticket_cover(fb, gray, cover_width, cover_height);
-    else book_auto_cover_draw_placeholder(fb, ticket_cover_rect(), path, title);
-    free(gray);
 
     const unsigned read = progress_valid ? (progress.pct > 100 ? 100 : progress.pct) : 0;
     char percent[16] = "—", elapsed[64] = "—";
@@ -441,6 +485,10 @@ static bool ticket_draw_book(uint8_t *fb, const ticket_book_t *book, bool reader
 
     const ticket_details_t details = {title, author, chapter, percent, elapsed, excerpt, read};
     ticket_details_draw(fb, &details, &work->quote);
+    if (dark) ticket_invert_paper(fb);
+    if (gray) ticket_cover(fb, gray, cover_width, cover_height);
+    else book_auto_cover_draw_placeholder(fb, ticket_cover_rect(), path, title);
+    free(gray);
     free(work);
     return true;
 }

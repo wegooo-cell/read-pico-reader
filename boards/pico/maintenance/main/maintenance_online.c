@@ -24,14 +24,19 @@
 #include "read_pico_sd.h"
 #include "transfer_credentials_store.h"
 
+#if KIIKO_BOARD_METALIO47
+#define OTA_PARTIAL "/sdcard/.Metalio-S31-ota-download.bin"
+#define OTA_CHECKPOINT "/sdcard/.Metalio-S31-ota-download.state"
+#else
 #define LOCAL_CONFIG_PATH "/sdcard/Pico-ota-test.txt"
 #define LOCAL_FEED "/update.json"
+#define OTA_PARTIAL "/sdcard/.Pico-ota-download.bin"
+#define OTA_CHECKPOINT "/sdcard/.Pico-ota-download.state"
+#endif
 #define FEED_LIMIT 8192
 #define HTTP_TIMEOUT_MS 12000
 #define DOWNLOAD_MAX_US INT64_C(180000000)
 #define GITHUB_DOWNLOAD_MAX_US INT64_C(600000000)
-#define OTA_PARTIAL "/sdcard/.Pico-ota-download.bin"
-#define OTA_CHECKPOINT "/sdcard/.Pico-ota-download.state"
 #define OTA_CHECKPOINT_TEMP OTA_CHECKPOINT ".tmp"
 #define OTA_CHECKPOINT_INTERVAL (128 * 1024)
 static const char *const checkpoint_paths[] = {OTA_CHECKPOINT ".0", OTA_CHECKPOINT ".1"};
@@ -88,6 +93,7 @@ static bool sync_tls_clock(void) {
     return result == ESP_OK && time(NULL) >= 1704067200;
 }
 
+#if !KIIKO_BOARD_METALIO47
 static bool valid_local_origin(const char *origin) {
     if (strncmp(origin, "http://", 7)) return false;
     const char *host = origin + 7;
@@ -130,9 +136,13 @@ static esp_err_t local_config(char *origin, size_t capacity, char digest[68], bo
     return valid ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
+#endif
+
 typedef struct {
+#if !KIIKO_BOARD_METALIO47
     char *url;
     unsigned count;
+#endif
     size_t offset, size;
     unsigned ranges;
     bool range_matches;
@@ -142,11 +152,14 @@ static esp_err_t capture_headers(esp_http_client_event_t *event) {
     ota_headers_t *headers = event->user_data;
     if (!headers || event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value)
         return ESP_OK;
+#if !KIIKO_BOARD_METALIO47
     if (headers->url && !strcasecmp(event->header_key, "Location")) {
         const size_t length = strnlen(event->header_value, PICO_MINDRESET_CDN_URL_MAX);
         if (++headers->count == 1 && length < PICO_MINDRESET_CDN_URL_MAX)
             memcpy(headers->url, event->header_value, length + 1);
-    } else if (headers->offset && !strcasecmp(event->header_key, "Content-Range")) {
+    } else
+#endif
+    if (headers->offset && !strcasecmp(event->header_key, "Content-Range")) {
         char expected[72];
         snprintf(expected, sizeof(expected), "bytes %zu-%zu/%zu", headers->offset, headers->size - 1, headers->size);
         headers->range_matches = ++headers->ranges == 1 && !strcmp(expected, event->header_value);
@@ -187,9 +200,12 @@ static esp_http_client_handle_t open_response(const char *url, bool tls, const c
     if (*result == ESP_OK) {
         *length = esp_http_client_fetch_headers(client);
         const int code = esp_http_client_get_status_code(client);
+#if !KIIKO_BOARD_METALIO47
         if (headers && headers->url) {
             if (code == 302 && headers->count == 1 && pico_mindreset_cdn_url_valid(headers->url)) return client;
-        } else if (headers && headers->offset) {
+        } else
+#endif
+        if (headers && headers->offset) {
             if (code == 206 && *length >= 0 && headers->range_matches) return client;
             if (code == 200) {
                 esp_http_client_cleanup(client);
@@ -208,6 +224,12 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
     *available = false;
     memset(offer, 0, sizeof(*offer));
     offer->source = source;
+#if KIIKO_BOARD_METALIO47
+    if (source != PICO_UPDATE_SOURCE_GITHUB) return ESP_ERR_NOT_SUPPORTED;
+    const char *url = PICO_OTA_FEED_URL;
+    const char *request = NULL;
+    esp_err_t err;
+#else
     char origin[40], expected[68], feed[256], body[256];
     const bool dot = source == PICO_UPDATE_SOURCE_MINDRESET;
     const char *url = PICO_MINDRESET_QUERY_URL;
@@ -221,9 +243,11 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
         else snprintf(feed, sizeof(feed), "%s", PICO_OTA_FEED_URL);
         url = feed;
     }
+    const char *request = dot ? body : NULL;
+#endif
     if (!offer->local && !sync_tls_clock()) return ESP_ERR_INVALID_STATE;
     int64_t length = 0;
-    esp_http_client_handle_t client = open_response(url, !offer->local, dot ? body : NULL, NULL, &length, &err);
+    esp_http_client_handle_t client = open_response(url, !offer->local, request, NULL, &length, &err);
     if (!client) return err;
     char *json = malloc(FEED_LIMIT + 1);
     if (!json || length > FEED_LIMIT) err = json ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
@@ -237,21 +261,29 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
     if (err == ESP_OK && (!used || used > FEED_LIMIT || !esp_http_client_is_complete_data_received(client)))
         err = ESP_ERR_INVALID_RESPONSE;
     esp_http_client_cleanup(client);
+#if KIIKO_BOARD_METALIO47
+    const bool dot = false;
+    if (err == ESP_OK) err = pico_release_parse(json, used, &offer->release);
+#else
     bool need_update = false;
     if (err == ESP_OK) {
         err = dot ? pico_mindreset_parse(json, used, current, &offer->release, &need_update)
                   : pico_release_parse(json, used, &offer->release);
     }
+#endif
     free(json);
     if (err != ESP_OK) return err;
 
     const pico_release_t *release = &offer->release;
+#if !KIIKO_BOARD_METALIO47
     if (dot && !need_update) return ESP_OK;
     if (dot && !release->size) return ESP_ERR_NOT_FOUND;
+#endif
     if (!dot && *current && pico_version_compare(release->version, current) <= 0) return ESP_OK;
     if (!dot && *current && pico_version_compare(release->minimum_base_version, current) > 0)
         return ESP_ERR_NOT_SUPPORTED;
 
+#if !KIIKO_BOARD_METALIO47
     if (offer->local) {
         // The TF marker is an explicit opt-in and pins the exact image before local transport is used.
         if (strcasecmp(expected, release->sha256)) return ESP_ERR_INVALID_CRC;
@@ -259,13 +291,14 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
         if (!name) return ESP_ERR_INVALID_RESPONSE;
         int written = snprintf(offer->image_url, sizeof(offer->image_url), "%s%s", origin, name);
         if (written <= 0 || (size_t)written >= sizeof(offer->image_url)) return ESP_ERR_INVALID_SIZE;
-    } else {
+    } else
+#endif
         memcpy(offer->image_url, release->url, strlen(release->url) + 1);
-    }
     *available = true;
     return ESP_OK;
 }
 
+#if !KIIKO_BOARD_METALIO47
 // Accept one authenticated HTTPS redirect from the Dot download endpoint to its CDN.
 static esp_http_client_handle_t open_dot_download(const char *url, ota_headers_t *range,
                                                   int64_t *length, esp_err_t *result) {
@@ -287,6 +320,7 @@ static esp_http_client_handle_t open_dot_download(const char *url, ota_headers_t
     free(redirect.url);
     return client;
 }
+#endif
 
 typedef struct {
     uint32_t size, received, generation;
@@ -377,9 +411,13 @@ esp_err_t maintenance_online_download(const maintenance_offer_t *offer, FILE **i
     for (unsigned attempt = 0; total < state.size && attempt < 4 && esp_timer_get_time() < deadline; ++attempt) {
         ota_headers_t range = {.offset = total, .size = state.size};
         int64_t length = 0;
-        esp_http_client_handle_t client = offer->source == PICO_UPDATE_SOURCE_MINDRESET
-            ? open_dot_download(offer->image_url, &range, &length, &err)
-            : open_response(offer->image_url, !offer->local, NULL, &range, &length, &err);
+        esp_http_client_handle_t client;
+#if !KIIKO_BOARD_METALIO47
+        if (offer->source == PICO_UPDATE_SOURCE_MINDRESET)
+            client = open_dot_download(offer->image_url, &range, &length, &err);
+        else
+#endif
+            client = open_response(offer->image_url, !offer->local, NULL, &range, &length, &err);
         if (!client) {
             if (err == ESP_ERR_NOT_SUPPORTED && total) {
                 if (fseek(file, 0, SEEK_SET) || ftruncate(fileno(file), 0) || !save_checkpoint(file, &state, 0)) {

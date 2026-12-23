@@ -86,8 +86,12 @@ static int probe_state;
 static bool filesystem_unreadable;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool media_invalidated;
+#if KIIKO_S31_SINGLE_READER
+static uint32_t cover_media, cover_mount;
+#endif
 static read_pico_sd_info_t cached_info = {.error = ESP_ERR_INVALID_STATE};
 static bool space_busy, health_busy, suspended, mounted_once;
+static uint32_t space_revision, space_job_revision;
 static bool manual_busy;
 static unsigned health_failures;
 static int64_t health_due_ms, health_failed_ms;
@@ -153,6 +157,12 @@ static void publish_info(const read_pico_sd_info_t* info) {
     cached_info = *info;
     if (info->mounted) {
         mounted_once = true;
+#if KIIKO_S31_SINGLE_READER
+        if (card && probe_state == 1) {
+            cover_media = (uint32_t)card->cid.serial ^ ((uint32_t)card->cid.mfg_id << 24);
+            ++cover_mount;
+        }
+#endif
         health_failures = 0;
         health_due_ms = esp_timer_get_time() / 1000 + 2000;
     }
@@ -323,6 +333,12 @@ static esp_err_t mount_card_owned(bool format_if_failed) {
     if (card != NULL) return verify_mounted_card();
 
     metalio_sd_release_hold();
+    // 深睡唤醒后 SD 供电与上拉刚恢复，先留 120ms 稳定期再发 CMD0。
+    static bool s_deep_wake_settled;
+    if (!s_deep_wake_settled && esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+        s_deep_wake_settled = true;
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     esp_err_t dma_error = prepare_sd_dma(&host);
     if (dma_error != ESP_OK) {
@@ -649,16 +665,38 @@ static bool begin_operation(void) {
 static bool begin_space_refresh(void) {
     portENTER_CRITICAL(&state_lock);
     bool ready=probe_state!=1&&!space_busy&&!health_busy&&cached_info.mounted&&!media_invalidated;
-    if(ready)space_busy=true;
+    if (ready) {
+        space_busy = true;
+        space_job_revision = space_revision;
+    }
     portEXIT_CRITICAL(&state_lock);
     return ready;
 }
 static esp_err_t finish_space_refresh(void) {
     read_pico_sd_info_t info;
-    esp_err_t err=read_pico_sd_get_info(&info);
-    if(err==ESP_OK&&info.mounted){err=fill_space(&info);publish_info(&info);}
-    portENTER_CRITICAL(&state_lock);space_busy=false;portEXIT_CRITICAL(&state_lock);
+    esp_err_t err = read_pico_sd_get_info(&info);
+    const bool measured = err == ESP_OK && info.mounted;
+    if (measured) err = fill_space(&info);
+    portENTER_CRITICAL(&state_lock);
+    if (measured && space_job_revision == space_revision && cached_info.mounted && !media_invalidated) {
+        cached_info.space_valid = info.space_valid;
+        cached_info.space_error = info.space_error;
+        cached_info.filesystem_bytes = info.filesystem_bytes;
+        cached_info.free_bytes = info.free_bytes;
+    }
+    space_busy = false;
+    portEXIT_CRITICAL(&state_lock);
     return err;
+}
+
+void read_pico_sd_invalidate_space(void) {
+    portENTER_CRITICAL(&state_lock);
+    ++space_revision;
+    if (cached_info.mounted) {
+        cached_info.space_valid = false;
+        cached_info.space_error = ESP_ERR_NOT_FINISHED;
+    }
+    portEXIT_CRITICAL(&state_lock);
 }
 esp_err_t read_pico_sd_refresh_space(void) {
     read_pico_sd_info_t info;
@@ -767,6 +805,25 @@ bool read_pico_sd_io_ready(void) {
     portEXIT_CRITICAL(&state_lock);
     return ready;
 }
+#if KIIKO_S31_SINGLE_READER
+bool read_pico_sd_cover_identity(uint32_t *media, uint32_t *mount) {
+    if (!media || !mount) return false;
+    portENTER_CRITICAL(&state_lock);
+    const bool ready = cover_mount && !suspended && probe_state != 1 && cached_info.mounted &&
+                       !media_invalidated && !usb_owned;
+    *media = cover_media;
+    *mount = cover_mount;
+    portEXIT_CRITICAL(&state_lock);
+    return ready;
+}
+
+bool read_pico_sd_space_busy(void) {
+    portENTER_CRITICAL(&state_lock);
+    const bool busy = space_busy;
+    portEXIT_CRITICAL(&state_lock);
+    return busy;
+}
+#endif
 esp_err_t read_pico_sd_invalidate_io(void) {
     portENTER_CRITICAL(&state_lock);
     if (probe_state == 1 || space_busy || health_busy) {

@@ -22,7 +22,7 @@ uint64_t book_auto_cover_font_key(void);
 /// 生成 8 位灰阶封面；调用方提供 width*height 字节。/ Generate an 8-bit gray cover into caller-owned width*height bytes.
 bool book_auto_cover_render(const char *title, const char *author,
                             unsigned width, unsigned height, uint8_t *out);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 #include "epdiy.h"
 /// 为 PICO 三段式模板读取文件类型。/ Include the source file type on Pico's three-tone template.
 bool book_auto_cover_render_for_path(const char *path, const char *title,

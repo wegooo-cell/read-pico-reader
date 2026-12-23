@@ -14,6 +14,9 @@
 #include "book_card_records.h"
 #include "book_font_size.h"
 #include "book_store.h"
+#if KIIKO_S31_SINGLE_READER
+#include "kiiko_board_config.h"
+#endif
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -28,7 +31,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #include "read_pico_sd.h"
 #endif
 #if defined(__GNUC__) && !defined(__clang__)
@@ -336,7 +339,7 @@ static esp_err_t reserve_sequence(nvs_handle_t h, uint8_t *data, uint32_t floor)
     return err;
 }
 
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
 #include "book_progress_pending.inc"
 #endif
 
@@ -356,10 +359,10 @@ esp_err_t book_progress_save(const char* path, const book_progress_t* progress) 
     uint8_t original[RECORD_CAP];size_t original_len=sizeof(original);
     if(err==ESP_OK && read_record(h,key,original,&original_len)==ESP_OK) {
         data[20]=original[20];data[21]=original[21];
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         order_floor = record_order(original);
 #endif
-#if !KIIKO_PICO_RESCUE_LAYOUT
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
     } else if(err==ESP_OK && !book_store_flash_ready()) data[21]=0x80;
 #else
     }
@@ -412,7 +415,7 @@ esp_err_t book_progress_copy_to(const char *old_path,const char *new_path,uint32
 
 esp_err_t book_progress_clear(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
     esp_err_t pending = pending_forget(path);
     if (pending != ESP_OK) return warn_error(pending);
 #endif
@@ -435,7 +438,7 @@ esp_err_t book_progress_forget(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
     for (book_progress_watch_t* watch = s_watches; watch; watch = watch->next)
         if (!strcmp(watch->path, path)) atomic_store(&watch->invalidated, true);
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
     esp_err_t pending = pending_forget(path);
     if (pending != ESP_OK) return warn_error(pending);
 #endif

@@ -49,9 +49,11 @@ def check_partitions(problems, board, info):
     names = [row['name'] for row in rows]
     if len(names) != len(set(names)):
         fail(problems, f'{board.name}: duplicate partition names in {table.name}')
-    single_main = board.name == 'pico'
+    single_main = board.name in ('pico', 'metalio47')
     required_partitions = ('nvs', 'otadata', 'rescue', 'reader', 'font') if single_main else (
         'nvs', 'otadata', 'ota_0', 'ota_1', 'storage')
+    if board.name == 'metalio47':
+        required_partitions += ('coredump',)
     for required in required_partitions:
         if required not in names:
             fail(problems, f'{board.name}: partition table has no {required!r} slot')

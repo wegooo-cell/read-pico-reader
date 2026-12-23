@@ -13,32 +13,39 @@
 #include <stdlib.h>
 #include <string.h>
 
-// 只接收正式版本号，拒绝截断、溢出和未知后缀。/ Accept bounded release versions without truncation or unknown suffixes.
-static bool version_parts(const char *s, unsigned parts[4]) {
+// 内测版兼容 alpha/beta 序号，保留原 rc 格式并拒绝未知后缀。
+// Accept bounded release versions with alpha/beta/rc sequences, rejecting unknown suffixes.
+static bool version_parts(const char *s, unsigned parts[5]) {
     if (!s || !*s || strlen(s) > 32) return false;
-    memset(parts, 0, 4 * sizeof(*parts));
+    memset(parts, 0, 5 * sizeof(*parts));
     for (unsigned i = 0; i < 3; ++i) {
         if (!isdigit((unsigned char)*s)) return false;
+        if (*s == '0' && isdigit((unsigned char)s[1])) return false;
         char *end; unsigned long n = strtoul(s, &end, 10);
         if (n > 65535) return false;
         parts[i] = (unsigned)n; s = end;
         if (i < 2 && *s++ != '.') return false;
     }
-    // 正式版排在该版本所有 rc 之后。/ A stable release sorts after its release candidates.
-    parts[3] = 65536;
+    // 同一版本按 alpha、beta、rc、正式版排序，再比较数字序号。
+    // Sort matching versions by alpha, beta, rc and stable, then numeric sequence.
+    parts[3] = 3;
     if (!*s) return true;
-    if (strncmp(s, "-rc", 3)) return false;
-    s += 3;
+    bool dotted = false;
+    if (!strncmp(s, "-alpha.", 7)) { parts[3] = 0; s += 7; dotted = true; }
+    else if (!strncmp(s, "-beta.", 6)) { parts[3] = 1; s += 6; dotted = true; }
+    else if (!strncmp(s, "-rc", 3)) { parts[3] = 2; s += 3; }
+    else return false;
     if (!isdigit((unsigned char)*s)) return false;
+    if (dotted && *s == '0' && isdigit((unsigned char)s[1])) return false;
     char *end; unsigned long n = strtoul(s, &end, 10);
     if (*end || n > 65535) return false;
-    parts[3] = (unsigned)n;
+    parts[4] = (unsigned)n;
     return true;
 }
 int pico_version_compare(const char *a, const char *b) {
-    unsigned left[4], right[4];
+    unsigned left[5], right[5];
     if (!version_parts(a, left) || !version_parts(b, right)) return 0;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 5; ++i) {
         if (left[i] < right[i]) return -1;
         if (left[i] > right[i]) return 1;
     }
@@ -48,7 +55,11 @@ bool pico_release_url_valid(const char *url) {
     // 升级源限定官方 HTTPS 站点，避免重定向泄漏或被替换为任意下载源。
     // Limit updates to the official HTTPS origin; do not follow arbitrary redirects.
     static const char *const prefixes[] = {
+#if KIIKO_BOARD_METALIO47
+        S31_OTA_GITHUB_PREFIX
+#else
         "https://kiikoread.com/", "https://wegooo-cell.github.io/read-pico-reader/"
+#endif
     };
     if (!url || strlen(url) >= 256) return false;
     const char *name = NULL;
@@ -84,7 +95,7 @@ esp_err_t pico_release_parse(const char *json, size_t length, pico_release_t *re
     if (!end || end != json + length) valid = false;
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(root, "schema");
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(root, "size");
-    unsigned version[4], base[4];
+    unsigned version[5], base[5];
     valid = valid && cJSON_IsNumber(schema) && schema->valuedouble == 1 &&
         field(root, "version", release->version, sizeof(release->version)) &&
         field(root, "project", release->project, sizeof(release->project)) &&

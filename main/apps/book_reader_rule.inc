@@ -2,7 +2,7 @@
 // Shared by both boards: defer reflow out of touch callbacks and retain the text anchor.
 static app_redraw_t apply_reader_rule(app_ctx_t *ctx) {
     (void)ctx;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     pause_reader_prep();
 #else
     invalidate_prep();
@@ -19,7 +19,7 @@ static app_redraw_t reader_rule_tick(app_ctx_t *ctx) {
     invalidate_prep();
     book_layout_set_reading_line(app_settings_book_reading_line());
     book_layout_set_reading_line_full(app_settings_book_reading_line_full());
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     book_layout_set_reading_line_offset(app_settings_book_reading_line_offset());
 #endif
     bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);

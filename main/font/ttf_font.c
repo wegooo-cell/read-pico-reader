@@ -32,6 +32,7 @@
 #else
 #endif
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,6 +46,12 @@
 #endif
 
 #include "settings.h"
+#if KIIKO_S31_SINGLE_READER
+#include "pico_mfpk.h"
+#include "read_pico_sd.h"
+#include "ui_kit.h"
+#include "ui_locale.h"
+#endif
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -279,7 +286,12 @@ typedef struct {
 #else
 #define TTF_SLOTS_ATTR
 #endif
-static ttf_slot_t s_slots[TTF_FONT_SLOTS] TTF_SLOTS_ATTR;
+#if KIIKO_S31_SINGLE_READER
+enum { TTF_UI_ORIGINAL_SLOT = TTF_FONT_SLOTS, TTF_RESIDENT_SLOTS = TTF_FONT_SLOTS + 1 };
+#else
+enum { TTF_RESIDENT_SLOTS = TTF_FONT_SLOTS };
+#endif
+static ttf_slot_t s_slots[TTF_RESIDENT_SLOTS] TTF_SLOTS_ATTR;
 #if KIIKO_BOARD_METALIO47
 // 只有独立装载游标按线程保存；现有渲染游标和绘制锁契约不变。
 // Only the detached loader cursor is thread-local; retain the existing render cursor/lock contract.
@@ -1955,7 +1967,7 @@ static void cache_reset(void) {
 // all. Refilling caches beats a page of illustrations that cannot be decoded.
 static void cache_clear_all(void) {
     int keep = s_cur_index;
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < TTF_RESIDENT_SLOTS; i++) {
         if (!s_slots[i].f_ready || i == keep) continue;
         s_cur_index = i;
         s_cur = &s_slots[i];
@@ -1997,7 +2009,7 @@ static bool cache_reserve(size_t extra) {
     if(!grow)cap=TTF_CACHE_PRESSURE_LIMIT;
     while(s_cache_total && s_cache_total+extra>cap) {
         int victim=-1;uint64_t oldest=UINT64_MAX;
-        for(int i=0;i<TTF_FONT_SLOTS;++i) {
+        for(int i=0;i<TTF_RESIDENT_SLOTS;++i) {
             glyph_entry_t *tail=s_slots[i].f_lru_tail;
             if(tail&&tail->cache_tick<oldest){oldest=tail->cache_tick;victim=i;}
         }
@@ -2043,7 +2055,24 @@ static const stbtt_fontinfo *reader_builtin_fallback(void) {
     }
     return ready?&info:NULL;
 }
+#if KIIKO_S31_SINGLE_READER
+static bool system_original_lend(uint32_t cp, int *previous);
+static void system_original_release(void);
+static void slot_restore(int index);
+#endif
+
 static int reader_missing_advance(uint32_t cp,int px) {
+#if KIIKO_S31_SINGLE_READER
+    int previous;
+    if (system_original_lend(cp, &previous)) {
+        int advance, bearing;
+        const int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
+        stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &bearing);
+        const int width = (int)lroundf(advance * stbtt_ScaleForPixelHeight(&font_info, (float)px));
+        slot_restore(previous);
+        return width;
+    }
+#endif
     const stbtt_fontinfo *builtin=reader_builtin_fallback();
     int gid=builtin?stbtt_FindGlyphIndex(builtin,(int)cp):0;
     if (gid) {
@@ -2173,6 +2202,14 @@ static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
 static const glyph_entry_t* get_glyph(uint32_t codepoint, int pixel_height) {
     if (!font_ready) return NULL;
     pixel_height = clamp_px(pixel_height);
+#if KIIKO_S31_SINGLE_READER
+    int previous;
+    if (!stbtt_FindGlyphIndex(&font_info, (int)codepoint) && system_original_lend(codepoint, &previous)) {
+        const glyph_entry_t *glyph = get_glyph(codepoint, pixel_height);
+        slot_restore(previous);
+        if (glyph) return glyph;
+    }
+#endif
     if (TTF_BENCH_ACTIVE) bench.glyphs++;
     glyph_entry_t* entry = cache_lookup(codepoint, pixel_height);
     if (entry != NULL) {
@@ -2291,12 +2328,54 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
     io_flush_touches();
 }
 
+static const size_t *s_span_starts, *s_span_ends;
+static const int *s_span_slots;
+static int *s_span_x0, *s_span_x1, s_span_count;
+
+void ttf_draw_set_span_probe(const size_t* starts, const size_t* ends,
+                             const int* slot_widths,
+                             int* out_x0, int* out_x1, int count) {
+    if (!starts || !ends || !out_x0 || !out_x1 || count <= 0) {
+        s_span_starts = s_span_ends = NULL;
+        s_span_slots = NULL;
+        s_span_x0 = s_span_x1 = NULL;
+        s_span_count = 0;
+        return;
+    }
+    s_span_starts = starts;
+    s_span_ends = ends;
+    s_span_slots = slot_widths;
+    s_span_x0 = out_x0;
+    s_span_x1 = out_x1;
+    s_span_count = count;
+}
+
+static int span_slot_at(size_t byte_pos, size_t* out_end, int* out_slot_w) {
+    if (!s_span_slots || !s_span_count) return -1;
+    for (int i = 0; i < s_span_count; ++i) {
+        if (s_span_slots[i] != 0 && byte_pos == s_span_starts[i] && s_span_ends[i] > s_span_starts[i]) {
+            if (out_end) *out_end = s_span_ends[i];
+            if (out_slot_w) *out_slot_w = s_span_slots[i] > 0 ? s_span_slots[i] : 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int measure_width(int pixel_height, const char* text) {
     int width = 0;
     float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
     const char* cursor = text;
     while (*cursor != '\0') {
-        run_apply((size_t)(cursor - text));
+        size_t byte_pos = (size_t)(cursor - text);
+        size_t slot_end = 0;
+        int slot_w = 0;
+        if (span_slot_at(byte_pos, &slot_end, &slot_w) >= 0) {
+            width += slot_w;
+            cursor = text + slot_end;
+            continue;
+        }
+        run_apply(byte_pos);
         uint32_t cp = decode_utf8(&cursor);
         const glyph_entry_t* glyph = cache_lookup(cp, pixel_height);
         if (glyph != NULL) {
@@ -2337,7 +2416,7 @@ bool ttf_font_has_text(const char *text) {
 // current slot alone would miss the embedded ones.
 void ttf_set_weight(int wght) {
     int w = clamp_weight(wght);
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < TTF_RESIDENT_SLOTS; i++) {
         s_slots[i].f_weight = w;
     }
 }
@@ -2601,7 +2680,7 @@ static void slot_restore(int index) {
 
 void ttf_font_slots_init(void) {
     if (s_slots_ready) return;
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < TTF_RESIDENT_SLOTS; i++) {
         slot_init(&s_slots[i]);
     }
     s_slots_ready = true;
@@ -2616,6 +2695,99 @@ static int slot_lend(int slot) {
     s_cur = &s_slots[slot];
     return keep;
 }
+
+#if KIIKO_S31_SINGLE_READER
+static char s_original_owner[TTF_FONT_PATH_MAX];
+static uint32_t s_original_media, s_original_mount;
+static int64_t s_original_retry;
+
+static void system_original_release(void) {
+    const int previous = slot_lend(TTF_UI_ORIGINAL_SLOT);
+    unload_here();
+    heap_caps_free(s_cur->f_io_data);
+    heap_caps_free(s_cur->f_io_run_buf);
+    slot_init(s_cur);
+    slot_restore(previous);
+    s_original_owner[0] = 0;
+}
+
+// Legacy installs have no origin record. Accept a same-named TF file only when
+// multiple unremapped outlines still match the converted face.
+static bool system_original_matches_legacy(int installed) {
+    static const char probes[] = "AQ08H";
+    uint8_t expected[256], actual[256];
+    unsigned matched = 0;
+    for (const char *probe = probes; *probe; ++probe) {
+        const int original_gid = stbtt_FindGlyphIndex(&font_info, *probe);
+        const uint32_t span = original_gid ? file_glyph_len(original_gid) : 0;
+        if (span < 10 || span > sizeof(expected)) continue;
+        if (!file_read_at(file_glyf_off + file_glyph_off(original_gid), expected, span)) return false;
+        if ((int16_t)be16(expected) <= 0) continue;
+        const int previous = slot_lend(installed);
+        const int gid = stbtt_FindGlyphIndex(&font_info, *probe);
+        const bool same = gid && file_glyph_len(gid) == span &&
+            file_read_at(file_glyf_off + file_glyph_off(gid), actual, span) &&
+            !memcmp(expected, actual, span);
+        slot_restore(previous);
+        if (gid && !same) return false;
+        if (same) ++matched;
+    }
+    return matched >= 2;
+}
+
+static bool system_original_lend(uint32_t cp, int *previous) {
+    if (!cp || s_loading || s_cur_index != TTF_FONT_SLOT_SYSTEM ||
+        strncmp(font_path, "/flash/sysfont", 14)) return false;
+    uint32_t media, mount;
+    if (read_pico_sd_space_busy() || !read_pico_sd_cover_identity(&media, &mount)) {
+        if (s_original_owner[0]) system_original_release();
+        return false;
+    }
+    ttf_slot_t *original = &s_slots[TTF_UI_ORIGINAL_SLOT];
+    const bool same = !strcmp(s_original_owner, font_path) &&
+        s_original_media == media && s_original_mount == mount;
+    if (!same || (!original->f_ready && esp_timer_get_time() >= s_original_retry)) {
+        system_original_release();
+        strlcpy(s_original_owner, font_path, sizeof(s_original_owner));
+        s_original_media = media;
+        s_original_mount = mount;
+        s_original_retry = esp_timer_get_time() + 5000000;
+
+        char path[TTF_FONT_PATH_MAX];
+        const bool linked = pico_mfpk_ui_origin_read(font_path, media, path, sizeof(path));
+        if (!linked) {
+            // A present origin record binds this face to a specific card and file.
+            char sidecar[40];
+            const char *slash = strrchr(font_path, '/');
+            if (!slash) return false;
+            int n = snprintf(sidecar, sizeof(sidecar), "%.*s/.origin", (int)(slash - font_path), font_path);
+            if (n < 0 || (size_t)n >= sizeof(sidecar)) return false;
+            struct stat record;
+            if (stat(sidecar, &record) == 0 || errno != ENOENT) return false;
+            n = snprintf(path, sizeof(path), "%s/%s", app_settings_fonts_dir(), slash + 1);
+            if (n < 0 || (size_t)n >= sizeof(path)) return false;
+        }
+
+        const int keep = slot_lend(TTF_UI_ORIGINAL_SLOT);
+        s_cur->f_preview = true;
+        font_fd = open_font_file(path);
+        uint32_t current_media, current_mount;
+        if (font_fd < 0 || !ensure_work() || load_opened_font() != ESP_OK ||
+            (!linked && (cff_outline || !system_original_matches_legacy(keep))) ||
+            !read_pico_sd_cover_identity(&current_media, &current_mount) ||
+            current_media != media || current_mount != mount) {
+            unload_here();
+        } else if (gvar_ready) {
+            current_weight = wght_def;
+        }
+        slot_restore(keep);
+    }
+    if (!original->f_ready || original->f_io_suspended ||
+        !stbtt_FindGlyphIndex(&original->f_font_info, (int)cp)) return false;
+    *previous = slot_lend(TTF_UI_ORIGINAL_SLOT);
+    return true;
+}
+#endif
 
 int ttf_font_select(int slot) {
     ttf_font_slots_init();
@@ -2652,6 +2824,9 @@ bool ttf_font_slot_has_text(int slot, const char* text) {
 void ttf_font_unload(void) {
     (void)ui_hanzi_cache_release(&s_reader_hanzi);
     ttf_font_slots_init();
+#if KIIKO_S31_SINGLE_READER
+    if (s_original_owner[0]) system_original_release();
+#endif
     int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
     unload_here();
     s_cur_index = keep;
@@ -2669,7 +2844,7 @@ size_t ttf_font_cache_clear_all(void) {
     ttf_font_slots_init();
     int keep = s_cur_index;
     size_t freed = ui_hanzi_cache_release(&s_reader_hanzi);
-    for (int i = 0; i < TTF_FONT_SLOTS; i++) {
+    for (int i = 0; i < TTF_RESIDENT_SLOTS; i++) {
         if (!s_slots[i].f_ready) continue;
         s_cur_index = i;
         s_cur = &s_slots[i];
@@ -2820,10 +2995,22 @@ static esp_err_t open_path_here(const char* path) {
     return ESP_OK;
 }
 
+#if KIIKO_S31_SINGLE_READER
+static unsigned s_system_raster_revision;
+unsigned ttf_pico_raster_revision(void) { return s_system_raster_revision; }
+#endif
+
+#if KIIKO_S31_SINGLE_READER
+#include "../../boards/pico/src/main/font/ttf_system_copy.inc"
+#endif
+
 esp_err_t ttf_font_open_builtin(void) {
     ttf_font_slots_init();
     int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
     esp_err_t err = open_builtin_here();
+#if KIIKO_S31_SINGLE_READER
+    if (err == ESP_OK) ++s_system_raster_revision;
+#endif
     s_cur_index = keep;
     s_cur = &s_slots[keep];
     return err;
@@ -2833,6 +3020,9 @@ esp_err_t ttf_font_open(const char* path) {
     ttf_font_slots_init();
     int keep = slot_lend(TTF_FONT_SLOT_SYSTEM);
     esp_err_t err = open_path_here(path);
+#if KIIKO_S31_SINGLE_READER
+    if (err == ESP_OK) ++s_system_raster_revision;
+#endif
     s_cur_index = keep;
     s_cur = &s_slots[keep];
     return err;
@@ -2888,6 +3078,9 @@ ttf_font_prepared_t *ttf_font_prepare(const char *path, const atomic_bool *cance
 }
 
 void ttf_font_publish(ttf_font_prepared_t *prepared) {
+#if KIIKO_S31_SINGLE_READER
+    ++s_system_raster_revision;
+#endif
     // 直接交换已分配的结构，不在提交点分配或释放字体。/ Swap allocated state without allocation or retirement at publication.
     memcpy(&prepared->scratch, &s_slots[TTF_FONT_SLOT_SYSTEM], sizeof(ttf_slot_t));
     memcpy(&s_slots[TTF_FONT_SLOT_SYSTEM], &prepared->face, sizeof(ttf_slot_t));
@@ -3025,6 +3218,14 @@ int ttf_text_left_bearing_px(int pixel_height, const char* text) {
     if (glyph) return glyph->left;
     int advance, lsb;
     int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
+#if KIIKO_S31_SINGLE_READER
+    int previous;
+    if (!gid && system_original_lend(cp, &previous)) {
+        const int bearing = ttf_text_left_bearing_px(pixel_height, text);
+        slot_restore(previous);
+        return bearing;
+    }
+#endif
     if (!gid && reader_missing_advance(cp,pixel_height)>=0) {
         const stbtt_fontinfo *builtin=reader_builtin_fallback();
         int fallback=builtin?stbtt_FindGlyphIndex(builtin,(int)cp):0;
@@ -3124,6 +3325,14 @@ static uint8_t mix_ink(uint8_t alpha, uint8_t fg, uint8_t bg) {
 
 // 正立落字形：pen_x 是字身框左边缘，baseline 是框内基线。
 // Blit an upright glyph: pen_x is the em box's left edge and baseline its baseline inside it.
+#if defined(ESP_PLATFORM) && KIIKO_S31_SINGLE_READER
+enum { TTF_FRAMEBUFFER_BG = 16 };
+void ttf_draw_ui_text_px(uint8_t *fb, int x, int y, int px, const char *text,
+                         enum EpdFontFlags align, uint8_t fg) {
+    ttf_draw_text_px(fb, x, y, px, text, align, fg, TTF_FRAMEBUFFER_BG);
+}
+#endif
+
 static void blit_upright(uint8_t* framebuffer, int pen_x, int baseline,
                          const glyph_entry_t* glyph, uint8_t fg, uint8_t bg, bool antialias) {
     if (glyph->bitmap == NULL) return;
@@ -3139,6 +3348,12 @@ static void blit_upright(uint8_t* framebuffer, int pen_x, int baseline,
         for (int gx = 0; gx < glyph->width; gx++) {
             uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
             if (alpha == 0) continue;
+#if defined(ESP_PLATFORM) && KIIKO_S31_SINGLE_READER
+            if (bg == TTF_FRAMEBUFFER_BG) {
+                ui_blend_pixel(pen_x + glyph->left + gx, yy, fg << 4, s_cover[alpha], framebuffer);
+                continue;
+            }
+#endif
 #if KIIKO_BOARD_METALIO47 && defined(ESP_PLATFORM)
             if (reader_gray) {
                 int xx = pen_x + glyph->left + gx;
@@ -3159,6 +3374,23 @@ void ttf_draw_text(
     ttf_draw_text_px(framebuffer, x, y, size_to_px(size), text, align, fg, bg);
 }
 
+static void span_probe_record(size_t byte_pos, int cursor_x, const glyph_entry_t* glyph) {
+    if (!s_span_count) return;
+    int gx0 = cursor_x;
+    int gx1 = cursor_x + (glyph ? glyph->advance_x : 0);
+    if (glyph && glyph->bitmap && glyph->width > 0) {
+        if (cursor_x + glyph->left < gx0) gx0 = cursor_x + glyph->left;
+        if (cursor_x + glyph->left + glyph->width > gx1) gx1 = cursor_x + glyph->left + glyph->width;
+    }
+    for (int i = 0; i < s_span_count; ++i) {
+        if (s_span_slots && s_span_slots[i] != 0) continue;
+        if (byte_pos >= s_span_starts[i] && byte_pos < s_span_ends[i]) {
+            if (s_span_x0[i] == INT_MAX || gx0 < s_span_x0[i]) s_span_x0[i] = gx0;
+            if (s_span_x1[i] == INT_MIN || gx1 > s_span_x1[i]) s_span_x1[i] = gx1;
+        }
+    }
+}
+
 void ttf_draw_text_px(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     enum EpdFontFlags align, uint8_t fg, uint8_t bg
@@ -3177,11 +3409,27 @@ void ttf_draw_text_px(
 
     const char* cursor = text;
     while (*cursor != '\0') {
-        run_apply((size_t)(cursor - text));
+        size_t byte_pos = (size_t)(cursor - text);
+        size_t slot_end = 0;
+        int slot_w = 0;
+        int slot_idx = span_slot_at(byte_pos, &slot_end, &slot_w);
+        if (slot_idx >= 0) {
+            if (s_span_slots[slot_idx] < 0) {
+                cursor = text + slot_end;
+                continue;
+            }
+            s_span_x0[slot_idx] = cursor_x;
+            s_span_x1[slot_idx] = cursor_x + slot_w;
+            cursor_x += slot_w;
+            cursor = text + slot_end;
+            continue;
+        }
+        run_apply(byte_pos);
         uint32_t cp = decode_utf8(&cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
 
+        span_probe_record(byte_pos, cursor_x, glyph);
         blit_upright(framebuffer, cursor_x, y, glyph, fg, bg, s_antialias);
         cursor_x += glyph->advance_x;
     }
@@ -3231,13 +3479,39 @@ void ttf_draw_text_px_spaced(
     int cursor_x = x;
     const char* cursor = text;
     while (*cursor != '\0') {
-        run_apply((size_t)(cursor - text));
+        size_t byte_pos = (size_t)(cursor - text);
+        size_t slot_end = 0;
+        int slot_w = 0;
+        int slot_idx = span_slot_at(byte_pos, &slot_end, &slot_w);
+        if (slot_idx >= 0) {
+            if (s_span_slots[slot_idx] < 0) {
+                cursor = text + slot_end;
+                continue;
+            }
+            s_span_x0[slot_idx] = cursor_x;
+            s_span_x1[slot_idx] = cursor_x + slot_w;
+            cursor_x += slot_w;
+            cursor = text + slot_end;
+            if (*cursor) cursor_x += tracking_px;
+            continue;
+        }
+        run_apply(byte_pos);
         uint32_t cp = decode_utf8(&cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
+        span_probe_record(byte_pos, cursor_x, glyph);
         blit_upright(framebuffer, cursor_x, y, glyph, fg, bg, s_antialias);
         cursor_x += glyph->advance_x;
-        if (*cursor) cursor_x += tracking_px;
+        if (*cursor) {
+            const char* peek = cursor;
+            size_t skip_end = 0;
+            int skip_idx;
+            while ((skip_idx = span_slot_at((size_t)(peek - text), &skip_end, NULL)) >= 0 &&
+                   s_span_slots[skip_idx] < 0)
+                peek = text + skip_end;
+            if (!*peek) break;
+            cursor_x += tracking_px;
+        }
     }
 }
 
@@ -3527,8 +3801,22 @@ void ttf_draw_text_px_fitted(
     const char* cursor = text;
     uint32_t previous = 0;
     while (*cursor) {
-        run_apply((size_t)(cursor - text));
-        uint32_t cp = decode_utf8(&cursor);
+        size_t byte_pos = (size_t)(cursor - text);
+        size_t slot_end = 0;
+        int slot_w = 0;
+        uint32_t cp;
+        int fit_slot_idx = span_slot_at(byte_pos, &slot_end, &slot_w);
+        if (fit_slot_idx >= 0) {
+            if (s_span_slots[fit_slot_idx] < 0) {
+                cursor = text + slot_end;
+                continue;
+            }
+            cursor = text + slot_end;
+            cp = 0xfffc;
+        } else {
+            run_apply(byte_pos);
+            cp = decode_utf8(&cursor);
+        }
         if (cp >= 0x2e80 && cp <= 0xffef) cjk_text = true;
         if (glyph_count && (cjk_spacing_point(previous) || cjk_spacing_point(cp))) ++cjk_gaps;
         if (cp == ' ' || cp == '\t') {
@@ -3561,14 +3849,40 @@ void ttf_draw_text_px_fitted(
     int adjusted = 0, cursor_x = x;
     cursor = text;
     while (*cursor) {
-        run_apply((size_t)(cursor - text));
-        uint32_t cp = decode_utf8(&cursor);
-        const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
-        if (glyph) blit_upright(framebuffer, cursor_x, y, glyph, fg, bg, s_antialias);
-        if (glyph) cursor_x += glyph->advance_x;
+        size_t byte_pos = (size_t)(cursor - text);
+        size_t slot_end = 0;
+        int slot_w = 0;
+        int slot_idx = span_slot_at(byte_pos, &slot_end, &slot_w);
+        uint32_t cp;
+        const glyph_entry_t* glyph = NULL;
+        if (slot_idx >= 0) {
+            if (s_span_slots[slot_idx] < 0) {
+                cursor = text + slot_end;
+                continue;
+            }
+            s_span_x0[slot_idx] = cursor_x;
+            s_span_x1[slot_idx] = cursor_x + slot_w;
+            cursor_x += slot_w;
+            cursor = text + slot_end;
+            cp = 0xfffc;
+        } else {
+            run_apply(byte_pos);
+            cp = decode_utf8(&cursor);
+            glyph = get_glyph(cp, pixel_height);
+            span_probe_record(byte_pos, cursor_x, glyph);
+            if (glyph) blit_upright(framebuffer, cursor_x, y, glyph, fg, bg, s_antialias);
+            if (glyph) cursor_x += glyph->advance_x;
+        }
         if (*cursor) {
             const char* peek = cursor;
-            uint32_t next = decode_utf8(&peek);
+            size_t skip_end = 0;
+            int skip_idx;
+            while ((skip_idx = span_slot_at((size_t)(peek - text), &skip_end, NULL)) >= 0 &&
+                   s_span_slots[skip_idx] < 0)
+                peek = text + skip_end;
+            if (!*peek) break;
+            uint32_t next = span_slot_at((size_t)(peek - text), NULL, NULL) >= 0
+                ? 0xfffc : decode_utf8(&peek);
             cursor_x += tracking_px;
             if (word_justify) {
                 if (cp == ' ' || cp == '\t') {
@@ -3631,7 +3945,10 @@ void ttf_draw_text_px_bw(
 // English: Reopen the same face without font selection/settings writes, preserving reader intent.
 esp_err_t ttf_font_suspend_io(void) {
     ttf_font_slots_init();
-    for (int i=0; i<TTF_FONT_SLOTS; ++i) {
+#if KIIKO_S31_SINGLE_READER
+    if (s_original_owner[0]) system_original_release();
+#endif
+    for (int i=0; i<TTF_RESIDENT_SLOTS; ++i) {
         ttf_slot_t *face = &s_slots[i];
         if (face->f_fd < 0 || face->f_io_suspended) continue;
         face->f_io_position = lseek(face->f_fd, 0, SEEK_CUR);
@@ -3647,8 +3964,8 @@ esp_err_t ttf_font_resume_io(void) {
     esp_err_t result = ESP_OK;
     // 当前槽先占文件名额；闲置槽失败不能阻塞书架和当前字体恢复。
     // Open the active slot first; an idle slot must not block current-face/media recovery.
-    for (int step=0; step<TTF_FONT_SLOTS; ++step) {
-        int i=(s_cur_index+step)%TTF_FONT_SLOTS;
+    for (int step=0; step<TTF_RESIDENT_SLOTS; ++step) {
+        int i=(s_cur_index+step)%TTF_RESIDENT_SLOTS;
         ttf_slot_t *face = &s_slots[i];
         if (!face->f_io_suspended) continue;
         int fd = open(face->f_path, O_RDONLY);
@@ -3665,7 +3982,7 @@ esp_err_t ttf_font_resume_io(void) {
     return result;
 }
 bool ttf_font_io_pending(void) {
-    for (int i=0; i<TTF_FONT_SLOTS; ++i) if (s_slots[i].f_io_suspended) return true;
+    for (int i=0; i<TTF_RESIDENT_SLOTS; ++i) if (s_slots[i].f_io_suspended) return true;
     return false;
 }
 #else

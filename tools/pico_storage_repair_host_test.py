@@ -106,7 +106,10 @@ static size_t test_fwrite(const void*p,size_t z,size_t n,FILE*f){++writes;if(wri
 static int test_fsync(int fd){return fsync_error?-1:fsync(fd);}
 static int test_fclose(FILE*f){int result=fclose(f);if(close_error&&close_failures++==0)return -1;return result;}
 '''
-unit += '\n'.join(re.findall(r'^#define BOOK_STORE_FONT_.*$', (ROOT/'main/book/book_store.h').read_text(), re.M))
+book_store_h = (ROOT/'main/book/book_store.h').read_text()
+m_font = re.search(r'#if KIIKO_PICO_RESCUE_LAYOUT \|\| KIIKO_S31_SINGLE_READER\n[\s\S]*?\n#endif\n#endif\n', book_store_h)
+assert m_font
+unit += m_font.group(0)
 unit += '\n'
 unit += strip_includes((ROOT/'main/app/storage_repair.h').read_text())
 unit += '\n#define malloc test_malloc\n#define fwrite test_fwrite\n#define fsync test_fsync\n#define fclose test_fclose\n'
