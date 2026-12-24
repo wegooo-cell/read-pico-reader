@@ -88,6 +88,8 @@ static void prepare_covers(app_ctx_t *ctx){(void)ctx;assert(s_view!=READING);}
 static void gather_cover_entry(app_ctx_t *ctx){(void)ctx;assert(s_view!=READING);}
 static void prepare_inline_image(void){++prepares;}
 static bool ui_reader_background_prepare(const char *p){(void)p;return true;}
+static bool ui_reader_background_matches_loaded(const char *p){(void)p;return false;}
+static void ui_reader_background_release(void){}
 static unsigned book_layout_page_image_count(int page){(void)page;return images;}
 static bool app_settings_reader_hide_images(void){return hide_images;}
 static bool shelf_cover_frame_ready(void){return true;}

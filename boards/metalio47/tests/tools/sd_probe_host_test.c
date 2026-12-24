@@ -93,7 +93,7 @@ BaseType_t xTaskCreate(void (*fn)(void*), const char* name, int stack,
     fn(arg);
     return pdPASS;
 }
-void vTaskDelay(int ticks) { assert(ticks == 250); ++delays; }
+void vTaskDelay(int ticks) { assert(ticks == 250 || ticks == 120); if (ticks == 250) ++delays; }
 void vTaskDelete(void* handle) { (void)handle; }
 esp_err_t esp_vfs_fat_sdmmc_mount(const char* path, const sdmmc_host_t* host,
                                   const sdmmc_slot_config_t* slot,
@@ -357,6 +357,17 @@ int main(void) {
     work=queued_resume;queued_resume=NULL;work(queued_resume_arg);
     assert(read_pico_sd_get_info(&info)==ESP_OK && info.mounted && mount_calls==before+1);
     assert(read_pico_sd_resume()==ESP_OK && !queued_resume && mount_calls==before+1);
+    // Transient resume failure must retry on the next read_pico_sd_resume() call instead of sticking on probe_state==2.
+    assert(read_pico_sd_sync()==ESP_OK && suspended && !card);
+    before=mount_calls;
+    test_fail_above_khz=1;test_mount_error=ESP_ERR_TIMEOUT;
+    assert(read_pico_sd_resume()==ESP_ERR_NOT_FINISHED && queued_resume);
+    work=queued_resume;queued_resume=NULL;work(queued_resume_arg);
+    assert(read_pico_sd_get_info(&info)==ESP_ERR_TIMEOUT && !info.mounted && info.present && probe_state==2 && !suspended);
+    test_fail_above_khz=0;
+    assert(read_pico_sd_resume()==ESP_ERR_NOT_FINISHED && queued_resume);
+    work=queued_resume;queued_resume=NULL;work(queued_resume_arg);
+    assert(read_pico_sd_get_info(&info)==ESP_OK && info.mounted && mount_calls==before+SD_PROFILE_COUNT+1);
     assert(close_card()==ESP_OK && test_dma_allocs==test_dma_frees);
     puts("PASS: SD profiles/RTC and DMA, asynchronous manual recovery from failed/paused/removal states, lifecycle owners/OOM/unmount failure/retry/no autoformat/256GiB");
     return 0;

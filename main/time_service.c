@@ -16,6 +16,11 @@
 #include "nvs.h"
 #include "read_pico_transfer.h"
 #include "sleep.h"
+#if KIIKO_BOARD_METALIO47 && defined(ESP_PLATFORM)
+#include <sys/time.h>
+#include "read_pico_pmu.h"
+#include "read_pico_pmu_protocol.h"
+#endif
 
 #define CLOCK_VALID_MIN 1704067200ULL
 #define CLOCK_VALID_MAX 4102444799ULL
@@ -75,6 +80,23 @@ void app_time_service_poll(bool idle) {
     }
     if(s_online_pending&&!s_force_online&&!atomic_load(&s_running))s_online_pending=false;
     const int64_t monotonic = esp_timer_get_time();
+#if KIIKO_BOARD_METALIO47 && defined(ESP_PLATFORM)
+    static int64_t s_rtc_retry_us;
+    time_t sys_now = time(NULL);
+    if ((sys_now < (time_t)CLOCK_VALID_MIN || sys_now > (time_t)CLOCK_VALID_MAX) &&
+        monotonic >= s_rtc_retry_us) {
+        s_rtc_retry_us = monotonic + 5000000LL;
+        if (read_pico_pmu_cmd(PMU_CMD_TIME_GET, NULL, 0) == ESP_OK) {
+            const pmu_snapshot_t *pmu = read_pico_pmu_get();
+            if (pmu && pmu->time_ok && pmu->time_synced &&
+                pmu->unix_sec >= CLOCK_VALID_MIN && pmu->unix_sec <= CLOCK_VALID_MAX) {
+                struct timeval tv = {.tv_sec = (time_t)pmu->unix_sec, .tv_usec = 0};
+                if (settimeofday(&tv, NULL) == 0)
+                    ESP_LOGI("clock", "system clock recovered from Metalio PCF8563");
+            }
+        }
+    }
+#endif
     if (atomic_load(&s_running) || monotonic < s_next_attempt_us) return;
     read_pico_transfer_status_t status;
     read_pico_transfer_get_status(&status);

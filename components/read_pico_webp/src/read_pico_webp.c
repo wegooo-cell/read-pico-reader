@@ -123,7 +123,7 @@ bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
     return webp_decode_plane(data, size, max_pixels, false, out, width, height);
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 bool read_pico_webp_rgba(const uint8_t *data, size_t size, size_t max_pixels,
                          uint8_t **out, unsigned *width, unsigned *height) {
     return webp_decode_plane(data, size, max_pixels, true, out, width, height);

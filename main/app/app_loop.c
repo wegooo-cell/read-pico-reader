@@ -72,6 +72,14 @@
 #include "display_main_waveform.h"
 #include "ui_nav.h"
 #include "ui_nav_layout.h"
+#if KIIKO_S31_SINGLE_READER
+#include "ui_keyboard.h"
+#include "book_progress.h"
+extern const app_desc_t app_cloud_sync;
+extern const app_desc_t app_files;
+bool app_home_weather_busy(void);
+void app_home_weather_poll(int64_t now, const app_desc_t *current, bool allow_start);
+#endif
 #include "e0470_epaper_waveform.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -84,6 +92,7 @@
 #include "read_pico_sd.h"
 #include "settings.h"
 #include "sleep.h"
+#include "storage_repair.h"
 #include "time_service.h"
 #include "ui_avatar.h"
 #include "book/book_cover_jobs.h"
@@ -96,8 +105,10 @@
 #include "ui_nav.h"
 #include "ui_gesture.h"
 #include "ui_power_dialog.h"
+#include "ui_boot_progress.h"
 #include "ui_quick_menu.h"
 #include "ui_click_feedback.h"
+#include "ui_s31_touch_feedback.h"
 #include "usb_storage.h"
 #if KIIKO_BOARD_METALIO47
 #include "metalio_hw.h"
@@ -110,9 +121,9 @@
 
 #define TAG "app_loop"
 
-// 触摸芯片报点率远高于屏幕，主循环空转一轮只等这么久。
-// Touch reports far faster than the panel; idle this long per loop.
-#define LOOP_TICK_MS 5
+// 触摸芯片报点率远高于屏幕，主循环空转一轮只等这么久（与 Pico 对齐 2ms）。
+// Touch reports far faster than the panel; idle this long per loop (matches Pico 2ms).
+#define LOOP_TICK_MS 2
 // SD 卡插上或者刚挂好时，隔一会儿再试一次存在设置里的字体。
 // Retry the saved SD font shortly after a card appears or mounts.
 #define FONT_RETRY_INTERVAL_MS 750
@@ -129,14 +140,18 @@ static int s_quick_pressed=-1;
 static const app_desc_t* s_presented_root;
 #if KIIKO_BOARD_METALIO47
 static ui_ai_menu_t s_ai;
+#if !KIIKO_S31_SINGLE_READER
 static unsigned s_quick_slider_dirty;
 static unsigned s_quick_slider_drawn[2],s_quick_slider_level[2];
-#else
+#endif
 #endif
 static void quick_reset(void) {
 #if KIIKO_BOARD_METALIO47
     ui_ai_menu_end(&s_ai);metalio_ai_clear();
-    ui_quick_menu_reset(&s_quick);ui_quick_menu_end();s_quick_pressed=-1;s_quick_slider_dirty=0;
+    ui_quick_menu_reset(&s_quick);ui_quick_menu_end();s_quick_pressed=-1;
+#if !KIIKO_S31_SINGLE_READER
+    s_quick_slider_dirty=0;
+#endif
 #else
     ui_quick_menu_reset(&s_quick);
     ui_quick_menu_end();
@@ -165,6 +180,9 @@ static void main_lock_boundary(void) {
     display_main_transition_cancel();
 }
 
+#if KIIKO_S31_SINGLE_READER
+#include "quick_beta6_runtime.inc"
+#else
 static unsigned quick_status(void) {
     read_pico_transfer_status_t status;
     read_pico_transfer_get_status(&status);
@@ -207,8 +225,8 @@ static void quick_present(app_ctx_t *ctx, const app_desc_t *current, bool full) 
             s_quick_slider_level[1]=metalio_frontlight_position(true);
             s_quick_slider_drawn[0]=ui_quick_brightness_position(s_quick_slider_level[0]);
             s_quick_slider_drawn[1]=metalio_frontlight_position(true);
-            ui_quick_menu_draw(ctx->fb,status&1u,status&2u,status&8u,metalio_frontlight_position(false),s_quick_slider_drawn[1],
-                current==&app_book&&app_book_reader_body_visible());
+            ui_quick_menu_draw(ctx->fb, status&1u, status&2u, status&8u,
+                               metalio_frontlight_position(false), s_quick_slider_drawn[1]);
         }else{
             bool restored=ui_quick_menu_restore(ctx->fb);ui_quick_menu_end();
             if(!restored&&current->render)current->render(ctx,ctx->fb);
@@ -351,13 +369,19 @@ static void quick_buttons_present(app_ctx_t *ctx,const app_desc_t *current) {
     s_quick_status=status;s_quick_pressed=pressed;
 }
 
+#endif
+
 static void quick_toggle_wifi(void) {
     read_pico_transfer_status_t status;
     read_pico_transfer_get_status(&status);
     if (status.wifi_enabled) {
         // 上传期间拒绝断开，复用存储任务已有的原子准入保护。
         // Refuse disconnecting during upload using the storage owner's atomic admission guard.
+#if KIIKO_S31_SINGLE_READER
+        if (read_pico_transfer_try_stop_if_idle()) ui_s31_switch_feedback(false);
+#else
         (void)read_pico_transfer_try_stop_if_idle();
+#endif
     } else {
         char ssid[33] = {0}; bool configured = false;
         if (read_pico_transfer_get_saved_wifi(ssid, &configured) == ESP_OK && configured) {
@@ -369,7 +393,11 @@ static void quick_toggle_wifi(void) {
             ble_pt_sync(false);
 #endif
             const read_pico_transfer_cfg_t cfg = {.mode = READ_PICO_TRANSFER_MODE_STA, .network_only = true};
+#if KIIKO_S31_SINGLE_READER
+            if (read_pico_transfer_start(&cfg) == ESP_OK) ui_s31_switch_feedback(true);
+#else
             (void)read_pico_transfer_start(&cfg);
+#endif
         }
     }
 }
@@ -383,6 +411,24 @@ static bool navigation_input_ready(app_ctx_t* ctx,const app_desc_t* app) {
 }
 
 static void main_present_finished(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t redraw) {
+#if KIIKO_S31_SINGLE_READER
+    if (redraw == APP_REDRAW_PAGE && !display_main_root_switch_active() &&
+        s_presented_main != app && navigation_page_ready(ctx, app)) {
+        const int tab = app_index_of(app);
+        if (tab >= 0 && tab < 4) {
+            // 夜间切页清理整条底栏，覆盖图标、底色和正文下缘的留白。
+            // On night tab switches, clean the whole footer including icons, background and the gutter below the content.
+            ui_nav_draw(ctx->fb, tab);
+            const bool night = display_night_active();
+            const int top = night ? UI_NAV_REFRESH_END : UI_NAV_TOP;
+            const EpdRect bar = {0, top, UI_LOCK_WIDTH, UI_LOCK_HEIGHT - top};
+            const enum EpdDrawError result = night
+                ? update_display_area_full_with(ctx->hl, &E0470_FULL_WAVEFORM, MODE_GC16, bar)
+                : update_display_ui_surface(ctx->hl, bar);
+            guard_draw_result(ctx->hl, result);
+        }
+    }
+#endif
     if(redraw!=APP_REDRAW_NONE)s_presented_root=main_page_ready(ctx,app)?app:NULL;
     if (redraw == APP_REDRAW_DONE || !navigation_page_ready(ctx, app)) s_presented_main = NULL;
     else if (redraw != APP_REDRAW_NONE) s_presented_main = app;
@@ -428,7 +474,11 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
     bool returning=ctx->request_back_ripple;
     const bool root_water=app_binary_ui(ctx,app) && s_presented_main && s_presented_main!=app && navigation_page_ready(ctx,app) &&
         app_settings_main_refresh_mode()==APP_MAIN_REFRESH_WATER;
-    if ((app_binary_ui(ctx,app) || returning) && (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL)) {
+    if ((app_binary_ui(ctx,app) || returning) && (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL)
+#if KIIKO_S31_SINGLE_READER
+        && !display_main_root_switch_active()
+#endif
+        ) {
         ctx->request_back_ripple = false;
         ui_click_feedback_reset();
         ui_click_feedback_begin(ctx->fb);
@@ -479,7 +529,12 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
     }
     if(redraw==APP_REDRAW_FULL || (redraw==APP_REDRAW_PAGE && !navigation_page_ready(ctx,app)))
         ui_click_feedback_reset();
-    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) ui_click_feedback_begin(ctx->fb);
+    if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) {
+#if KIIKO_S31_SINGLE_READER
+        ui_nav_frame_begin();
+#endif
+        ui_click_feedback_begin(ctx->fb);
+    }
     ui_text_set_system_scale(true);
     // 后台目录/封面完成及滚动仍属于当前主页面，不能借普通整页出口闪到底栏。
     // Background directory/cover completion and scrolling remain on this main page and must not flash navigation via ordinary page output.
@@ -490,8 +545,10 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
 #endif
         ) display_main_transition_arm(app, false, child_transition&&app->white_child_transition);
 #if KIIKO_BOARD_METALIO47
+#if !KIIKO_S31_SINGLE_READER
     if(!(app->grayscale_ui&&app->grayscale_ui(ctx))&&navigation_page_ready(ctx,app)&&(app_index_of(app)==2||app_index_of(app)==3) &&
        app_settings_main_refresh_mode()!=APP_MAIN_REFRESH_WATER)display_main_transition_monochrome();
+#endif
     const bool prepare_page=redraw==APP_REDRAW_PAGE&&navigation_page_ready(ctx,app);
     const bool prepare_held=prepare_page?display_page_prepare_begin():false;
 #endif
@@ -528,6 +585,13 @@ static void app_present_impl(app_ctx_t* ctx, const app_desc_t* app, app_redraw_t
         case APP_REDRAW_PAGE:
         default:
             if (app->render != NULL) app->render(ctx, ctx->fb);
+#if KIIKO_S31_SINGLE_READER
+            if (display_main_root_switch_active()) {
+                ctx->request_back_ripple = false;
+                result = update_display_main_root(ctx->hl);
+                break;
+            }
+#endif
             result = update_display_fast_page(ctx->hl);
             break;
     }
@@ -560,7 +624,17 @@ void app_present(app_ctx_t* ctx,const app_desc_t* app,app_redraw_t redraw) {
     bool previous=display_system_binary_set(app_binary_ui(ctx,app));
     bool previous_nav=display_system_navigation_set(navigation_page_ready(ctx,app));
 #endif
+#if KIIKO_S31_SINGLE_READER
+    const int prior_tab = app_index_of(s_presented_root);
+    const int next_tab = app_index_of(app);
+    const display_main_switch_t transition = !root_switch ? DISPLAY_MAIN_SWITCH_NONE :
+        prior_tab == 0 || next_tab == 0 ? DISPLAY_MAIN_SWITCH_HOME : DISPLAY_MAIN_SWITCH_ROOT;
+    const display_main_switch_t prior_transition = display_main_root_switch_set(transition);
+#endif
     app_present_impl(ctx,app,redraw);
+#if KIIKO_S31_SINGLE_READER
+    display_main_root_switch_set(prior_transition);
+#endif
 #if KIIKO_BOARD_METALIO47
     display_system_navigation_set(previous_nav);
     display_system_binary_set(previous);
@@ -589,6 +663,21 @@ static void click_present(app_ctx_t *ctx, const app_desc_t *current, EpdRect are
     display_system_binary_set(previous);
 #endif
 }
+
+#if KIIKO_S31_SINGLE_READER
+static void play_s31_touch_navigation_feedback(app_ctx_t *ctx, const app_desc_t *from, int tab) {
+    const int current_tab = app_index_of(from);
+    // 固定底栏背景和未选中项保持静止，只在切换标签时切换旧/新两个图标（选中<->未选中），不做放大回弹。
+    // Keep footer pill/background completely still; swap only from/to icon rectangles without press-enlarge bounce.
+    if (current_tab == tab) return;
+    EpdRect boxes[2] = {{0}, {0}};
+    const unsigned count = ui_nav_draw_touch_selection_rects(ctx->fb, current_tab, tab, boxes);
+    if (!count) return;
+    const enum EpdDrawError result = update_display_nav_icons(ctx->hl, boxes, count);
+    guard_draw_result(ctx->hl, result);
+    if (result != EPD_DRAW_SUCCESS) app_present(ctx, from, APP_REDRAW_FULL);
+}
+#endif
 
 // 中断边界先清页面装饰再清识别器。/ Clear decoration before resetting recognition.
 static void cancel_gesture(app_ctx_t* ctx, const app_desc_t* app, ui_gesture_t* gesture) {
@@ -623,7 +712,22 @@ static bool edge_back_contact(app_ctx_t *ctx,const app_desc_t *app,const ui_gest
         event->y0 < (navigation_page_ready(ctx,app)?UI_NAV_TOUCH_TOP:UI_LOCK_HEIGHT) &&
         (!app->back_swipe_area || app->back_swipe_area(ctx,event));
 }
-static app_redraw_t dispatch_page_gesture(app_ctx_t *ctx,const app_desc_t *app,const ui_gesture_event_t *event) {
+static app_redraw_t dispatch_page_gesture_action(app_ctx_t *ctx,const app_desc_t *app,const ui_gesture_event_t *event) {
+#if KIIKO_S31_SINGLE_READER
+    if (!ui_keyboard_visible() && ui_nav_back_hint_contains(event->x0, event->y0)) {
+        const bool inside = ui_nav_back_hint_contains(event->x, event->y);
+        ui_gesture_event_t back = *event;
+        if (inside && ui_nav_back_target(&back.x0, &back.y0)) {
+            back.x = back.x0;
+            back.y = back.y0;
+            return app->on_gesture(ctx, &back);
+        }
+        return inside && event->type == UI_GESTURE_TAP && app->on_key
+            ? app->on_key(ctx, UI_KEY_3) : APP_REDRAW_NONE;
+    }
+    if (!ui_keyboard_visible() && ui_nav_old_back_contains(event->x0, event->y0)) return APP_REDRAW_NONE;
+    if (app == &app_transfer || app == &app_cloud_sync) return app->on_gesture(ctx, event);
+#endif
     if (event->type == UI_GESTURE_SWIPE_R && edge_back_contact(ctx,app,event)) {
         ui_click_feedback_reset();
         ctx->request_back_ripple=true;
@@ -635,6 +739,42 @@ static app_redraw_t dispatch_page_gesture(app_ctx_t *ctx,const app_desc_t *app,c
     return app->on_gesture(ctx,event);
 }
 
+static app_redraw_t dispatch_page_gesture(app_ctx_t *ctx, const app_desc_t *app, const ui_gesture_event_t *event) {
+#if KIIKO_S31_SINGLE_READER
+    const bool keyboard = ui_keyboard_visible();
+    const app_desc_t *pending = ctx->request_app;
+    const bool returning = ctx->request_return;
+    const uint32_t feedback = ui_s31_touch_feedback_sequence();
+#endif
+    const app_redraw_t redraw = dispatch_page_gesture_action(ctx, app, event);
+#if KIIKO_S31_SINGLE_READER
+    const bool back = event->type == UI_GESTURE_SWIPE_R && ctx->request_back_ripple;
+    const bool tap = event->type == UI_GESTURE_TAP && (!keyboard || event->y0 < 160);
+    if ((tap || back) && (redraw != APP_REDRAW_NONE || ctx->request_app != pending || ctx->request_return != returning)
+        && feedback == ui_s31_touch_feedback_sequence()) {
+        ui_s31_touch_feedback();
+    }
+#endif
+    return redraw;
+}
+
+static app_redraw_t short_page_key(app_ctx_t *ctx, const app_desc_t *app, int key) {
+#if KIIKO_S31_SINGLE_READER
+    if (!ui_keyboard_visible() && ui_nav_back_hint_contains(UI_NAV_S31_RIGHT_X, UI_NAV_KEY_CENTER_Y)) {
+        if (key != UI_KEY_3) return APP_REDRAW_NONE;
+        if (!app->on_gesture) return app->on_key ? app->on_key(ctx, key) : APP_REDRAW_NONE;
+        ui_gesture_event_t tap = {.type = UI_GESTURE_PRESS,
+            .x0 = UI_NAV_S31_RIGHT_X, .y0 = UI_NAV_KEY_CENTER_Y,
+            .x = UI_NAV_S31_RIGHT_X, .y = UI_NAV_KEY_CENTER_Y};
+        (void)dispatch_page_gesture_action(ctx, app, &tap);
+        tap.type = UI_GESTURE_TAP;
+        return dispatch_page_gesture_action(ctx, app, &tap);
+    }
+#endif
+    return app->on_key ? app->on_key(ctx, key) : APP_REDRAW_NONE;
+}
+
+#if !KIIKO_S31_SINGLE_READER
 typedef struct {
     unsigned updates;
     int64_t last_ms;
@@ -665,6 +805,8 @@ static void menu_feedback(app_ctx_t* ctx, const app_desc_t* current,
         feedback->updates = 0;
     }
 }
+
+#endif
 
 // 切页：先让上一页收尾，再给新页一次 on_enter，最后整页画出来。
 // Leave the old page, enter the new one, then present a full page.
@@ -783,6 +925,7 @@ static void switch_to(
     ESP_LOGI(TAG, "page -> %s", next->title);
 }
 
+#if !KIIKO_S31_SINGLE_READER
 // 菜单页不是 app，单独画。/ The menu is not an app; present it here.
 static void present_menu(app_ctx_t* ctx, const app_desc_t* current, int leaf, menu_feedback_t* feedback) {
     s_presented_main = NULL;
@@ -793,6 +936,7 @@ static void present_menu(app_ctx_t* ctx, const app_desc_t* current, int leaf, me
     ui_draw_menu_page(ctx->fb, current, leaf);
     guard_draw_result(ctx->hl, update_display_fast_page(ctx->hl));
 }
+#endif
 
 // 空槽常带着抬起事件或残留坐标，不能进页面看到的快照；抬手后保留最后一次位置。
 // Empty slots often carry lift events or stale coords; keep last position on lift.
@@ -1003,8 +1147,12 @@ static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool res
         app_present(ctx, current, APP_REDRAW_PAGE);
         return;
     }
-    ui_power_final_draw(ctx->fb, restart);
-    guard_draw_result(ctx->hl, update_display_full(ctx->hl));
+    if (restart) {
+        (void)ui_loading_centered_show(ctx->hl, app_setup_english() ? "Restarting" : "正在重启");
+    } else {
+        ui_power_final_draw(ctx->fb, false);
+        guard_draw_result(ctx->hl, update_display_full(ctx->hl));
+    }
     app_lock_wait_key_idle(800);
     epd_poweroff();
     // 电源动作前清掉恢复记录：重启/关机应从主页冷启动，而不是恢复成锁屏或上次页面。
@@ -1040,14 +1188,20 @@ bool app_poll_main_navigation(app_ctx_t *ctx) {
     }
     int index=ui_nav_hit(touch.x,touch.y);
     if(index<0)return false;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     if (index == 1) return false;
 #endif
     if(!s_nav_contact_down) {
         s_nav_contact_down=s_nav_polled=true;
 #if KIIKO_BOARD_METALIO47
+#if KIIKO_S31_SINGLE_READER
+        ui_s31_touch_feedback();
+        if (s_presented_main) play_s31_touch_navigation_feedback(ctx, s_presented_main, index);
+        if (app_index_of(s_presented_main) != index) ui_nav_request(ctx, index);
+#else
         (void)metalio_haptic_click();
         ui_nav_request(ctx, index);
+#endif
 #else
         if(index!=1)ui_nav_request(ctx,index);
         if(ctx->fb&&ctx->hl) {
@@ -1088,7 +1242,11 @@ void app_loop_run(const app_loop_config_t* config) {
 
     bool was_touched = false;
     quick_reset();
+#if KIIKO_S31_SINGLE_READER
+    const bool menu_open = false;
+#else
     bool menu_open = false;
+#endif
     ui_gesture_t gesture = {0};
     bool pinching = false, pinch_input_owned = false, pinch_drain = false;
     ui_power_dialog_t power_dialog = {0};
@@ -1098,12 +1256,14 @@ void app_loop_run(const app_loop_config_t* config) {
 #else
     bool power_dialog_open = false;
 #endif
+    const app_desc_t* return_app = NULL;
+    int return_leaf = 0;
+#if !KIIKO_S31_SINGLE_READER
     int menu_pressed = UI_MENU_HIT_NONE;
     menu_feedback_t feedback = {0};
-    int menu_leaf = 0;
-    const app_desc_t* return_app = NULL;
-    int return_leaf = 0, return_menu_leaf = 0;
+    int menu_leaf = 0, return_menu_leaf = 0;
     bool return_to_menu = false;
+#endif
     int held_key = -1;
     bool held_main_key=false;
     int64_t held_since_ms = 0;
@@ -1125,6 +1285,7 @@ void app_loop_run(const app_loop_config_t* config) {
     // Retry here so the very first bookshelf paint already has a full CJK system face.
     try_load_saved_sd_font(false);
     rp_boot_mark("sdfont");
+    ui_boot_progress_finish(ctx.hl);
     if (current->on_enter != NULL) current->on_enter(&ctx);
     rp_boot_mark("enter");
     poll_media(&ctx, current, &media_mounted, &media_invalidated);
@@ -1149,6 +1310,9 @@ void app_loop_run(const app_loop_config_t* config) {
         }
         cst836u_touch_t touch = { 0 };
         esp_err_t err = cst836u_read(config->tp, &touch);
+#ifdef KIIKO_LOCAL_LATENCY
+        if (local_latency_touch_step(&touch)) err = ESP_OK;
+#endif
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "CST836U read failed: %s", esp_err_to_name(err));
             memset(&touch, 0, sizeof(touch));
@@ -1160,8 +1324,13 @@ void app_loop_run(const app_loop_config_t* config) {
 #if KIIKO_BOARD_METALIO47
         // 三键反馈在覆盖层之前统一接收，按住/长按/抬手不重复；不依赖页面动作。
         // Receive bottom-key feedback before overlays; holds/releases never repeat it or depend on page actions.
-        if(err==ESP_OK&&pressed&&touch.count==1&&ui_key_hit_test(touch.x,touch.y)>=0)
+        if(err==ESP_OK&&pressed&&touch.count==1&&ui_key_hit_test(touch.x,touch.y)>=0) {
+#if KIIKO_S31_SINGLE_READER
+            ui_s31_touch_feedback();
+#else
             (void)metalio_haptic_click();
+#endif
+        }
 #endif
         debounce_touch(&latest, &touch, released);
         ctx.now_ms = esp_timer_get_time() / 1000;
@@ -1192,7 +1361,9 @@ void app_loop_run(const app_loop_config_t* config) {
         ctx.request_menu = false;
         ctx.request_return = false;
         ctx.request_back_ripple = false;
+#if !KIIKO_S31_SINGLE_READER
         bool selected_from_menu = false;
+#endif
         const bool power_input_owned = power_dialog_open;
         bool quick_lock_requested = false;
         bool quick_input_owned = false;
@@ -1230,12 +1401,17 @@ void app_loop_run(const app_loop_config_t* config) {
                 quick_reset();
                 held_key = -1;
                 cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
                 menu_pressed = UI_MENU_HIT_NONE;
+#endif
                 ctx.consumed = true;
                 ctx.pressed = ctx.released = false;
                 was_touched = touch.touched;
+#if !KIIKO_S31_SINGLE_READER
                 if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                else app_present(&ctx, current, APP_REDRAW_FULL);
+                else
+#endif
+                    app_present(&ctx, current, APP_REDRAW_FULL);
                 // 本轮旧输入不再触发动作，下一轮恢复正常事件处理。
                 // Discard this tick's stale input, then resume normal dispatch next tick.
                 vTaskDelay(pdMS_TO_TICKS(LOOP_TICK_MS));
@@ -1336,7 +1512,7 @@ void app_loop_run(const app_loop_config_t* config) {
                 ui_quick_action_t action;
                 quick_input_owned = ui_quick_menu_feed(&s_quick, &ctx,
                     current->render && !current->holds_pmu && !usb_storage_active() && !pico_online_busy(), &action);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
                 if(ctx.pressed&&ui_quick_menu_pressed(&s_quick)>=0)(void)metalio_haptic_click();
 #endif
                 if (quick_input_owned) {
@@ -1356,12 +1532,23 @@ void app_loop_run(const app_loop_config_t* config) {
                 } else if (action == UI_QUICK_BLUETOOTH) {
                     bool enable=!app_settings_ble_turner();
                     app_settings_set_ble_turner(enable);
+#if KIIKO_S31_SINGLE_READER
+                    if (app_settings_ble_turner() == enable) ui_s31_switch_feedback(enable);
+#endif
                     if(enable)ble_pt_reconnect_recent();
                     else {ble_pt_cancel_recent();ble_pt_sync(false);}
-                } else if (action == UI_QUICK_FULL) quick_dismiss(&ctx, current, true);
+                } else if (action == UI_QUICK_FULL) {
+#if KIIKO_S31_SINGLE_READER
+                    ui_s31_touch_feedback();
+#endif
+                    quick_dismiss(&ctx, current, true);
+                }
 #if KIIKO_BOARD_METALIO47
                 else if(action==UI_QUICK_FRONTLIGHT) {
                     metalio_frontlight_toggle();
+#if KIIKO_S31_SINGLE_READER
+                    ui_s31_switch_feedback(metalio_frontlight_enabled());
+#endif
                 } else if(action==UI_QUICK_BRIGHTNESS || action==UI_QUICK_WARMTH) {
                     const bool warm=action==UI_QUICK_WARMTH;
                     unsigned value=warm?(unsigned)s_quick.slider_position:ui_quick_brightness_value(s_quick.slider_position);
@@ -1369,15 +1556,26 @@ void app_loop_run(const app_loop_config_t* config) {
                     if(old!=value)
                         metalio_frontlight_preview_position(warm?metalio_frontlight_position(false):value,
                                                   warm?value:metalio_frontlight_position(true));
+#if !KIIKO_S31_SINGLE_READER
                     s_quick_slider_dirty|=warm?2u:1u;
+#endif
                 } else if(action==UI_QUICK_LIGHT_COMMIT) {
                     metalio_frontlight_commit();
+                    quick_light_commit_settle(&ctx);
                 }
-#else
+#endif
+#if !KIIKO_S31_SINGLE_READER && !KIIKO_BOARD_METALIO47
                 else if (action == UI_QUICK_LOCK) quick_lock_requested = true;
+#elif !KIIKO_S31_SINGLE_READER
+                else if (action == UI_QUICK_NIGHT && app_settings_set_night_preference(
+                    app_settings_night_mode() ? APP_NIGHT_OFF : APP_NIGHT_ON)) {
+                    quick_reset();
+                    display_request_full_refresh();
+                    app_present(&ctx, current, APP_REDRAW_FULL);
+                }
 #endif
             }
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
             quick_controls_present(&ctx,current);
 #else
             quick_buttons_present(&ctx,current);
@@ -1410,8 +1608,11 @@ void app_loop_run(const app_loop_config_t* config) {
                     power_dialog_open = false;
                     ui_power_dialog_end();
                     ui_power_dialog_reset(&power_dialog, false);
+#if !KIIKO_S31_SINGLE_READER
                     if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                    else app_present(&ctx, current, APP_REDRAW_PAGE);
+                    else
+#endif
+                        app_present(&ctx, current, APP_REDRAW_PAGE);
                 } else if (action == UI_POWER_ACTION_SHUTDOWN) {
 #if KIIKO_BOARD_METALIO47
                     // 明确的滑动关机始终断电；锁屏的延时策略不能把关机变成待机。
@@ -1467,8 +1668,10 @@ void app_loop_run(const app_loop_config_t* config) {
                     ctx.hl, &E0470_FOLLOW_WAVEFORM, MODE_DU, dirty));
             }
             ctx.consumed = true;
+#if !KIIKO_S31_SINGLE_READER
             if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
             menu_pressed = UI_MENU_HIT_NONE;
+#endif
         }
         EpdRect click_area;
         if (ui_click_feedback_active() && (err != ESP_OK || touch.count > 1 ||
@@ -1493,14 +1696,21 @@ void app_loop_run(const app_loop_config_t* config) {
                 nav_press_owned = true;
                 s_nav_contact_down=true;
 #if KIIKO_BOARD_METALIO47
+#if KIIKO_S31_SINGLE_READER
+                ui_s31_touch_feedback();
+                play_s31_touch_navigation_feedback(&ctx, current, tab);
+#else
                 (void)metalio_haptic_click();
+#endif
                 if(tab!=app_index_of(current)||!main_page_ready(&ctx,current)||ctx.request_app)ui_nav_request(&ctx,tab);
 #else
                 if(tab!=app_index_of(current)||!main_page_ready(&ctx,current)||ctx.request_app)ui_nav_request(&ctx,tab);
 #endif
+#if !KIIKO_S31_SINGLE_READER
                 ui_click_feedback_nav_request(tab);
                 if(ui_click_feedback_nav_tick(ctx.fb,esp_timer_get_time()/1000,&click_area))
                     click_present(&ctx,current,click_area);
+#endif
             }
         }
         if (err == ESP_OK && pressed && touch.count == 1 && !nav_press_owned && !power_input_owned &&
@@ -1510,34 +1720,49 @@ void app_loop_run(const app_loop_config_t* config) {
         if (!power_input_owned && !quick_input_owned && !nav_press_owned && pressed && err == ESP_OK) {
             held_key = -1;
             const int key = ui_key_hit_test(touch.x, touch.y);
+            const bool main_keys = key >= 0 && main_page_ready(&ctx, current);
+#if !KIIKO_S31_SINGLE_READER
             const bool handle_hit = ui_menu_handle_hit_test(touch.x, touch.y) &&
                 (!current->menu_handle_enabled || current->menu_handle_enabled(&ctx));
+#else
+            const bool handle_hit = false;
+#endif
             ctx.consumed = true;
             if (key >= 0 || handle_hit) {
                 cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
                 if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
                 menu_pressed = UI_MENU_HIT_NONE;
+#endif
             }
-            if (key >= 0 && current->owns_keys && !menu_open) {
-                bool main_keys=main_page_ready(&ctx,current);
+            if (key >= 0 && !menu_open && (current->owns_keys
+#if KIIKO_S31_SINGLE_READER
+                || (key == UI_KEY_3 && (main_keys || (!ui_keyboard_visible() &&
+                    ui_nav_back_hint_contains(UI_NAV_S31_RIGHT_X, UI_NAV_KEY_CENTER_Y))))
+#endif
+                )) {
                 app_redraw_t redraw=main_keys
                     ? (key==UI_KEY_2?APP_REDRAW_NONE:main_key_action(&ctx,current,key,false))
-                    : current->on_key && !(key==UI_KEY_2 && current->defer_middle_short)
-                        ? current->on_key(&ctx,key):APP_REDRAW_NONE;
+                    : !(key==UI_KEY_2 && current->defer_middle_short)
+                        ? short_page_key(&ctx,current,key):APP_REDRAW_NONE;
                 present_page(&ctx,current,&gesture,redraw);
                 if(touch.count==1 && ((main_keys && key==UI_KEY_2)||(!main_keys && current->on_key_long))) {
                     held_key=key;held_since_ms=ctx.now_ms;held_main_key=main_keys;
                 }
             } else if (key == UI_KEY_2) {
+#if !KIIKO_S31_SINGLE_READER
                 if (menu_open) {
                     feedback.updates = 0;
                     ui_draw_menu_page(ctx.fb, current, menu_leaf);
                     guard_draw_result(ctx.hl, update_display_full(ctx.hl));
-                } else if (current->present != NULL && current->present(&ctx, APP_REDRAW_FULL)) {
+                } else
+#endif
+                if (current->present != NULL && current->present(&ctx, APP_REDRAW_FULL)) {
                 } else if (current->render != NULL) {
                     current->render(&ctx, ctx.fb);
                     guard_draw_result(ctx.hl, update_display_full(ctx.hl));
                 }
+#if !KIIKO_S31_SINGLE_READER
             } else if ((key == UI_KEY_3 || handle_hit) && !usb_storage_active()) {
                 menu_open = !menu_open;
                 if (menu_open) {
@@ -1550,11 +1775,13 @@ void app_loop_run(const app_loop_config_t* config) {
                     menu_leaf = next;
                     present_menu(&ctx, current, menu_leaf, &feedback);
                 }
+#endif
             } else if (key >= 0) {
-                app_redraw_t redraw = current->on_key ? current->on_key(&ctx, key) : APP_REDRAW_NONE;
+                app_redraw_t redraw = short_page_key(&ctx, current, key);
                 if (redraw == APP_REDRAW_NONE)
                     ESP_LOGI(TAG, "KEY%d pressed, no action bound", key + 1);
                 present_page(&ctx, current, &gesture, redraw);
+#if !KIIKO_S31_SINGLE_READER
             } else if (menu_open) {
                 int hit = ui_menu_hit_test(touch.x, touch.y, menu_leaf);
                 if (hit == UI_MENU_HIT_PREV || hit == UI_MENU_HIT_NEXT) {
@@ -1564,6 +1791,7 @@ void app_loop_run(const app_loop_config_t* config) {
                     menu_pressed = hit;
                     menu_feedback(&ctx, current, menu_leaf, hit, true, &feedback);
                 }
+#endif
             } else if (current->on_gesture) {
                 ctx.consumed = false;
             } else {
@@ -1576,6 +1804,7 @@ void app_loop_run(const app_loop_config_t* config) {
             }
         }
         if (err == ESP_OK) was_touched = touch.touched;
+#if !KIIKO_S31_SINGLE_READER
         if (!power_input_owned && !quick_input_owned && menu_open && menu_pressed >= 0) {
             int hit = ui_menu_hit_test(latest.x, latest.y, menu_leaf);
             if (touch.count > 1 || hit != menu_pressed || released) {
@@ -1590,6 +1819,7 @@ void app_loop_run(const app_loop_config_t* config) {
                 }
             }
         }
+#endif
         if (!pinch_input_owned && !power_input_owned && !quick_input_owned && !menu_open && current->on_gesture && err == ESP_OK) {
             ui_gesture_event_t event;
             if (ui_gesture_feed(&gesture, &ctx, &event)) {
@@ -1631,8 +1861,10 @@ void app_loop_run(const app_loop_config_t* config) {
                 } else if (key_action == READ_PICO_PMU_KEY_LONG) {
                     held_key = -1;
                     cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
                     if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
                     menu_pressed = UI_MENU_HIT_NONE;
+#endif
                     extern const app_desc_t app_book;
                     bool reader_power_lock = !menu_open && current == &app_book &&
                         app_book_reader_body_visible() && app_settings_reader_power_turn();
@@ -1677,8 +1909,10 @@ void app_loop_run(const app_loop_config_t* config) {
                 } else if (!power_dialog_open) {
                     held_key = -1;
                     cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
                     if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
                     menu_pressed = UI_MENU_HIT_NONE;
+#endif
                     app_redraw_t power_redraw = !quick_lock_requested && !quick_was_open && !menu_open && current->on_power_short
                         ? current->on_power_short(&ctx) : APP_REDRAW_NONE;
                     if (power_redraw != APP_REDRAW_NONE) {
@@ -1707,8 +1941,11 @@ void app_loop_run(const app_loop_config_t* config) {
 #endif
                         // 醒来还在同一页，重画一次免得留着锁屏图。
                         // Still the same page; redraw so the lock image does not stay.
+#if !KIIKO_S31_SINGLE_READER
                         if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                        else app_present(&ctx, current, APP_REDRAW_PAGE);
+                        else
+#endif
+                            app_present(&ctx, current, APP_REDRAW_PAGE);
                     }
                 }
             }
@@ -1718,18 +1955,20 @@ void app_loop_run(const app_loop_config_t* config) {
         // The saved font lives on the card; retry until the mount is ready.
         // The saved font lives on the card; retry until the mount is ready.
         if (!power_dialog_open && !s_quick.open && !ai_overlay_open() && !usb_storage_active() && current != &app_transfer &&
+            app_storage_repair_status().phase != STORAGE_REPAIR_BACKUP_READY &&
+            !app_storage_repair_busy() &&
             ctx.now_ms - last_font_retry_ms >= FONT_RETRY_INTERVAL_MS) {
             last_font_retry_ms = ctx.now_ms;
             if (try_load_saved_sd_font(!media_invalidated)) {
                 held_key = -1;
                 cancel_gesture(&ctx, current, &gesture);
                 ctx.consumed = true;
+#if !KIIKO_S31_SINGLE_READER
                 menu_pressed = UI_MENU_HIT_NONE;
-                if (menu_open) {
-                    present_menu(&ctx, current, menu_leaf, &feedback);
-                } else {
+                if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
+                else
+#endif
                     app_present(&ctx, current, APP_REDRAW_FULL);
-                }
                 ESP_LOGI(TAG, "TTF font ready");
             }
         }
@@ -1745,7 +1984,7 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.consumed = true;
             bool held=ctx.now_ms-held_since_ms>=UI_LONG_PRESS_MS;
             app_redraw_t redraw=main_page_ready(&ctx,current)?main_key_action(&ctx,current,key,held):
-                held?current->on_key_long(&ctx,key):current->on_key(&ctx,key);
+                held?current->on_key_long(&ctx,key):short_page_key(&ctx,current,key);
             present_page(&ctx, current, &gesture, redraw);
         }
         if (!power_dialog_open && held_key >= 0) {
@@ -1797,13 +2036,36 @@ void app_loop_run(const app_loop_config_t* config) {
             while (ble_pt_pop_key(&key_event)) {}
             while (ble_pt_pop_raw(&raw_event)) {}
         }
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         if (s_quick.open && quick_status() != s_quick_status) quick_controls_present(&ctx, current);
 #else
         if (s_quick.open && quick_status() != s_quick_status) quick_buttons_present(&ctx,current);
 #endif
         const bool page_exposed = !power_dialog_open && !s_quick.open && !quick_input_owned &&
             !menu_open && !ctx.request_app && !ctx.request_menu && !ctx.request_return;
+#if KIIKO_S31_SINGLE_READER
+        const bool beta6_idle = page_exposed && !touch.touched && !released && !ai_overlay_open() &&
+            !ui_keyboard_visible() && !ui_click_feedback_active() && !current->holds_pmu &&
+            !usb_storage_active() && !pico_online_busy() && transfer.state != READ_PICO_TRANSFER_UPLOADING;
+        app_home_weather_poll(ctx.now_ms, current, beta6_idle);
+        static int64_t next_night_poll, next_progress_replay;
+        if (beta6_idle && ctx.now_ms >= next_night_poll &&
+            (current != &app_book || !app_book_reading_active() || app_book_reader_body_visible())) {
+            next_night_poll = ctx.now_ms + 1000;
+            const int64_t minute = ui_nav_clock_minute();
+            if (minute >= 0 && app_settings_night_tick(minute)) {
+                display_request_full_refresh();
+                app_present(&ctx, current, APP_REDRAW_FULL);
+            }
+        }
+        if (beta6_idle && main_page_ready(&ctx, current) && current != &app_files && current != &app_book)
+            app_files_counts_poll(&ctx);
+        if (beta6_idle && read_pico_sd_io_ready() && !read_pico_sd_space_busy() &&
+            current != &app_book && ctx.now_ms >= next_progress_replay) {
+            next_progress_replay = ctx.now_ms + 2000;
+            book_progress_sync_staged();
+        }
+#endif
         if (current == &app_book) app_book_ticket_sample(ctx.now_ms, page_exposed && !ai_overlay_open());
         if (page_exposed && !ui_click_feedback_active() && current->on_tick != NULL) {
             app_redraw_t redraw = current->on_tick(&ctx);
@@ -1858,8 +2120,10 @@ void app_loop_run(const app_loop_config_t* config) {
 #endif
             held_key = -1;
             cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
             if (menu_pressed >= 0) menu_feedback(&ctx, current, menu_leaf, menu_pressed, false, &feedback);
             menu_pressed = UI_MENU_HIT_NONE;
+#endif
             prepare_lock(&ctx, current, remote_lock);
             extern const app_desc_t app_book;
             main_lock_boundary();
@@ -1878,9 +2142,13 @@ void app_loop_run(const app_loop_config_t* config) {
 #else
             (void)media_redraw;
 #endif
+#if !KIIKO_S31_SINGLE_READER
             if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-            else app_present(&ctx, current, APP_REDRAW_PAGE);
+            else
+#endif
+                app_present(&ctx, current, APP_REDRAW_PAGE);
         }
+#if !KIIKO_S31_SINGLE_READER
         if (menu_open && feedback.updates > 0
             && ctx.now_ms - feedback.last_ms >= UI_SETTLE_IDLE_MS) {
             guard_draw_result(ctx.hl, update_display_area_with(
@@ -1888,6 +2156,7 @@ void app_loop_run(const app_loop_config_t* config) {
             feedback.updates = 0;
         }
         if (!menu_open) feedback.updates = 0;
+#endif
 #ifdef KIIKO_LOCAL_LATENCY
         static int64_t probe_heartbeat;
         if(ctx.now_ms-probe_heartbeat>5000){probe_heartbeat=ctx.now_ms;ESP_LOGI("latency","STATE touch=%d menu=%d dialog=%d usb=%d",touch.touched,menu_open,power_dialog_open,usb_storage_active());}
@@ -1908,6 +2177,9 @@ void app_loop_run(const app_loop_config_t* config) {
         // 只有完成/跳过已成功持久化，才允许引导请求主页；防止按键/菜单捷径绕过。
         // Only a successfully persisted Finish/Skip may leave setup for the Home page.
         setup_navigation_guard(&ctx,current);
+#if KIIKO_S31_SINGLE_READER
+        ctx.request_menu = false;
+#endif
         if (!power_dialog_open && (ctx.request_return || ctx.request_app || ctx.request_menu)) {
             if (!ui_click_feedback_nav_pending() && ui_click_feedback_release(ctx.fb, &click_area))
                 click_present(&ctx, current, click_area);
@@ -1916,7 +2188,9 @@ void app_loop_run(const app_loop_config_t* config) {
             const app_desc_t* next = ctx.request_app;
             const bool go_back = ctx.request_return;
             cancel_gesture(&ctx, current, &gesture);
+#if !KIIKO_S31_SINGLE_READER
             menu_pressed = UI_MENU_HIT_NONE;
+#endif
             ctx.request_app = NULL;
             ctx.request_menu = false;
             ctx.request_return = false;
@@ -1925,8 +2199,15 @@ void app_loop_run(const app_loop_config_t* config) {
                 bool main_source = navigation_page_ready(&ctx, current);
                 bool shelf_source = main_source && app_index_of(current) == 1;
                 display_main_transition_cancel();
+#if KIIKO_S31_SINGLE_READER
+                if (!return_app && current != app_home_page()) {
+                    return_app = app_home_page();
+                    return_leaf = 0;
+                }
+#else
                 menu_open = return_app ? return_to_menu : true;
                 menu_leaf = return_app ? return_menu_leaf : ui_menu_leaf_for_app(current);
+#endif
                 if (return_app) {
                     if (current->on_exit) current->on_exit(&ctx);
                     current = return_app;
@@ -1937,8 +2218,11 @@ void app_loop_run(const app_loop_config_t* config) {
                     // Restore the shared leaf after initialization overrides its default.
                     ctx.leaf = return_leaf;
                 }
+#if !KIIKO_S31_SINGLE_READER
                 if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
-                else {
+                else
+#endif
+                {
                     if (main_source && navigation_page_ready(&ctx, current)) display_main_transition_arm(current, shelf_source, true);
                     app_present(&ctx, current, APP_REDRAW_PAGE);
                     display_main_transition_disarm();
@@ -1947,16 +2231,21 @@ void app_loop_run(const app_loop_config_t* config) {
                 if (next != current) {
                     return_app = current;
                     return_leaf = ctx.leaf;
+#if !KIIKO_S31_SINGLE_READER
                     return_to_menu = selected_from_menu;
                     return_menu_leaf = menu_leaf;
+#endif
                 }
+#if !KIIKO_S31_SINGLE_READER
                 menu_open = false;
+#endif
                 switch_to(&ctx, &current, next);
-
+#if !KIIKO_S31_SINGLE_READER
             } else {
                 menu_open = true;
                 menu_leaf = ui_menu_leaf_for_app(current);
                 present_menu(&ctx, current, menu_leaf, &feedback);
+#endif
             }
         }
         // 按下效果已经显示，只定时复位；不把是否切页当作反馈触发条件。

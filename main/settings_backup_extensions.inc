@@ -4,7 +4,7 @@
 typedef struct {
     uint8_t lowghost, covers, margin_y;
     bool has_lowghost, has_covers, has_margin_y;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     uint8_t reader_lock;
 #endif
 } settings_backup_extra_t;
@@ -19,7 +19,8 @@ static bool backup_extra_write(FILE *file) {
     uint8_t block[12] = {'K', 'R', 'E', 1, 0, 1, s_book_margin_y, 0};
 #if KIIKO_BOARD_METALIO47
     block[4] = s_low_ghost;
-#else
+#endif
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     block[7] = s_reader_lock_style + 1;
 #endif
     uint32_t hash = backup_extra_hash(block, 8);
@@ -63,7 +64,7 @@ static bool backup_extra_read(FILE *file, unsigned version, settings_backup_extr
     uint8_t block[12];
     if (version != 29 || fread(block, 1, sizeof(block), file) != sizeof(block) ||
         memcmp(block, "KRE\1", 4) || block[4] > 1 || block[5] > 1 || block[6] > 48) return false;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     if (block[7]) return false;
 #else
     if (block[7] != 0 && block[7] != APP_LOCK_TICKET + 1 && block[7] != APP_LOCK_PNG_COVER + 1)
@@ -74,7 +75,7 @@ static bool backup_extra_read(FILE *file, unsigned version, settings_backup_extr
     if (hash != backup_extra_hash(block, 8)) return false;
     *extra = (settings_backup_extra_t){.lowghost=block[4], .covers=block[5], .margin_y=block[6],
         .has_lowghost=true, .has_covers=true, .has_margin_y=true};
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     extra->reader_lock = block[7];
 #endif
     return true;

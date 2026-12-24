@@ -18,11 +18,18 @@
 #define BOOK_STORE_FLASH_FILE_MAX (1024U * 1024U)
 #define BOOK_STORE_PATH_MAX 288
 #define BOOK_STORE_ROOT_MAX 3
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #define BOOK_STORE_FONT_LABEL "font"
 #define BOOK_STORE_FONT_SUBTYPE 0x40u
 #define BOOK_STORE_FONT_ADDRESS 0x900000u
+#if KIIKO_S31_SINGLE_READER
+#define BOOK_STORE_FONT_SIZE 0x6f0000u
+#define BOOK_STORE_LEGACY_INTERNAL_PREFIX "/flash/books/"
+#define BOOK_STORE_MIGRATED_INTERNAL_PREFIX "/sdcard/books/Metalio-Internal/"
+int book_store_migrate_internal_path(const char *source, char *destination, size_t capacity);
+#else
 #define BOOK_STORE_FONT_SIZE 0x700000u
+#endif
 #endif
 
 typedef struct {
@@ -56,10 +63,8 @@ bool book_store_flash_ready(void);
 bool book_store_card_ready(void);
 /// 按需挂载机内文件系统，失败后受重试间隔限制。/ Mount internal storage with a retry interval after failure.
 esp_err_t book_store_prepare_flash(void);
-#if KIIKO_PICO_RESCUE_LAYOUT
-/// 存储维护主动检查或重建后立即重挂字体区。/ Retry the font mount immediately during maintenance.
+/// 存储维护主动检查或重建后立即重挂机内分区。/ Retry the internal mount immediately during maintenance.
 esp_err_t book_store_retry_flash(void);
-#endif
 /// 删除已挂载根（书目录、TF 卡或内置 storage）内的普通 TXT/EPUB 书籍，然后清对应进度及 last。
 /// Delete a regular TXT/EPUB book under a mounted root — a book directory, the SD card or internal
 /// storage — then forget its progress and last path. Nested paths are accepted because the shelf

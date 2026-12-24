@@ -98,7 +98,7 @@ esp_err_t book_progress_list(book_progress_visit_fn visit, void* ctx);
 /// 保存 v2 进度，忽略输入 last_open_s 并预留持久单调序号；路径最长 287 字节，碰撞拒绝覆盖。
 /// Save v2 progress, replacing input last_open_s with a reserved persistent sequence; paths up to 287 bytes, reject collision overwrites.
 esp_err_t book_progress_save(const char* path, const book_progress_t* progress);
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 /// PICO 的机内待写进度，绑定原卡和书籍版本。/ Persistent PICO checkpoint bound to the source card and file revision.
 esp_err_t book_progress_stage(const char *path, uint32_t media, int64_t modified,
                               const book_progress_t *progress, bool latest);

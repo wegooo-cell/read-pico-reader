@@ -8,10 +8,12 @@
  * come from the app registry.
  */
 
+#include "ui_menu.h"
+
+#if !KIIKO_S31_SINGLE_READER
 #ifdef ESP_PLATFORM
 #include "ui_locale_format.h"
 #endif
-#include "ui_menu.h"
 
 #include <stdio.h>
 
@@ -183,6 +185,7 @@ int ui_menu_hit_test(uint16_t x, uint16_t y, int leaf) {
     if (row >= count) return UI_MENU_HIT_NONE;
     return first + row;
 }
+#endif
 
 // 按 UI_KEY_PITCH 均分，三个按键的中心（80/240/400）正好落在各段中点，
 // 手指偏一点也还在同一段里。

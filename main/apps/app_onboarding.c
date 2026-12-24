@@ -22,7 +22,7 @@
 #include "app_font_context.h"
 #include "display.h"
 #include "time_service.h"
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 #include "app_content_open.h"
 #include "display_main_waveform.h"
 #include "ui_boot_progress.h"
@@ -39,7 +39,12 @@ static int s_font_index;
 static char s_font_path[TTF_FONT_PATH_MAX],s_font_name[TTF_FONT_NAME_MAX],s_notice[96];
 static unsigned s_font_count;
 static int64_t s_poll_ms;
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+static EXT_RAM_BSS_ATTR read_pico_transfer_status_t s_network;
+#else
 static read_pico_transfer_status_t s_network;
+#endif
 static const char *label(const char *zh,const char *en){return app_setup_english()||(!ui_font_has_text(zh)&&!ttf_font_has_text(zh))?en:zh;}
 static EpdRect next_rect(void){return (EpdRect){52,976,580,76};}
 static EpdRect skip_rect(void){return (EpdRect){52,1120,580,64};}
@@ -47,7 +52,7 @@ static EpdRect language_rect(int i){return (EpdRect){52,560+i*136,580,118};}
 static EpdRect local_rect(void){return (EpdRect){52,358,580,174};}
 static EpdRect source_rect(int i){return (EpdRect){52,564+i*116,580,94};}
 static void setup_card(uint8_t *fb, EpdRect rect, int radius, bool selected) {
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     (void)selected;
     ui_draw_choice_round_rect(fb, rect, radius, false);
 #else
@@ -55,7 +60,7 @@ static void setup_card(uint8_t *fb, EpdRect rect, int radius, bool selected) {
 #endif
 }
 static void button(uint8_t *fb,EpdRect r,const char *text,bool active){
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     ui_fill_round_rect(fb, r, 20, active ? UI_GRAY_BLACK : UI_GRAY_WHITE);
     ui_draw_control_frame(fb,r,20,UI_GRAY_BLACK);
 #else
@@ -66,7 +71,7 @@ static void button(uint8_t *fb,EpdRect r,const char *text,bool active){
 static bool no(app_ctx_t *ctx);
 static void transfer_draw(app_ctx_t *ctx,uint8_t *fb){
     app_transfer.render(ctx,fb);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     if(ui_keyboard_visible())return;
 #endif
     ui_fill_rect_fast((EpdRect){0,1088,684,128},UI_GRAY_WHITE,fb);
@@ -97,7 +102,7 @@ static app_redraw_t transfer_tick(app_ctx_t *ctx){
 static app_redraw_t transfer_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev){
     app_redraw_t redraw=APP_REDRAW_NONE;
     bool setup_footer=ev->y0>=1088;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     setup_footer=setup_footer&&!ui_keyboard_visible();
 #endif
     if(setup_footer){
@@ -128,7 +133,7 @@ static void local_draw(uint8_t *fb){
         const ttf_font_item_t *font=ttf_font_item((int)i);if(!font)continue;EpdRect r=local_row(row);
         char fallback[40];snprintf(fallback,sizeof(fallback),"Local font %u",i+1);
         const char *name=ui_font_has_text(font->name)||ttf_font_has_text(font->name)?font->name:fallback;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         ui_draw_control_frame(fb,r,16,0x60);ui_text_box(fb,(EpdRect){r.x+18,r.y+10,r.width-76,r.height-20},27,name,EPD_DRAW_ALIGN_LEFT,false);
         epd_draw_circle(594,r.y+47,14,0x60,fb);if((unsigned)s_font_index==i)epd_fill_circle(594,r.y+47,5,UI_GRAY_BLACK,fb);
 #else
@@ -137,7 +142,7 @@ static void local_draw(uint8_t *fb){
         ui_text_box(fb, ui_inset_rect(r, 18), 27, name, EPD_DRAW_ALIGN_LEFT, selected);
 #endif
     }
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     char pages[40];snprintf(pages,sizeof(pages),"%u / %u",s_local_page+1,(s_font_count+5)/6);
     ui_text_box(fb,(EpdRect){240,926,204,56},23,pages,EPD_DRAW_ALIGN_CENTER,false);
     button(fb,(EpdRect){52,920,170,68},label("上一页","Previous"),false);
@@ -162,7 +167,7 @@ static void scan_fonts(void){
     read_pico_sd_info_t sd;read_pico_sd_get_info(&sd);
     if(!sd.mounted){
         s_font_count=0;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         s_font_path[0]=s_font_name[0]=0;
 #endif
         return;
@@ -170,7 +175,7 @@ static void scan_fonts(void){
     (void)ttf_font_scan();
     const int count = ttf_font_count();
     s_font_count = count > 0 ? (unsigned)count : 0;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     if (s_font_count) select_font((unsigned)s_font_index < s_font_count ? s_font_index : 0);
     else s_font_path[0] = s_font_name[0] = 0;
 #else
@@ -191,7 +196,7 @@ static void enter(app_ctx_t *ctx){
         s_font_index = -1;
         s_notice[0] = s_font_path[0] = s_font_name[0] = 0;
         s_setup_time_requested = false;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
         const char *installed = app_settings_system_font_path();
         if (app_font_is_internal(installed)) {
             snprintf(s_font_path, sizeof(s_font_path), "%s", installed);
@@ -204,7 +209,7 @@ static void enter(app_ctx_t *ctx){
 }
 static app_redraw_t finish(app_ctx_t *ctx,bool skip){
     if(!skip&&s_font_path[0]){
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         read_pico_sd_info_t sd;read_pico_sd_get_info(&sd);
         if(!sd.mounted){snprintf(s_notice,sizeof(s_notice),"%s",label("请先恢复存储卡，或跳过引导","Restore the card, or skip setup"));return APP_REDRAW_PAGE;}
         app_settings_set_system_font_path(s_font_path);
@@ -219,7 +224,7 @@ static app_redraw_t finish(app_ctx_t *ctx,bool skip){
             return APP_REDRAW_PAGE;
         }
 #endif
-#if !KIIKO_PICO_RESCUE_LAYOUT
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
         app_settings_set_font_path(font);
         if(strcmp(app_settings_font_path(),font)){
             snprintf(s_notice,sizeof(s_notice),"%s",label("阅读字体保存失败，请重试","Could not save the reading font"));return APP_REDRAW_PAGE;
@@ -227,7 +232,7 @@ static app_redraw_t finish(app_ctx_t *ctx,bool skip){
 #endif
     }
     if(app_setup_finish()!=ESP_OK){snprintf(s_notice,sizeof(s_notice),"%s",label("配置保存失败，请重试","Could not save setup. Try again"));return APP_REDRAW_PAGE;}
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     ui_loading_centered_start_labeled(ctx->hl, label("正在加载字体", "Loading fonts"));
     app_font_activate_system();
     ui_text_set_system_scale(true);
@@ -258,10 +263,14 @@ static void draw(app_ctx_t *ctx,uint8_t *fb){
     if(s_step==0){
         for(int i=0;i<2;++i){EpdRect r=language_rect(i);bool selected=app_setup_english()==(i==1);
             setup_card(fb, r, 22, selected);
-            const bool inverted = !KIIKO_BOARD_METALIO47 && selected;
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
+            const bool inverted = false;
+#else
+            const bool inverted = selected;
+#endif
             ui_text_vc(fb,r.x+26,r.y+43,33,i?"English":label("简体中文","Chinese"),EPD_DRAW_ALIGN_LEFT,inverted);
             ui_text_vc(fb,r.x+26,r.y+86,20,i?label("英语","English"):"Chinese",EPD_DRAW_ALIGN_LEFT,inverted);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
             epd_draw_circle(r.x+r.width-38,r.y+59,15,0x60,fb);
             if(selected)epd_fill_circle(r.x+r.width-38,r.y+59,5,0x30,fb);
 #endif
@@ -281,7 +290,7 @@ static void draw(app_ctx_t *ctx,uint8_t *fb){
         char local_name[40];snprintf(local_name,sizeof(local_name),"Local font %d",s_font_index+1);
         const char *caption=s_font_path[0]?(ui_font_has_text(s_font_name)||ttf_font_has_text(s_font_name)?s_font_name:local_name):label("思源黑体（内建）","Built-in font");
         ui_text_box(fb,(EpdRect){76,430,400,44},25,caption,EPD_DRAW_ALIGN_LEFT,false);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         const char *font_status = label("点此选择本地字体","Tap to choose a local font");
 #else
         const char *font_status = s_font_path[0] ? label("基础界面字已保存","Basic interface glyphs saved") :
@@ -291,7 +300,7 @@ static void draw(app_ctx_t *ctx,uint8_t *fb){
         if(s_font_count)ui_draw_icon(fb,594,459,25,UI_ICON_CHEVRON_RIGHT,0x30);
         for(int i=0;i<2;++i){r=source_rect(i);setup_card(fb, r, 22, false);ui_draw_icon(fb,91,r.y+47,32,i?UI_ICON_USB:UI_ICON_WIFI,0x30);
             ui_text_box(fb,(EpdRect){130,r.y+14,450,64},27,i?label("U 盘模式导入字体","Import fonts via USB"):label("扫码 Wi-Fi 传入字体","Transfer fonts over Wi-Fi"),EPD_DRAW_ALIGN_LEFT,false);}
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         ui_text_box(fb,(EpdRect){52,796,580,76},22,label("未导入字体，阅读界面可能出现方格字","Without imported fonts, reading may show square boxes"),EPD_DRAW_ALIGN_CENTER,false);
         ui_text_box(fb,(EpdRect){52,874,580,40},19,label("TTF / OTF 放入 TF 卡 fonts 文件夹后选择","Copy TTF / OTF to fonts/, then select above"),EPD_DRAW_ALIGN_CENTER,false);
 #endif
@@ -304,7 +313,7 @@ static void draw(app_ctx_t *ctx,uint8_t *fb){
 static app_redraw_t pick_font(app_ctx_t *ctx, int index) {
     s_local_picker = false;
     s_notice[0] = 0;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     (void)ctx;
     select_font(index);
     return APP_REDRAW_PAGE;
@@ -319,7 +328,7 @@ static app_redraw_t pick_font(app_ctx_t *ctx, int index) {
 }
 
 static app_redraw_t gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev){
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     if (s_local_picker && (ev->type == UI_GESTURE_SWIPE_U || ev->type == UI_GESTURE_SWIPE_D)) {
         const int next = (int)s_local_page + (ev->type == UI_GESTURE_SWIPE_U ? 1 : -1);
         const int pages = (s_font_count + 5) / 6;
@@ -333,7 +342,7 @@ static app_redraw_t gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev){
     if(s_local_picker){
         if(ui_rect_hit(skip_rect(),x,y)){s_local_picker=false;return APP_REDRAW_PAGE;}
         if(ui_rect_hit((EpdRect){52,1008,580,68},x,y)){scan_fonts();s_local_page=0;if(!s_font_count)s_local_picker=false;return APP_REDRAW_PAGE;}
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
         if(y>=920&&y<988){if(x<222&&s_local_page)--s_local_page;else if(x>=462&&(s_local_page+1)*6<s_font_count)++s_local_page;return APP_REDRAW_PAGE;}
 #else
         const EpdRect pager = ui_number_pager_area(342, 929);
@@ -378,7 +387,7 @@ static app_redraw_t tick(app_ctx_t *ctx){
 static bool present(app_ctx_t *ctx,app_redraw_t redraw){
     if(redraw==APP_REDRAW_NONE||redraw==APP_REDRAW_DONE)return true;
     display_main_transition_cancel();draw(ctx,ctx->fb);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     if (redraw == APP_REDRAW_AREA && s_local_picker) {
         const int top = local_row(0).y;
         const EpdRect pager = ui_number_pager_area(342, 929);
@@ -393,7 +402,7 @@ static bool present(app_ctx_t *ctx,app_redraw_t redraw){
 static void stop(app_ctx_t *ctx){(void)ctx;}
 static void media_lost(app_ctx_t *ctx){
     stop(ctx);s_local_picker=false;s_font_count=0;
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     s_font_path[0]=s_font_name[0]=0;
 #endif
 }

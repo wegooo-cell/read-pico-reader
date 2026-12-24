@@ -54,7 +54,7 @@ bool read_pico_sd_needs_recovery(void);
 /// 无I/O的快照门禁；挂载/卸载期间后台消费者不得重新打开TF文件。
 /// Snapshot-only gate; background consumers must not reopen TF files during mount/unmount.
 bool read_pico_sd_io_ready(void);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 /// Mounted card identity and mount generation from the driver snapshot, without card I/O.
 bool read_pico_sd_cover_identity(uint32_t *media, uint32_t *mount);
 /// 只读状态，容量扫描期间不等待 FAT 锁。/ Snapshot the capacity worker without waiting for the FAT lock.

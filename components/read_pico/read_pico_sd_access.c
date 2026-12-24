@@ -23,7 +23,12 @@ static bool s_mounted;
 static TaskHandle_t s_owner;
 static unsigned s_owner_depth, s_pending;
 static struct {TaskHandle_t task; unsigned depth;} s_tasks[SD_TASKS];
-static struct {bool used, directory, closing; int fd; DIR *dir;} s_handles[SD_HANDLES];
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+static EXT_RAM_BSS_ATTR struct {bool used, directory, closing; int fd; DIR *dir; char path[48];} s_handles[SD_HANDLES];
+#else
+static struct {bool used, directory, closing; int fd; DIR *dir; char path[48];} s_handles[SD_HANDLES];
+#endif
 
 static bool sd_path(const char *path) {
     return path && !strncmp(path,"/sdcard",7) && (!path[7] || path[7]=='/');
@@ -79,10 +84,30 @@ bool read_pico_sd_access_transition_begin(uint32_t timeout_ms) {
         if(xTaskGetTickCount()-start>=pdMS_TO_TICKS(timeout_ms))break;
         vTaskDelay(1);
     }
+    unsigned open_handles = 0;
+    unsigned pending = 0;
+    struct {bool directory; int fd; char path[48];} active[8];
+    unsigned active_count = 0;
     portENTER_CRITICAL(&s_lock);
     if(claimed){s_owner=NULL;s_owner_depth=0;}
+    pending = s_pending;
+    for (int i = 0; i < SD_HANDLES; i++) {
+        if (!s_handles[i].used) continue;
+        ++open_handles;
+        if (active_count < 8) {
+            active[active_count].directory = s_handles[i].directory;
+            active[active_count].fd = s_handles[i].fd;
+            memcpy(active[active_count].path, s_handles[i].path, sizeof(active[active_count].path));
+            active[active_count].path[sizeof(active[active_count].path) - 1] = 0;
+            ++active_count;
+        }
+    }
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGW("sd_access","SD transition busy; retain filesystem and handles");
+    ESP_LOGW("sd_access","SD transition busy; pending=%u handles=%u", pending, open_handles);
+    for (unsigned i = 0; i < active_count; i++) {
+        ESP_LOGW("sd_access","  busy[%u]: dir=%d fd=%d path=%s", i, active[i].directory ? 1 : 0,
+                 active[i].fd, active[i].path[0] ? active[i].path : "?");
+    }
     return false;
 }
 void read_pico_sd_access_transition_end(void) {
@@ -94,11 +119,18 @@ void read_pico_sd_access_transition_end(void) {
 void read_pico_sd_access_set_mounted(bool mounted) {
     portENTER_CRITICAL(&s_lock);s_mounted=mounted;portEXIT_CRITICAL(&s_lock);
 }
-static int reserve_handle(bool directory) {
+static int reserve_handle(bool directory, const char *path) {
+    char snippet[48] = {0};
+    if (path) {
+        size_t len = strlen(path);
+        const char *src = len >= sizeof(snippet) ? path + len - (sizeof(snippet) - 1) : path;
+        memcpy(snippet, src, strlen(src) + 1);
+    }
     portENTER_CRITICAL(&s_lock);
     for(int i=0;i<SD_HANDLES;i++)if(!s_handles[i].used) {
         s_handles[i].used=true;s_handles[i].directory=directory;
         s_handles[i].closing=false;s_handles[i].fd=-1;s_handles[i].dir=NULL;
+        memcpy(s_handles[i].path, snippet, sizeof(s_handles[i].path));
         portEXIT_CRITICAL(&s_lock);return i;
     }
     portEXIT_CRITICAL(&s_lock);errno=EMFILE;return -1;
@@ -116,7 +148,7 @@ int __real__open_r(struct _reent*,const char*,int,int);
 int __wrap__open_r(struct _reent *r,const char *path,int flags,int mode) {
     if(!sd_path(path))return __real__open_r(r,path,flags,mode);
     if(!read_pico_sd_access_begin()){errno=EBUSY;return -1;}
-    int slot=reserve_handle(false),fd=-1;
+    int slot=reserve_handle(false, path),fd=-1;
     if(slot>=0) {
         fd=__real__open_r(r,path,flags,mode);
         portENTER_CRITICAL(&s_lock);
@@ -138,7 +170,7 @@ DIR *__real_opendir(const char*);
 DIR *__wrap_opendir(const char *path) {
     if(!sd_path(path))return __real_opendir(path);
     if(!read_pico_sd_access_begin()){errno=EBUSY;return NULL;}
-    int slot=reserve_handle(true);DIR *dir=NULL;
+    int slot=reserve_handle(true, path);DIR *dir=NULL;
     if(slot>=0) {
         dir=__real_opendir(path);
         portENTER_CRITICAL(&s_lock);

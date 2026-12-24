@@ -95,9 +95,19 @@ static unsigned s_next_generation=1;
 static unsigned book_layout_generation(void){return 1;}
 static bool reader_prefetch_resume(size_t page){(void)page;return false;}
 static void draw_reader_outer(uint8_t *fb,size_t page){(void)fb;(void)page;}
+static void draw_reader_outer_ex(uint8_t *fb,size_t page,bool bg){(void)bg;draw_reader_outer(fb,page);}
 static EpdRect s_area;
 static int64_t esp_timer_get_time(void){return 1000;}
 static bool ui_reader_background_prepare(const char *p){(void)p;return true;}
+static bool ui_reader_background_matches_loaded(const char *p){(void)p;return false;}
+static void ui_reader_background_release(void){}
+static bool ui_reader_background_copy_blend_fit(uint8_t *d,const uint8_t *s,size_t n,int ft,int my){(void)d;(void)s;(void)n;(void)ft;(void)my;return false;}
+static int reader_background_fit_top(uint8_t m){(void)m;return 0;}
+static uint8_t app_settings_book_background_status_mode(void){return 0;}
+static bool reader_immersive(void){return false;}
+static const char s_chapter_heading_title[1]={0};
+static int s_chapter_lead_height,s_chapter_lead_width;
+#define UI_PICO_READER_STATUS_BOTTOM 48
 static void prepare_inline_image(void){}
 static bool app_settings_reader_hide_images(void){return false;}
 static int book_layout_page_image_count(int p){(void)p;return 0;}

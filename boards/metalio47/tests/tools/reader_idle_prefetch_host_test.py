@@ -39,6 +39,7 @@ static void sem_init(sem_t *s,unsigned value){pthread_mutex_init(&s->lock,NULL);
 static SemaphoreHandle_t semaphore(unsigned value){if(fail_sem)return NULL;sem_t *s=malloc(sizeof(*s));assert(s);sem_init(s,value);return s;}
 static SemaphoreHandle_t xSemaphoreCreateMutex(void){return semaphore(1);}
 static SemaphoreHandle_t xSemaphoreCreateBinary(void){return semaphore(0);}
+static int s_turn_direction = 1;
 static int xSemaphoreTake(sem_t *s,int timeout){pthread_mutex_lock(&s->lock);while(!s->value&&timeout)pthread_cond_wait(&s->cond,&s->lock);bool ok=s->value!=0;if(ok)--s->value;pthread_mutex_unlock(&s->lock);return ok;}
 static void xSemaphoreGive(sem_t *s){pthread_mutex_lock(&s->lock);++s->value;pthread_cond_signal(&s->cond);pthread_mutex_unlock(&s->lock);}
 static void vSemaphoreDelete(sem_t *s){pthread_cond_destroy(&s->cond);pthread_mutex_destroy(&s->lock);free(s);}
@@ -76,7 +77,7 @@ static pthread_cond_t row_cond=PTHREAD_COND_INITIALIZER;
 static bool gate_rows;
 static unsigned row_entries,row_permits;
 static int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect area,int px,book_layout_draw_cursor_t *cursor){
- (void)area;assert(px==48&&(page<=s_page+2&&(page>=s_page||s_page-page<=1)));if(fail_draw)return -1;
+ (void)area;assert(px==48&&(page<=s_page+2&&(page>=s_page||s_page-page<=2)));if(fail_draw)return -1;
  if(cursor->generation&&cursor->generation!=generation)return -1;
  if(cursor->offset==36)return 1;
  pthread_mutex_lock(&row_lock);++row_entries;pthread_cond_broadcast(&row_cond);
@@ -98,6 +99,14 @@ static void destroy_worker(void){if(s_prep_task){vTaskDelete(s_prep_task);s_prep
 static void wait_row(unsigned count){pthread_mutex_lock(&row_lock);while(row_entries<count)pthread_cond_wait(&row_cond,&row_lock);pthread_mutex_unlock(&row_lock);}
 static void *end_presentation(void *unused){(void)unused;reader_prefetch_end(true);return NULL;}
 int main(void){touch_t touch={0};app_ctx_t ctx={.touch=&touch};
+ s_page=4; s_turn_direction=-1;
+ assert(reader_prefetch_target()&&s_prep_page==3);
+ assert(reader_prefetch_resume(3)==false);  // No first row has been drawn.
+ assert(reader_prefetch_step()==0);
+ while (reader_prefetch_step()==0) {}
+ assert(reader_prefetch_target()&&s_prep_page==2);
+ invalidate_prep(); reader_page_cache_clear(); s_page=0; s_turn_direction=1; work=allocs=row_entries=0;
+
  free_space=BOOK_PREP_RESERVE;assert(!kick_prep()&&!s_next_fb&&!s_prep_task);
  free_space=4u*1024u*1024u;fail_alloc=true;assert(!kick_prep()&&!s_next_fb);fail_alloc=false;
  fail_task=true;assert(!kick_prep()&&s_next_fb&&!s_prep_task);fail_task=false;

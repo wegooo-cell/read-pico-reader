@@ -81,6 +81,7 @@ typedef struct {
 /// or -1 when the marker is text.
 typedef struct {
     size_t marker_offset; ///< 注号在规范化正文中的位置 / Reference offset in normalized text
+    size_t marker_len; ///< 文字注号字节数；图标或空注号为 0 / Text marker byte count; 0 for icon or empty markers
     size_t text_start; ///< 注释文本起点 / Note text start
     size_t text_len; ///< 注释文本长度 / Note text length
     int image; ///< 注号图标序号，文字注号为 -1 / Marker image index, -1 for a text marker

@@ -31,7 +31,7 @@ static bool book_rule_commit(uint8_t style, bool full, uint8_t offset, uint8_t s
     s_book_reading_line=style;s_book_rule_full=full;s_book_rule_offset=offset;s_book_rule_saved=saved;
     return true;
 }
-#if defined(KIIKO_BOARD_METALIO47) && !KIIKO_BOARD_METALIO47
+#if defined(KIIKO_BOARD_METALIO47) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
 static bool book_rule_set_format(uint8_t style, bool full) {
     uint8_t stored_style = style ? style : s_book_reading_line;
     if (!stored_style) stored_style = s_book_rule_saved & 3;
@@ -41,7 +41,7 @@ static bool book_rule_set_format(uint8_t style, bool full) {
 }
 #endif
 bool app_settings_toggle_book_reading_line(void) {
-#if defined(KIIKO_BOARD_METALIO47) && !KIIKO_BOARD_METALIO47
+#if defined(KIIKO_BOARD_METALIO47) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
     if (s_book_reading_line) return book_rule_set_format(0, s_book_rule_full);
 #endif
     const uint8_t saved=s_book_rule_saved ? s_book_rule_saved : book_rule_format();

@@ -13,13 +13,13 @@
 #include "esp_err.h"
 
 #if KIIKO_BOARD_METALIO47
-#define PICO_OTA_IMAGE_MAX 0x500000
+#define PICO_OTA_IMAGE_MAX 0x760000
 #define PICO_OTA_PROJECT "Kiikoread_Metalio_S31"
-#define PICO_OTA_LAYOUT "metalio-s31-dual-5m-v1"
+#define PICO_OTA_LAYOUT "metalio-s31-single-main-v1"
 #define PICO_OTA_BOARD "Metalio-EINK4-Plus-S31"
-#define PICO_OTA_CAPABILITY "METALIO_S31_HTTPS_OTA_V1"
-#define PICO_OTA_FEED_URL "https://wegooo-cell.github.io/read-pico-reader/metalio-s31-update.json"
-#define PICO_OTA_FEED_FALLBACK_URL "https://kiikoread.com/metalio-s31-update.json"
+#define PICO_OTA_CAPABILITY "METALIO_S31_HTTPS_OTA_V2"
+#define S31_OTA_GITHUB_PREFIX "https://wegooo-cell.github.io/read-pico-reader/"
+#define PICO_OTA_FEED_URL S31_OTA_GITHUB_PREFIX "metalio-s31-050-update.json"
 #else
 #define PICO_OTA_IMAGE_MAX 0x760000
 #define PICO_OTA_PROJECT "Read_Pico"
@@ -48,10 +48,11 @@
 typedef enum { PICO_UPDATE_IDLE, PICO_UPDATE_CHECKING, PICO_UPDATE_AVAILABLE,
                PICO_UPDATE_LATEST, PICO_UPDATE_DOWNLOADING, PICO_UPDATE_READY,
                PICO_UPDATE_FAILED, PICO_UPDATE_CANCELLED } pico_update_state_t;
+typedef enum { PICO_UPDATE_SOURCE_NONE, PICO_UPDATE_SOURCE_GITHUB
 #if !KIIKO_BOARD_METALIO47
-typedef enum { PICO_UPDATE_SOURCE_NONE, PICO_UPDATE_SOURCE_GITHUB,
-               PICO_UPDATE_SOURCE_MINDRESET } pico_update_source_t;
+               , PICO_UPDATE_SOURCE_MINDRESET
 #endif
+} pico_update_source_t;
 typedef struct {
     char version[33], project[33], board[24], layout[32], minimum_base_version[33];
     char url[256], sha256[65], notes[384];

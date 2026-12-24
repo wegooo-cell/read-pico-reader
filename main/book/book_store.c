@@ -45,6 +45,7 @@ static unsigned s_revision;
 static unsigned s_root_errors;
 static esp_err_t s_flash_error;
 static int64_t s_flash_retry_us;
+static bool s_flash_format_blocked;
 
 void book_store_notify_changed(void) { ++s_revision; }
 unsigned book_store_revision(void) { return s_revision; }
@@ -81,7 +82,7 @@ static bool flash_data_blank(wl_handle_t handle) {
     return true;
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #define BOOK_STORE_FLASH_LABEL BOOK_STORE_FONT_LABEL
 #else
 #define BOOK_STORE_FLASH_LABEL "storage"
@@ -89,7 +90,8 @@ static bool flash_data_blank(wl_handle_t handle) {
 
 static esp_err_t flash_mount(bool force_retry) {
     if (!book_store_flash_ready()) {
-        if (!force_retry && esp_timer_get_time() < s_flash_retry_us) return s_flash_error;
+        if (!force_retry && (s_flash_format_blocked || esp_timer_get_time() < s_flash_retry_us))
+            return s_flash_error;
         esp_vfs_fat_mount_config_t config = {
             .format_if_mount_failed = false,
             .max_files = 4,
@@ -97,11 +99,18 @@ static esp_err_t flash_mount(bool force_retry) {
         };
         wl_handle_t handle = WL_INVALID_HANDLE;
         esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl("/flash", BOOK_STORE_FLASH_LABEL, &config, &handle);
+        bool format_blocked = false;
         if (err != ESP_OK) {
-            const bool blank = err == ESP_FAIL && handle != WL_INVALID_HANDLE && flash_data_blank(handle);
+            const bool had_wl = handle != WL_INVALID_HANDLE;
+            const bool blank = err == ESP_FAIL && had_wl && flash_data_blank(handle);
+            // 非空白且无法识别的分区若反复 wl_mount/wl_unmount，wl_unmount() 的 flush()
+            // 会不断擦写并轮转原始扇区；仅允许用户主动进「存储检查与修复」时重试。
+            // Repeated wl_mount/wl_unmount on a non-blank unmountable volume triggers flush()/updateWL()
+            // sector rotation and flash wear; pause background retries until explicit repair.
+            format_blocked = err == ESP_FAIL && had_wl && !blank;
             // IDF的FAT失败路径会留下已建立的WL句柄；丢弃它会逐次耗尽实例。
             // A failed FAT mount can retain its WL handle; release it before retrying.
-            esp_err_t released = handle == WL_INVALID_HANDLE ? ESP_OK : wl_unmount(handle);
+            esp_err_t released = had_wl ? wl_unmount(handle) : ESP_OK;
             handle = WL_INVALID_HANDLE;
             if (blank && released == ESP_OK) {
                 ESP_LOGI(TAG, "initialize verified empty internal storage");
@@ -113,12 +122,15 @@ static esp_err_t flash_mount(bool force_retry) {
         if (err != ESP_OK) {
             s_wl = WL_INVALID_HANDLE;
             s_flash_error = err;
+            s_flash_format_blocked = format_blocked;
             s_flash_retry_us = esp_timer_get_time() + INT64_C(10000000);
-            ESP_LOGW(TAG, "flash mount: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "flash mount: %s%s", esp_err_to_name(err),
+                     format_blocked ? " (retry paused until repair)" : "");
             return err;
         }
         s_wl = handle;
         s_flash_retry_us = 0;
+        s_flash_format_blocked = false;
         // 已失效的内置来源恢复后，让书架重新核对，补回暂不可见的图书。
         // Reconcile the shelf when a failed flash source returns, restoring temporarily hidden books.
         if (s_flash_error != ESP_OK) book_store_notify_changed();
@@ -127,9 +139,9 @@ static esp_err_t flash_mount(bool force_retry) {
     return ESP_OK;
 }
 
-#if !KIIKO_PICO_RESCUE_LAYOUT
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
 static esp_err_t flash_root(book_store_root_t* out) {
-    esp_err_t err = flash_mount(true);
+    esp_err_t err = flash_mount(false);
     if (err == ESP_OK) err = ensure_dir("/flash/books");
     if (err == ESP_OK) *out = (book_store_root_t){.path = "/flash/books", .is_flash = true};
     return err;
@@ -141,9 +153,22 @@ esp_err_t book_store_prepare_flash(void) {
     return flash_mount(false);
 }
 
-#if KIIKO_PICO_RESCUE_LAYOUT
 esp_err_t book_store_retry_flash(void) {
     return flash_mount(true);
+}
+
+#if KIIKO_S31_SINGLE_READER
+// A dedicated subtree gives migrated internal books their own paths, without colliding with old TF books.
+int book_store_migrate_internal_path(const char *source, char *destination, size_t capacity) {
+    const size_t prefix = sizeof(BOOK_STORE_LEGACY_INTERNAL_PREFIX) - 1;
+    if (strncmp(source, BOOK_STORE_LEGACY_INTERNAL_PREFIX, prefix)) return 0;
+    const char *relative = source + prefix;
+    const char *last_component = strrchr(relative, '/');
+    if (!*relative || !strcmp(last_component ? last_component + 1 : relative, "..") ||
+        strstr(relative, "/../") || !strncmp(relative, "../", 3))
+        return -1;
+    const int size = snprintf(destination, capacity, BOOK_STORE_MIGRATED_INTERNAL_PREFIX "%s", relative);
+    return size > 0 && (size_t)size < capacity ? size + 1 : -1;
 }
 #endif
 
@@ -160,12 +185,18 @@ esp_err_t book_store_roots(book_store_root_t out[BOOK_STORE_ROOT_MAX], int* n) {
         if (ensure_dir(app_settings_books_dir()) == ESP_OK)
             snprintf(out[(*n)++].path, sizeof(out[0].path), "%s", app_settings_books_dir());
         else s_root_errors |= BOOK_STORE_ROOT_ERROR_CARD;
+#if KIIKO_S31_SINGLE_READER
+        const char *migrated = "/sdcard/books/Metalio-Internal";
+        if (strcmp(app_settings_books_dir(), "/sdcard/books") && strcmp(app_settings_books_dir(), migrated) &&
+            stat(migrated, &legacy) == 0 && S_ISDIR(legacy.st_mode))
+            out[(*n)++] = (book_store_root_t){.path = "/sdcard/books/Metalio-Internal"};
+#endif
     } else {
         read_pico_sd_info_t info = {0};
         read_pico_sd_get_info(&info);
         if (info.present) s_root_errors |= BOOK_STORE_ROOT_ERROR_CARD;
     }
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     return *n > 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
 #else
     esp_err_t err = flash_root(&out[*n]);
@@ -184,7 +215,7 @@ esp_err_t book_store_upload_root(book_store_root_t* out) {
         // 有卡但挂载失效时让用户显式重挂，不能悄悄改写内置目录。
         // Present but invalid media requires an explicit remount, not silent flash redirection.
         if (info.present) return ESP_ERR_INVALID_STATE;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         return ESP_ERR_INVALID_STATE;
 #else
         return flash_root(out);
@@ -254,7 +285,9 @@ esp_err_t book_store_delete(const char* path, bool* removed) {
     base = base ? base + 1 : name;
     if (strlen(base) > 255) return ESP_ERR_INVALID_ARG;
     const char* ext = strrchr(base, '.');
-    if (!ext || (strcasecmp(ext, ".txt") && strcasecmp(ext, ".epub"))) return ESP_ERR_INVALID_ARG;
+    if (!ext || (strcasecmp(ext, ".txt") && strcasecmp(ext, ".epub") &&
+                 strcasecmp(ext, ".mobi") && strcasecmp(ext, ".azw3") &&
+                 strcasecmp(ext, ".fb2"))) return ESP_ERR_INVALID_ARG;
     struct stat st;
     if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) return ESP_ERR_INVALID_STATE;
     // FAT 没有符号链接；主机测试用 lstat，确保不会跟随主机链接删其他文件。

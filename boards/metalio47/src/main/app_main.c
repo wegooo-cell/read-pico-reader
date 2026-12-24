@@ -52,7 +52,7 @@ extern const app_desc_t app_onboarding;
 #include "usb_storage.h"
 #include "app_font_context.h"
 #include "ui_kit.h"
-#include "ui_font.h"
+#include "ui_boot_progress.h"
 #include "vcom_setup.h"
 #include "debug_panel.h"
 #include "metalio_sleep.h"
@@ -65,9 +65,20 @@ extern const app_desc_t app_boot_recovery;
 static void restore_time_from_pmu(void) {
     struct timeval current;
     if (gettimeofday(&current,NULL)==0 && current.tv_sec>=1704067200 && current.tv_sec<=4102444799U) return;
-    if (read_pico_pmu_cmd(PMU_CMD_TIME_GET, NULL, 0) != ESP_OK) return;
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        err = read_pico_pmu_cmd(PMU_CMD_TIME_GET, NULL, 0);
+        if (err == ESP_OK) break;
+        if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(20));
+    }
     const pmu_snapshot_t *pmu = read_pico_pmu_get();
-    if (!pmu || !pmu->time_ok || !pmu->time_synced || pmu->unix_sec < 1704067200 || pmu->unix_sec > 4102444799U) return;
+    if (err != ESP_OK || !pmu || !pmu->time_ok || !pmu->time_synced ||
+        pmu->unix_sec < 1704067200 || pmu->unix_sec > 4102444799U) {
+        ESP_LOGW(TAG, "system clock not restored: err=%s ok=%u synced=%u sec=%lu",
+                 esp_err_to_name(err), (unsigned)(pmu ? pmu->time_ok : 0),
+                 (unsigned)(pmu ? pmu->time_synced : 0), (unsigned long)(pmu ? pmu->unix_sec : 0));
+        return;
+    }
     struct timeval tv = {.tv_sec = (time_t)pmu->unix_sec, .tv_usec = 0};
     if (settimeofday(&tv, NULL) == 0) ESP_LOGI(TAG, "system clock restored from Metalio PCF8563");
 }
@@ -105,55 +116,27 @@ static bool canvas_matches_panel(void) {
     return false;
 }
 
-static void draw_startup_frame(uint8_t *framebuffer) {
-    ui_clear_page(framebuffer);
-    const int cx = epd_rotated_display_width() / 2;
-    const int cy = epd_rotated_display_height() / 2;
-    static const char *const wordmark[] = {"K", "i", "i", "k", "o", "r", "e", "a", "d"};
-    static const char *const caption[] = {"准", "备", "资", "源"};
-    static const char *const caption_en[]={"P","r","e","p","a","r","i","n","g"," ","r","e","s","o","u","r","c","e","s"};
-    const struct {
-        const char *text;
-        const char *const *letters;
-        int count, px, tracking, gray, center_y;
-    } lines[] = {
-        {"Kiikoread", wordmark, 9, 72, 2, 0, cy - 50},
-        {app_setup_english()?"Preparing resources":"准备资源", app_setup_english()?caption_en:caption, app_setup_english()?19:4, 24, app_setup_english()?1:8, 7, cy + 20},
-    };
-    // 以实际字宽居中，疏朗品牌字距与浅灰提示形成层次，不引入新的字体或位图。
-    // Center measured advances; tracked branding and a muted caption add hierarchy without new fonts or bitmaps.
-    for (size_t row = 0; row < sizeof(lines) / sizeof(lines[0]); ++row) {
-        int above = 0, below = 0;
-        ui_font_measure_line_px(lines[row].px, lines[row].text, &above, &below);
-        int width = (lines[row].count - 1) * lines[row].tracking;
-        for (int i = 0; i < lines[row].count; ++i)
-            width += ui_font_text_width_px(lines[row].px, lines[row].letters[i]);
-        int x = cx - width / 2;
-        const int baseline = lines[row].center_y + (above - below) / 2;
-        for (int i = 0; i < lines[row].count; ++i) {
-            ui_font_draw_text_px(framebuffer, x, baseline, lines[row].px,
-                                lines[row].letters[i], EPD_DRAW_ALIGN_LEFT,
-                                lines[row].gray, 15, false);
-            x += ui_font_text_width_px(lines[row].px, lines[row].letters[i]) + lines[row].tracking;
-        }
-    }
-}
-
 // 深睡保持原物理锁图；卡与参考帧稍后就绪，不能用临时圆锁覆盖。
 // Preserve physical art on deep boot; pending media/reference recovery must not replace it with a badge.
-static bool prepare_startup_frame(EpdiyHighlevelState *hl,uint8_t *framebuffer,bool resuming,bool vcom_ok) {
+static bool prepare_startup_frame(EpdiyHighlevelState *hl, uint8_t *fb, bool resuming, bool vcom_ok, bool animate) {
     if(resuming && vcom_ok && !lock_pin_enabled())return app_lock_resume_frame(hl);
     epd_poweron();
     if(!resuming)read_pico_i2c_census_take();
     epd_clear();
     epd_hl_set_all_white(hl);
-    if(resuming)ui_lock_fallback_draw(framebuffer);
-    else draw_startup_frame(framebuffer);
-    update_display_from_white(hl);
+    if (resuming) {
+        ui_lock_fallback_draw(fb);
+        update_display_from_white(hl);
+    } else {
+        const char *label = app_setup_english() ? "Starting up" : "正在启动";
+        if (ttf_font_open_builtin() != ESP_OK) label = NULL;
+        ui_boot_progress_show(hl, animate, label);
+    }
     return false;
 }
 
 void app_main(void) {
+    metalio_disable_power_glitch_reset();
     metalio_capture_boot_power_key();
     app_lock_capture_boot_wakeup();
     ESP_ERROR_CHECK(metalio_sleep_sdk_init());
@@ -165,11 +148,16 @@ void app_main(void) {
     const esp_reset_reason_t reset = esp_reset_reason();
     ESP_LOGI(TAG, "startup reset=%d stack=%u", (int)reset, (unsigned)uxTaskGetStackHighWaterMark(NULL));
     app_settings_init();
+#if KIIKO_S31_SINGLE_READER
+    (void)book_store_prepare_flash();
+#else
     book_progress_prepare_at_boot();
+#endif
     // 大缓冲/字体之前读取凭据；失败不缓存，后续入口仍可重试。/ Read credentials before large buffers/fonts; retry failed reads later.
     (void)lock_pin_enabled();
-    pico_boot_init(reset == ESP_RST_PANIC || reset == ESP_RST_INT_WDT ||
-                   reset == ESP_RST_TASK_WDT || reset == ESP_RST_WDT);
+    pico_boot_init_reset(reset == ESP_RST_PANIC || reset == ESP_RST_INT_WDT ||
+                         reset == ESP_RST_TASK_WDT || reset == ESP_RST_WDT,
+                         reset == ESP_RST_USB);
 
     read_pico_handle_t hw;
     if (read_pico_init(&hw) != ESP_OK) return;
@@ -197,7 +185,7 @@ void app_main(void) {
     // Double-press gates outside confirmed hardware-key boots retain lock art instead of waiting behind the resource splash.
     const bool retain_lock = (pico_boot_has_resume() || pico_boot_lock_pending()) &&
         (reset != ESP_RST_POWERON || !metalio_boot_power_key());
-    (void)prepare_startup_frame(&hl,framebuffer,retain_lock,vcom_ok);
+    (void)prepare_startup_frame(&hl, framebuffer, retain_lock, vcom_ok, vcom_ok && hw.touch_ready);
     rp_boot_mark("splash");
     // 直接续读不先加载整份系统字体；密码验证仍先使用所选系统字体。
     // Direct reader resume skips loading the whole system face first; PIN authentication still uses the selected UI face.
@@ -218,6 +206,7 @@ void app_main(void) {
         vcom_setup_run(&hl, framebuffer, hw.touch);
         display_request_full_refresh();
     } else if(volume_key_held()) {
+        ui_boot_progress_cancel();
         debug_panel_run(&hl, framebuffer, hw.touch);
         display_request_full_refresh();
     }
@@ -226,6 +215,7 @@ void app_main(void) {
     // Confirm a new slot only after hardware, display, touch, and required setup succeed.
     pico_ota_confirm_running();
 
+    if (lock_pin_enabled()) ui_boot_progress_cancel();
     app_lock_boot_gate(&hl, hw.touch, hw.sensor);
     metalio_frontlight_restore();
     rp_boot_mark("lock");

@@ -124,12 +124,11 @@ def icons_for_board(board):
     if board not in ('pico', 'metalio47'):
         raise ValueError('Unknown board: ' + board)
     split = COMMON_ICONS.index('pager-chevron-first')
-    extra = ('sun', 'thermometer', 'lightbulb') if board == 'metalio47' else ('timer',)
+    extra = ('timer', 'sun', 'thermometer', 'lightbulb') if board == 'metalio47' else ('timer',)
     keyboard = ('arrow-big-up', 'delete', 'tabler-folder-up',
-                'heroicons-adjustments-horizontal', 'nav-shelf-book') if board == 'pico' else ()
-    bottom_keys = ('corner-down-left', 'arrow-up', 'arrow-down') if board == 'pico' else ()
-    nav_states = PICO_NAV_STATES if board == 'pico' else ()
-    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:] + keyboard + bottom_keys + nav_states
+                'heroicons-adjustments-horizontal', 'nav-shelf-book')
+    bottom_keys = ('corner-down-left', 'arrow-up', 'arrow-down')
+    return COMMON_ICONS[:split] + extra + COMMON_ICONS[split:] + keyboard + bottom_keys + PICO_NAV_STATES
 
 ICONS = icons_for_board(DEFAULT_BOARD)
 

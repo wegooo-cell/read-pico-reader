@@ -37,6 +37,9 @@ ui_keyboard_result_t ui_keyboard_hold_tick(bool held, int x, int y, int64_t now_
 ui_keyboard_result_t ui_keyboard_idle_tick(bool touching, int64_t now_ms);
 /// 尚未确认的拼音不可保存。/ Unconfirmed Pinyin prevents saving.
 bool ui_keyboard_pending(void);
+/// 允许城市搜索等场景在点击“确定”或“搜索”时直接提交原始拼音或首候选拼写。
+void ui_keyboard_allow_raw_done(bool allow);
+bool ui_keyboard_commit_raw(void);
 /// 左右滑动候选页，边界不循环。/ Swipe candidate pages without wrapping at the edges.
 bool ui_keyboard_page(int direction);
 typedef struct {

@@ -275,18 +275,26 @@ void ui_number_pager_draw_with_fill(uint8_t *fb, EpdRect area, int page, int pag
         const int target = page + slot - 1;
         const bool active = slot == 1;
         const EpdRect circle = ui_number_pager_rect(area, slot);
-        ui_fill_round_rect(fb, circle, circle.height / 2, active ? UI_GRAY_BLACK : inactive);
-        if (target >= 0 && target < pages) {
-            char label[16];
-            snprintf(label, sizeof(label), "%d", target + 1);
-            ui_text_box(fb, ui_inset_rect(circle, 4), 26, label, EPD_DRAW_ALIGN_CENTER, active);
+        if (target < 0 || target >= pages) {
+            // 越界空槽位补回浅灰实心圆占位，保持三圆数字导航栏结构对称。
+            // Restore the light-gray placeholder circle for out-of-range slots to keep the 3-circle pager symmetric.
+            ui_fill_round_rect_aa(fb, circle, circle.height / 2,
+                                  active ? UI_GRAY_BLACK : UI_MAIN_MODULE_GRAY);
+            continue;
         }
+        ui_fill_round_rect_aa(fb, circle, circle.height / 2, active ? UI_GRAY_BLACK : inactive);
+        if (!active && inactive == UI_GRAY_WHITE) {
+            ui_draw_round_rect(fb, circle, circle.height / 2, UI_SURFACE_SHADE(0xc0));
+        }
+        char label[16];
+        snprintf(label, sizeof(label), "%d", target + 1);
+        ui_text_box(fb, ui_inset_rect(circle, 4), 26, label, EPD_DRAW_ALIGN_CENTER, active);
     }
 }
 
 void ui_number_pager_draw(uint8_t *fb, EpdRect area, int page, int pages, int pressed_page) {
     (void)pressed_page;
-    ui_number_pager_draw_with_fill(fb, area, page, pages, UI_MAIN_MODULE_GRAY);
+    ui_number_pager_draw_with_fill(fb, area, page, pages, UI_GRAY_WHITE);
 }
 
 static void draw_frosted(uint8_t *fb, EpdRect rect, bool pocket) {
@@ -405,7 +413,7 @@ void ui_draw_liquid_shelf_rail(uint8_t *fb, EpdRect rect) {
     // 复用菜单模糊与折射，分配失败则画实色玻璃。
     // Reuse the menu blur and refraction, with a solid glass panel if allocation fails.
     if (!ui_glass_panel(fb, glass, radius, 30, 55)) {
-        ui_fill_round_rect(fb, glass, radius, 0xd0);
+        ui_fill_round_rect(fb, glass, radius, UI_SURFACE_SHADE(0xd0));
     } else {
         // 书夹没有文字控件，补回菜单玻璃为可读性压暗的白位，书间白底不变成灰块。
         // Rails have no text controls: restore the menu glass's readability dimming so gaps stay white.
@@ -792,86 +800,52 @@ static int clamp_radius(EpdRect rect, int radius) {
     return radius < 0 ? 0 : radius;
 }
 
-// 圆角描边用的四分之一圆弧。epdiy 只给了填充版的 epd_fill_circle_helper，没有
-// 描边版，所以这里自己跑一遍中点画圆，按 corner 位掩码只画需要的那个象限：
-// 1 左上、2 右上、4 右下、8 左下。
-// Quarter-circle stroke. epdiy only has filled epd_fill_circle_helper, so this
-// midpoint-circle pass draws the quadrant selected by the corner mask:
-// 1 top-left, 2 top-right, 4 bottom-right, 8 bottom-left.
-static void draw_arc(
-    uint8_t* framebuffer, int cx, int cy, int r, int corner, uint8_t color
+static void draw_round_stroke_aa(
+    uint8_t* framebuffer, EpdRect rect, int radius, uint8_t color, int thickness
 ) {
-    int f = 1 - r;
-    int dx = 1;
-    int dy = -2 * r;
-    int x = 0;
-    int y = r;
+    color = ui_contrast_gray(color);
+    if (!framebuffer || rect.width <= 0 || rect.height <= 0 || thickness <= 0) return;
+    const int r = clamp_radius(rect, radius);
+    const int x1 = rect.x + rect.width - 1;
+    const int y1 = rect.y + rect.height - 1;
+    const int span_h = rect.width - 2 * r;
+    const int span_v = rect.height - 2 * r;
+    const int t = (thickness > 1 && rect.width > 2 && rect.height > 2) ? 2 : 1;
 
-    while (x <= y) {
-        if (corner & 1) {
-            epd_draw_pixel(cx - x, cy - y, color, framebuffer);
-            epd_draw_pixel(cx - y, cy - x, color, framebuffer);
+    if (span_h > 0) {
+        ui_fill_rect_fast((EpdRect){rect.x + r, rect.y, span_h, t}, color, framebuffer);
+        ui_fill_rect_fast((EpdRect){rect.x + r, y1 - t + 1, span_h, t}, color, framebuffer);
+    }
+    if (span_v > 0) {
+        ui_fill_rect_fast((EpdRect){rect.x, rect.y + r, t, span_v}, color, framebuffer);
+        ui_fill_rect_fast((EpdRect){x1 - t + 1, rect.y + r, t, span_v}, color, framebuffer);
+    }
+    if (r <= 0) return;
+    const float outer = (float)r;
+    const float inner = t > 1 ? (float)(r - 1) : outer;
+    for (int j = 0; j <= r; ++j) {
+        for (int i = 0; i <= r; ++i) {
+            if (i == 0 && span_h > 0) continue;
+            if (j == 0 && span_v > 0) continue;
+            const float dist = sqrtf((float)(i * i + j * j));
+            float over = 0.0f;
+            if (dist > outer) over = dist - outer;
+            else if (dist < inner) over = inner - dist;
+            if (over >= 1.0f) continue;
+            const uint8_t alpha = (uint8_t)((1.0f - over) * 255.0f + 0.5f);
+            if (!alpha) continue;
+            ui_blend_pixel(rect.x + r - i, rect.y + r - j, color, alpha, framebuffer);
+            ui_blend_pixel(x1 - r + i, rect.y + r - j, color, alpha, framebuffer);
+            ui_blend_pixel(x1 - r + i, y1 - r + j, color, alpha, framebuffer);
+            ui_blend_pixel(rect.x + r - i, y1 - r + j, color, alpha, framebuffer);
         }
-        if (corner & 2) {
-            epd_draw_pixel(cx + x, cy - y, color, framebuffer);
-            epd_draw_pixel(cx + y, cy - x, color, framebuffer);
-        }
-        if (corner & 4) {
-            epd_draw_pixel(cx + x, cy + y, color, framebuffer);
-            epd_draw_pixel(cx + y, cy + x, color, framebuffer);
-        }
-        if (corner & 8) {
-            epd_draw_pixel(cx - x, cy + y, color, framebuffer);
-            epd_draw_pixel(cx - y, cy + x, color, framebuffer);
-        }
-        if (f >= 0) {
-            y--;
-            dy += 2;
-            f += dy;
-        }
-        x++;
-        dx += 2;
-        f += dx;
     }
 }
 
 void ui_draw_round_rect(
     uint8_t* framebuffer, EpdRect rect, int radius, uint8_t color
 ) {
-    color = ui_contrast_gray(color);
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const int r = clamp_radius(rect, radius);
-    const int x1 = rect.x + rect.width - 1;
-    const int y1 = rect.y + rect.height - 1;
-    const int span_h = rect.width - 2 * r;
-    const int span_v = rect.height - 2 * r;
-
-    if (span_h > 0) {
-        ui_fill_rect_fast(
-            (EpdRect){ .x = rect.x + r, .y = rect.y, .width = span_h, .height = 1 },
-            color, framebuffer
-        );
-        ui_fill_rect_fast(
-            (EpdRect){ .x = rect.x + r, .y = y1, .width = span_h, .height = 1 },
-            color, framebuffer
-        );
-    }
-    if (span_v > 0) {
-        ui_fill_rect_fast(
-            (EpdRect){ .x = rect.x, .y = rect.y + r, .width = 1, .height = span_v },
-            color, framebuffer
-        );
-        ui_fill_rect_fast(
-            (EpdRect){ .x = x1, .y = rect.y + r, .width = 1, .height = span_v },
-            color, framebuffer
-        );
-    }
-    if (r > 0) {
-        draw_arc(framebuffer, rect.x + r, rect.y + r, r, 1, color);
-        draw_arc(framebuffer, x1 - r, rect.y + r, r, 2, color);
-        draw_arc(framebuffer, x1 - r, y1 - r, r, 4, color);
-        draw_arc(framebuffer, rect.x + r, y1 - r, r, 8, color);
-    }
+    draw_round_stroke_aa(framebuffer, rect, radius, color, 1);
 }
 
 EpdRect ui_inset_rect(EpdRect r, int d) {
@@ -887,9 +861,7 @@ void ui_draw_control_frame(uint8_t* framebuffer, EpdRect rect, int radius, uint8
     // 在字形/封面量化前把结构线限制为深灰；双像素线保持原矩形内边界，不扩展刷新范围。
     // Keep structural ink dark before glyph/cover quantization; two pixels stay inside the original frame and refresh bounds.
     const uint8_t ink = color > 0x50 ? 0x50 : color;
-    ui_draw_round_rect(framebuffer, rect, radius, ink);
-    if (rect.width > 2 && rect.height > 2)
-        ui_draw_round_rect(framebuffer, ui_inset_rect(rect, 1), radius > 0 ? radius - 1 : 0, ink);
+    draw_round_stroke_aa(framebuffer, rect, radius, ink, 2);
 }
 
 void ui_draw_separator(uint8_t* framebuffer, int y, int x, int width, uint8_t color) {

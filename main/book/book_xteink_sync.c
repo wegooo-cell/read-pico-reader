@@ -102,8 +102,15 @@ static bool s_owns_network;
 static uint32_t s_bind_utc;
 static int64_t s_bind_clock_us;
 static atomic_uint s_import_count;
-static xteink_sync_status_t s_status = {.state = XTEINK_SYNC_IDLE};
-static xteink_state_t s_state;
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+#define S31_XTEINK_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define S31_XTEINK_EXT_BSS
+#endif
+_Static_assert(XTEINK_SYNC_IDLE == 0, "idle state must be zero-initialized");
+static S31_XTEINK_EXT_BSS xteink_sync_status_t s_status;
+static S31_XTEINK_EXT_BSS xteink_state_t s_state;
 static bool s_state_loaded;
 static char s_http_error[96];
 static char s_download_error[96];

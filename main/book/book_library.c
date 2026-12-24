@@ -119,7 +119,7 @@ done: if(fclose(f)&&err==ESP_OK)err=ESP_FAIL;return err;
 esp_err_t book_library_prepare(book_library_cancel_fn cancelled,void *context){
  read_pico_sd_info_t sd={0};esp_err_t status=read_pico_sd_get_info(&sd);
  if(status==ESP_ERR_NOT_FINISHED || (sd.present&&!sd.mounted))return s_error=status==ESP_OK?ESP_ERR_INVALID_STATE:status;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
  if(!sd.mounted)return s_error=ESP_ERR_INVALID_STATE;
  const char *root=LIBRARY_SD_ROOT;
 #else

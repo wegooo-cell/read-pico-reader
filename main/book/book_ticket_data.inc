@@ -34,7 +34,12 @@ typedef struct {
     char path[288], chapter[128];
 } ticket_position_t;
 
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+static EXT_RAM_BSS_ATTR ticket_position_t s_position;
+#else
 static ticket_position_t s_position;
+#endif
 static bool s_position_saved;
 
 uint64_t book_ticket_local_time_ms(void) {

@@ -63,25 +63,21 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "lock_pin.c"
         "lock_pin_flow.c"
         "lock_screen.c"
-        "settings.c"
         "setup_state.c"
         "apps/app_onboarding.c"
         "factory_reset.c"
         "app/app_loop.c"
         "app/sd_recovery.c"
+        "app/storage_repair.c"
         "app/crash_note.c"
         "app/app_registry.c"
-        "ui/ui_kit.c"
         "ui/ui_icons.c"
         "ui/ui_text_edit.c"
-        "ui/ui_text_input.c"
         "ui/ui_ime.c"
-        "ui/ui_keyboard.c"
         "ui/ui_gesture.c"
         "ui/ui_glass.c"
+        "ui/ui_boot_progress.c"
         "ui/ui_pinpad.c"
-        "ui/ui_power_dialog.c"
-        "ui/ui_quick_menu.c"
         "ui/ui_ai_menu.c"
         "ui/ui_lock_feedback.c"
         "ui/ui_quick_menu_input.c"
@@ -91,20 +87,13 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "ui/ui_menu.c"
         "ui/ui_nav.c"
         "ui/ui_home_widget.c"
-        "ui/ui_home_clock.c"
         "ui/ui_image_dither.c"
         "ui/ui_wallpaper.c"
         "ui/ui_avatar.c"
         "ui/ui_reader_background.c"
-        "apps/app_book.c"
         "apps/book_toc.c"
-        "apps/app_dashboard.c"
-        "apps/app_files.c"
         "apps/file_tree.c"
         "apps/file_search.c"
-        "apps/app_device_settings.c"
-        "apps/app_image.c"
-        "apps/app_transfer.c"
         "apps/app_cloud_sync.c"
         "apps/usb_storage.c"
         "book/book_store.c"
@@ -116,14 +105,13 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "book/book_added.c"
         "book/book_library.c"
         "book/book_import.c"
-        "book/book_ticket.c"
         "book/book_excerpt.c"
-        "book/book_lock_collage.c"
-        "book/book_lock_bookmark.c"
         "book/book_source.c"
         "book/book_index_cache.c"
         "book/book_txt.c"
         "book/book_epub.c"
+        "book/book_fb2.c"
+        "book/book_mobi.c"
         "book/book_cover.c"
         "book/metalio_jpeg.c"
         "book/book_cover_jobs.c"
@@ -131,7 +119,6 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "book/metalio_cover_cache.c"
         "book/reader_page_cache.c"
         "book/book_image_header.c"
-        "book/book_cover_auto.c"
         "book/zip_reader.c"
         "book/html_text.c"
         "book/book_layout.c"
@@ -146,12 +133,38 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "factory/pmu_selftest.c"
         "factory/vcom_setup.c"
         "factory/debug_panel.c")
+# Both products build the published Beta 6 presentation. Hardware drivers and boot stay board-specific.
+set(kiiko_beta6_source "${CMAKE_CURRENT_LIST_DIR}/../boards/pico/src/main")
+list(APPEND kiiko_selected_sources
+    "font/pico_mfpk.c"
+    "${kiiko_beta6_source}/ui/ui_kit.c"
+    "${kiiko_beta6_source}/ui/ui_power_dialog.c"
+    "${kiiko_beta6_source}/ui/ui_quick_menu.c"
+    "${kiiko_beta6_source}/ui/ui_keyboard.c"
+    "${kiiko_beta6_source}/ui/ui_text_input.c"
+    "${kiiko_beta6_source}/ui/ui_home_clock.c"
+    "${kiiko_beta6_source}/apps/app_book.c"
+    "${kiiko_beta6_source}/apps/app_dashboard.c"
+    "${kiiko_beta6_source}/apps/app_device_settings.c"
+    "${kiiko_beta6_source}/apps/app_files.c"
+    "${kiiko_beta6_source}/apps/app_transfer.c"
+    "${kiiko_beta6_source}/apps/app_image.c"
+    "${kiiko_beta6_source}/book/book_cover_auto.c"
+    "${kiiko_beta6_source}/book/book_lock_bookmark.c"
+    "${kiiko_beta6_source}/book/book_lock_collage.c"
+    "${kiiko_beta6_source}/book/book_ticket.c"
+    "${kiiko_beta6_source}/settings.c"
+    "${kiiko_beta6_source}/book/pico_reader_image_cache.c"
+    "${kiiko_beta6_source}/ui/ui_root_raw.c"
+    "${kiiko_beta6_source}/ui/ui_lock_pattern.c"
+    "${kiiko_beta6_source}/ui/ui_lock_press.c"
+    "${kiiko_beta6_source}/ui/ui_lock_rings.c")
 # 设置页与书籍解析/列表都只做文字与索引工作，按体积编译，给 5MB 应用分区腾空间。
 # The settings page and book parsing/listing only do text and index work, so compile them for size
 # and leave the 5 MB app partition some headroom.
 if(NOT CMAKE_SCRIPT_MODE_FILE)
 foreach(kiiko_source IN LISTS kiiko_selected_sources)
-    if(kiiko_source MATCHES "(app_device_settings|book_epub|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files)\\.c$")
+    if(kiiko_source MATCHES "(app_device_settings|book_epub|book_fb2|book_mobi|book_layout|book_store|book_library|book_source|book_txt|zip_reader|html_text|gbk|app_files)\\.c$")
         set_source_files_properties("${kiiko_source}" PROPERTIES COMPILE_OPTIONS "-Os")
     endif()
 endforeach()
@@ -164,9 +177,14 @@ idf_component_register(
     EMBED_FILES
         "assets/builtin.ttf"
         "assets/ui-hanzi.bin"
+        "${kiiko_beta6_source}/assets/home_clock_digits.bin"
+        "${kiiko_beta6_source}/assets/home_weather_icons_packed.bin"
+        "${kiiko_beta6_source}/assets/weather_city_codes_packed.bin"
         "assets/display-test.png"
 )
 
+target_compile_definitions(${COMPONENT_LIB} PRIVATE KIIKO_PICO_KEYBOARD=1)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${kiiko_beta6_source}" "${kiiko_beta6_source}/ui")
 # 包住 IDF 的 panic 处理器：崩溃现场在重启前落进 RTC，没有串口时那是唯一的现场。
 # 链接选项挂在 main 上，INTERFACE 会带到最终链接；写在 project() 之后的全局属性则太晚。
 # Wrap the IDF panic handler so the crash scene reaches RTC before a restart; without a console
@@ -338,6 +356,8 @@ kiiko_board_sources(kiiko_selected_sources "${CMAKE_CURRENT_LIST_DIR}" "app_main
         "book/book_index_cache.c"
         "book/book_txt.c"
         "book/book_epub.c"
+        "book/book_fb2.c"
+        "book/book_mobi.c"
         "book/book_cover.c"
         "book/book_cover_jobs.c"
         "book/book_shelf_page_cache.c"

@@ -215,9 +215,7 @@ static bool check_feed(void) {
     char *json = heap_caps_malloc(8193, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     pico_release_t *release = heap_caps_calloc(1, sizeof(*release), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!json || !release) { state(PICO_UPDATE_FAILED, "内存不足，请退出传书后重试"); goto failed; }
-    // GitHub Pages清单优先，官网清单备用；同一缓冲区顺序请求，无并发TLS连接。
-    // Prefer GitHub Pages metadata, falling back to the website with one shared buffer and no concurrent TLS clients.
-    static const char *const feeds[] = {PICO_OTA_FEED_URL, PICO_OTA_FEED_FALLBACK_URL};
+    static const char *const feeds[] = {PICO_OTA_FEED_URL};
     bool valid = false;
     for (size_t source = 0; source < sizeof(feeds) / sizeof(feeds[0]) && !atomic_load(&s_cancel); ++source) {
         char url[192]; snprintf(url, sizeof(url), "%s?t=%lld", feeds[source], (long long)time(NULL));
@@ -276,17 +274,7 @@ static bool download(void) {
     if (!layout_valid() || !target || target == esp_ota_get_running_partition() || release->size > target->size) {
         state(PICO_UPDATE_FAILED, "基础包不兼容，请通过官网完整刷机"); goto failed;
     }
-    // 两个允许的 HTTPS 源使用同一固定文件名和 SHA，连接失败才切换备用源。
-    // Both trusted HTTPS origins use the same immutable name/hash; switch only after connection failure.
-    static const char *const origins[] = {"https://wegooo-cell.github.io/read-pico-reader/", "https://kiikoread.com/"};
-    const char *filename = strrchr(release->url, '/');
-    if (!filename || !pico_release_url_valid(release->url)) goto failed;
-    char download_urls[2][256];
-    for (unsigned source = 0; source < 2; ++source) {
-        int size = snprintf(download_urls[source], sizeof(download_urls[source]), "%s%s", origins[source], filename + 1);
-        if (size < 0 || (size_t)size >= sizeof(download_urls[source])) goto failed;
-    }
-    unsigned download_source = 0;
+    if (!pico_release_url_valid(release->url)) goto failed;
     int code = -1; int64_t length = -1;
     esp_http_client_handle_t client = NULL;
     download_range_t range;
@@ -302,9 +290,8 @@ static bool download(void) {
     bool complete = false;
     while (error == ESP_OK && !atomic_load(&s_cancel)) {
         if (!client) {
-            if (wait_network()) client = open_http_range(download_urls[download_source], total, &range, &code, &length);
+            if (wait_network()) client = open_http_range(release->url, total, &range, &code, &length);
             if (!client) {
-                download_source = 1;
                 if (atomic_load(&s_cancel) || retries++ >= 3) { error = ESP_FAIL; break; }
                 vTaskDelay(pdMS_TO_TICKS(250 * retries)); continue;
             }
@@ -323,7 +310,6 @@ static bool download(void) {
             esp_http_client_cleanup(client); client = NULL;
             if (n == 0 && complete && total == release->size) break;
             complete = false;
-            download_source = 1;
             if (total >= release->size || atomic_load(&s_cancel) || retries++ >= 3) { error = ESP_FAIL; break; }
             vTaskDelay(pdMS_TO_TICKS(250 * retries));
             continue;

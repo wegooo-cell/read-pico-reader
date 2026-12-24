@@ -485,7 +485,11 @@ static struct {
 } s_indent_hold;
 static bool s_indent_feedback_pending;
 static void reader_indent_hold_cancel(void);
+#if KIIKO_S31_SINGLE_READER
+static const bool s_reader_fullscreen = true;
+#else
 static bool s_reader_fullscreen;
+#endif
 static bool s_shelf_key_mode,s_shelf_key_paint_pending;
 static int s_shelf_key_pressed,s_shelf_key_delta;
 static int64_t s_shelf_key_until;
@@ -2925,8 +2929,21 @@ static void favorite_key(const char *path, char key[11]) {
 }
 static bool favorite_read_handle(nvs_handle_t h, const char *path) {
     uint8_t value = 0;
-    char key[11]; favorite_key(path, key);
-    return nvs_get_u8(h, key, &value) == ESP_OK && value == 1;
+    char key[11];
+    favorite_key(path, key);
+    esp_err_t err = nvs_get_u8(h, key, &value);
+#if KIIKO_S31_SINGLE_READER
+    const size_t prefix = sizeof(BOOK_STORE_MIGRATED_INTERNAL_PREFIX) - 1;
+    if (err == ESP_ERR_NVS_NOT_FOUND && !strncmp(path, BOOK_STORE_MIGRATED_INTERNAL_PREFIX, prefix)) {
+        char legacy[BOOK_STORE_PATH_MAX];
+        int length = snprintf(legacy, sizeof(legacy), BOOK_STORE_LEGACY_INTERNAL_PREFIX "%s", path + prefix);
+        if (length > 0 && (size_t)length < sizeof(legacy)) {
+            favorite_key(legacy, key);
+            err = nvs_get_u8(h, key, &value);
+        }
+    }
+#endif
+    return err == ESP_OK && value == 1;
 }
 static bool favorite_load(const char *path) {
     nvs_handle_t h;
@@ -2947,7 +2964,13 @@ static bool favorite_save(const char *path, bool value) {
     if (nvs_open("rp_favs", NVS_READWRITE, &h) != ESP_OK) return false;
 #endif
     char key[11]; favorite_key(path, key);
-    esp_err_t err = value ? nvs_set_u8(h, key, 1) : nvs_erase_key(h, key);
+    const bool retain_unfavorite =
+#if KIIKO_S31_SINGLE_READER
+        !strncmp(path, BOOK_STORE_MIGRATED_INTERNAL_PREFIX, sizeof(BOOK_STORE_MIGRATED_INTERNAL_PREFIX) - 1);
+#else
+        false;
+#endif
+    esp_err_t err = value || retain_unfavorite ? nvs_set_u8(h, key, value) : nvs_erase_key(h, key);
     if (err == ESP_ERR_NVS_NOT_FOUND && !value) err = ESP_OK;
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
@@ -3802,7 +3825,13 @@ static void draw_turn_settings(uint8_t *fb) {
         epd_draw_circle(610, y + 61, 12, 0x38, fb);
         if (selected) epd_fill_circle(610, y + 61, 7, UI_GRAY_BLACK, fb);
     }
-    reader_panel_text_vc(fb, 342, 1051, 21, "中间单击全屏 · 全屏按区域翻页 · 上滑返回", EPD_DRAW_ALIGN_CENTER, false);
+    reader_panel_text_vc(fb, 342, 1051, 21,
+#if KIIKO_S31_SINGLE_READER
+                        "中间打开工具栏 · 按区域翻页",
+#else
+                        "中间单击全屏 · 全屏按区域翻页 · 上滑返回",
+#endif
+                         EPD_DRAW_ALIGN_CENTER, false);
     ui_fill_round_rect(fb, (EpdRect){36, 1141, 612, 58}, 20, UI_GRAY_BLACK);
     reader_panel_text_vc(fb, 342, 1170, 26, "完成", EPD_DRAW_ALIGN_CENTER, true);
 }
@@ -5093,16 +5122,21 @@ static int reader_prefetch_step(void) {
     return result;
 }
 #if KIIKO_BOARD_METALIO47
-// 一张已绘当前页 + 上一页 + 后两页，字库只在现有绘制锁下借用。
-// Cache current/previous/two future pages; borrow faces only under the existing draw lock.
+// 预绘优先跟随翻页方向，继续复用现有四槽及绘制锁。
+// Prefer the active turn direction within the existing four slots and draw lock.
 static bool reader_prefetch_target(void) {
     if(s_view!=READING||!s_text||s_toolbar||s_clear_confirm||s_reader_panel!=READER_PANEL_NONE||
        app_settings_book_background_path()[0]||book_layout_page_image_count(s_page))return false;
     size_t total=book_layout_page_count();uint32_t generation=book_layout_generation();
-    size_t targets[3]={s_page+1,s_page+2,s_page?s_page-1:SIZE_MAX};
-    int target=-1;
-    if(s_prep_cursor.started&&s_prep_cursor.generation==generation&&s_next_page!=s_prep_page)
-        for(unsigned i=0;i<3;++i)if(targets[i]<total&&targets[i]==(size_t)s_prep_page)target=s_prep_page;
+    const size_t previous = s_page ? s_page - 1 : SIZE_MAX;
+    const size_t previous_two = s_page >= 2 ? s_page - 2 : SIZE_MAX;
+    size_t targets[3] = {s_page + 1, s_page + 2, previous};
+    if (s_turn_direction < 0) {
+        targets[0] = previous;
+        targets[1] = previous_two;
+        targets[2] = s_page + 1;
+    }
+    int target = -1;
     for(unsigned i=0;target<0&&i<3;++i) {
         size_t page=targets[i];
         if(page<total&&!book_layout_page_image_count(page)&&
@@ -6238,7 +6272,9 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     }
     save_progress();
     free_book();
+#if !KIIKO_S31_SINGLE_READER
     s_reader_fullscreen = s_requested_resume_mode ? s_requested_fullscreen : app_settings_reader_default_fullscreen();
+#endif
     s_requested_resume_mode = false;
     if (!pending_reserve(path)) {
         copy_text(s_message, sizeof(s_message), "内存不足，无法打开图书");
@@ -7156,6 +7192,20 @@ void app_book_shelf_prefetch_reset(void) {
     metalio_cover_cache_clear();
     memset(&s_library_warm, 0, sizeof(s_library_warm));
 }
+#if KIIKO_S31_SINGLE_READER
+void app_book_shelf_prefetch_after_setup(app_ctx_t *ctx) {
+    app_ctx_t warm = *ctx;
+    warm.touch = NULL;
+    const int64_t deadline = esp_timer_get_time() + 1800000;
+    s_first_page_warm.next_ms = 0;
+    do {
+        warm.now_ms = esp_timer_get_time() / 1000;
+        app_book_shelf_prefetch_first(&warm);
+        if (s_first_page_warm.pending) vTaskDelay(1);
+    } while (s_first_page_warm.pending && esp_timer_get_time() < deadline &&
+             !app_touch_input_pending(ctx));
+}
+#endif
 void app_book_shelf_prefetch_first(app_ctx_t *ctx) {
     if(s_manage_books)return;
     if (ctx->now_ms < s_first_page_warm.next_ms || app_touch_input_pending(ctx)) return;
@@ -7961,6 +8011,9 @@ void app_book_wake_file_failed(app_ctx_t *ctx) {
 #endif
 
 static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx) {
+#if KIIKO_S31_SINGLE_READER
+    return rc_open(ctx, s_reader_panel == READER_PANEL_TOOLS ? READER_PANEL_NONE : READER_PANEL_TOOLS);
+#else
     rc_pause_auto();
     (void)ctx;
     if (!s_text) return APP_REDRAW_NONE;
@@ -7974,6 +8027,7 @@ static app_redraw_t toggle_reader_fullscreen(app_ctx_t* ctx) {
     s_reader_panel = READER_PANEL_NONE;
     unlock_draw();
     return APP_REDRAW_FULL;
+#endif
 }
 
 static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item_t* item) {
@@ -9302,7 +9356,9 @@ static void on_enter(app_ctx_t* ctx) {
         if (s_text && book_kind() == BOOK_KIND_EPUB)
             (void)load_chapter(ctx, s_chapter, reader_saved_offset(s_page), false);
     }
+#if !KIIKO_S31_SINGLE_READER
     s_reader_fullscreen = false;
+#endif
     s_bookmark_edit = s_bookmark_delete_confirm = s_bookmark_delete_error = false;
     s_bookmark_selected = 0;
     clear_selection();
@@ -10156,10 +10212,12 @@ static app_redraw_t reader_key_action(app_ctx_t *ctx, app_reader_key_action_t ac
         case APP_READER_KEY_REFRESH: return reader_manual_refresh(ctx);
         case APP_READER_KEY_TOOLS: {
             app_redraw_t redraw=APP_REDRAW_PAGE;
+#if !KIIKO_S31_SINGLE_READER
             if(s_reader_fullscreen){
                 redraw=toggle_reader_fullscreen(ctx);
                 if(s_reader_fullscreen||s_view!=READING||!s_text)return redraw;
             }
+#endif
             s_reader_slider=-1;
             s_reader_panel=s_reader_panel==READER_PANEL_TOOLS?READER_PANEL_NONE:READER_PANEL_TOOLS;
             pause_reader_prep();

@@ -12,7 +12,21 @@ int main(void) {
  assert(pico_version_compare("0.3.3-rc79","0.3.3-rc9")>0);
  assert(pico_version_compare("0.3.3","0.3.3-rc79")>0);
  assert(pico_version_compare("0.4.0-rc1","0.3.3")>0);
+ assert(pico_version_compare("0.5.0-beta.2","0.5.0-beta.1")>0);
+ assert(pico_version_compare("0.5.0-beta.10","0.5.0-beta.2")>0);
+ assert(pico_version_compare("0.5.0-rc1","0.5.0-beta.9")>0);
+ assert(pico_version_compare("0.5.0-beta.1","0.5.0-alpha.9")>0);
+ assert(pico_version_compare("0.5.0","0.5.0-beta.2")>0);
+ assert(!pico_version_compare("0.5.0-beta.01","0.5.0-beta.1"));
+ const char *beta_manifest="{\"schema\":1,\"version\":\"0.5.0-beta.2\",\"project\":\"" PICO_OTA_PROJECT "\",\"board\":\"" PICO_OTA_BOARD "\",\"layout\":\"" PICO_OTA_LAYOUT "\",\"minimum_base_version\":\"0.5.0-beta.1\",\"url\":\"https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.2.bin\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"notes\":\"S31 beta test\",\"size\":4096}";
+ assert(pico_release_parse(beta_manifest,strlen(beta_manifest),&release)==ESP_OK);
+ assert(!strcmp(release.version,"0.5.0-beta.2") && !strcmp(release.minimum_base_version,"0.5.0-beta.1"));
+ assert(pico_release_url_valid("https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.2.bin"));
+#if KIIKO_BOARD_METALIO47
+ assert(!pico_release_url_valid("https://kiikoread.com/Pico-update-0.3.3-rc90.bin"));
+#else
  assert(pico_release_url_valid("https://kiikoread.com/Pico-update-0.3.3-rc90.bin"));
+#endif
  assert(!pico_release_url_valid("https://kiikoread.com.evil/a.bin"));
  assert(!pico_release_url_valid("https://kiikoread.com@evil/a.bin"));
  assert(!pico_release_url_valid("https://kiikoread.com:8443/a.bin"));

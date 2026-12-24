@@ -20,7 +20,7 @@ void app_font_end_lock(const app_lock_font_t *saved);
 bool app_font_activate_system(void);
 bool app_font_activate_reading(void);
 bool app_font_retry_active(void);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 #include "epd_highlevel.h"
 bool app_font_is_internal(const char *path);
 esp_err_t app_font_select_system(const char *source, EpdiyHighlevelState *hl);

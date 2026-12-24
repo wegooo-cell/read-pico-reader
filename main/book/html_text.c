@@ -53,6 +53,26 @@ typedef struct {
     const char *attrs, *end;
 } css_node_t;
 
+#define HTML_NOTE_ID_CAP 64u
+#define HTML_NOTE_REF_MAX 128u
+#define HTML_NOTE_ID_MAX 512u
+#define HTML_NOTE_TEXT_MAX 8192u
+
+typedef struct {
+    char id[HTML_NOTE_ID_CAP];
+    size_t marker;
+    size_t marker_len;
+    int image;
+    int ext;
+} html_note_ref_t;
+
+typedef struct {
+    char id[HTML_NOTE_ID_CAP];
+    size_t start;
+    size_t end;
+    size_t depth;
+} html_note_id_t;
+
 typedef struct {
     html_text_t text;
     size_t text_cap, block_cap, start;
@@ -85,20 +105,19 @@ typedef struct {
     uint8_t align_at[CSS_ANCESTOR_MAX + 1];
     bool family_rules;
     // 脚注：正文 <a href="#id"> 注号 + 同章带 id 的注释文本；跨文件注号由 ext_notes 预先给出文本。
+    // 表按需分配在 PSRAM，无脚注的章节零开销，避免小固定数组丢掉第 13 条注或前 16 个 id 后的锚点。
     // Footnotes: body <a href="#id"> markers plus same-chapter id elements; cross-file markers get
-    // their text from the pre-extracted ext_notes table. Align text slices after parsing.
-    struct { char id[24]; size_t marker; int image; int ext; } note_refs[12];
-    size_t note_ref_count;
-    struct { char id[24]; size_t start, end, depth; } note_ids[16];
-    size_t note_id_count;
+    // their text from ext_notes. Tables grow lazily in PSRAM so chapters without notes pay nothing.
+    html_note_ref_t *note_refs;
+    size_t note_ref_count, note_ref_cap;
+    html_note_id_t *note_ids;
+    size_t note_id_count, note_id_cap;
     bool note_open;
     size_t note_depth;
     size_t note_marker;
     int note_image;
-    char note_target[24];
+    char note_target[HTML_NOTE_ID_CAP];
     int note_ext;
-    size_t note_href_len;
-    char note_href[160];
     const html_ext_note_t* ext_notes;
     size_t ext_note_count;
 } writer_t;
@@ -652,6 +671,7 @@ static size_t entity(const char* s, size_t len, uint32_t* cp) {
 }
 
 static size_t utf8(const char* s, size_t len, uint32_t* cp) {
+    if (!len) return 0;
     const unsigned char* p = (const unsigned char*)s;
     if (p[0] && p[0] < 0x80) { *cp = p[0]; return 1; }
     size_t n = p[0] >= 0xc2 && p[0] <= 0xdf ? 2 : p[0] >= 0xe0 && p[0] <= 0xef ? 3 : p[0] >= 0xf0 && p[0] <= 0xf4 ? 4 : 0;
@@ -775,14 +795,198 @@ static esp_err_t add_inline_image(writer_t* w, const char* path) {
     return ESP_OK;
 }
 
+static size_t decode_xml_entities_copy(const char* src, size_t src_len, char* dst, size_t cap) {
+    if (!dst || !cap) return 0;
+    size_t out = 0;
+    for (size_t i = 0; i < src_len && out + 4 < cap;) {
+        uint32_t cp = 0;
+        size_t n = src[i] == '&' ? entity(src + i, src_len - i, &cp) : 0;
+        if (!n) {
+            dst[out++] = src[i++];
+            continue;
+        }
+        i += n;
+        if (cp < 0x80) dst[out++] = (char)cp;
+        else if (cp < 0x800) {
+            dst[out++] = (char)(0xc0 | (cp >> 6));
+            dst[out++] = (char)(0x80 | (cp & 0x3f));
+        } else if (cp < 0x10000) {
+            dst[out++] = (char)(0xe0 | (cp >> 12));
+            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            dst[out++] = (char)(0x80 | (cp & 0x3f));
+        } else {
+            dst[out++] = (char)(0xf0 | (cp >> 18));
+            dst[out++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            dst[out++] = (char)(0x80 | (cp & 0x3f));
+        }
+    }
+    dst[out] = 0;
+    return out;
+}
+
+static bool note_push_ref(writer_t* w, const html_note_ref_t* ref) {
+    if (w->note_ref_count >= HTML_NOTE_REF_MAX) return false;
+    if (w->note_ref_count == w->note_ref_cap) {
+        size_t cap = w->note_ref_cap ? w->note_ref_cap * 2 : 16;
+        if (cap > HTML_NOTE_REF_MAX) cap = HTML_NOTE_REF_MAX;
+        html_note_ref_t* grown = heap_caps_realloc(w->note_refs, cap * sizeof(*grown), PSRAM_CAPS);
+        if (!grown) return false;
+        w->note_refs = grown;
+        w->note_ref_cap = cap;
+    }
+    w->note_refs[w->note_ref_count++] = *ref;
+    return true;
+}
+
+static bool note_push_id(writer_t* w, const char* id, size_t id_len, size_t start, size_t end, size_t depth) {
+    if (!id_len || id_len >= HTML_NOTE_ID_CAP || w->note_id_count >= HTML_NOTE_ID_MAX) return false;
+    if (w->note_id_count == w->note_id_cap) {
+        size_t cap = w->note_id_cap ? w->note_id_cap * 2 : 32;
+        if (cap > HTML_NOTE_ID_MAX) cap = HTML_NOTE_ID_MAX;
+        html_note_id_t* grown = heap_caps_realloc(w->note_ids, cap * sizeof(*grown), PSRAM_CAPS);
+        if (!grown) return false;
+        w->note_ids = grown;
+        w->note_id_cap = cap;
+    }
+    html_note_id_t* dst = &w->note_ids[w->note_id_count++];
+    memcpy(dst->id, id, id_len);
+    dst->id[id_len] = 0;
+    dst->start = start;
+    dst->end = end;
+    dst->depth = depth;
+    return true;
+}
+
 static int ext_note_lookup(const writer_t* w, const char* href, size_t href_len) {
-    if (!w->ext_notes) return -1;
+    if (!w->ext_notes || !href_len) return -1;
     for (size_t i = 0; i < w->ext_note_count; ++i) {
         const char* h = w->ext_notes[i].href;
         if (!h) continue;
         if (strlen(h) == href_len && !memcmp(h, href, href_len)) return (int)i;
     }
+    if (memchr(href, '&', href_len)) {
+        char decoded[256];
+        size_t dlen = decode_xml_entities_copy(href, href_len, decoded, sizeof(decoded));
+        for (size_t i = 0; i < w->ext_note_count; ++i) {
+            const char* h = w->ext_notes[i].href;
+            if (!h) continue;
+            if (strlen(h) == dlen && !memcmp(h, decoded, dlen)) return (int)i;
+        }
+    }
     return -1;
+}
+
+static uint32_t note_decode_cp_at(const char* s, size_t avail, size_t* step) {
+    uint32_t cp = 0;
+    size_t n = utf8(s, avail, &cp);
+    if (!n) { *step = 1; return 0; }
+    *step = n;
+    return cp;
+}
+
+static uint32_t note_matching_closer(uint32_t open_cp) {
+    switch (open_cp) {
+        case '[': return ']';
+        case '(': return ')';
+        case '{': return '}';
+        case 0xff3b: return 0xff3d; // ［］
+        case 0x3014: return 0x3015; // 〔〕
+        case 0xff08: return 0xff09; // （）
+        case 0x3010: return 0x3011; // 【】
+        case 0x300c: return 0x300d; // 「」
+        default: return 0;
+    }
+}
+
+static uint32_t note_matching_opener(uint32_t close_cp) {
+    switch (close_cp) {
+        case ']': return '[';
+        case ')': return '(';
+        case '}': return '{';
+        case 0xff3d: return 0xff3b;
+        case 0x3015: return 0x3014;
+        case 0xff09: return 0xff08;
+        case 0x3011: return 0x3010;
+        case 0x300d: return 0x300c;
+        default: return 0;
+    }
+}
+
+static bool note_is_short_badge(const char* s, size_t len) {
+    if (!len || len > 16) return false;
+    int core = 0;
+    for (size_t i = 0; i < len;) {
+        size_t step = 0;
+        uint32_t cp = note_decode_cp_at(s + i, len - i, &step);
+        i += step;
+        if (!cp) return false;
+        if (cp <= ' ' || cp == 0xa0 || cp == 0x200b || cp == 0xfeff ||
+            note_matching_closer(cp) || note_matching_opener(cp)) continue;
+        bool ok = (cp >= '0' && cp <= '9') || (cp >= 0xff10 && cp <= 0xff19) ||
+                  (cp >= 0x2460 && cp <= 0x249b) || (cp >= 0x2776 && cp <= 0x277f) ||
+                  cp == 0x6ce8 || cp == '*' || cp == 0x2020 || cp == 0x2021 ||
+                  cp == 0x203b || cp == 0x00a7;
+        if (!ok || ++core > 4) return false;
+    }
+    return core > 0;
+}
+
+// 吸收紧贴短注号外侧的配对括号（兼容 [<a href="#n">12</a>]、<a href="#n">[12</a>]、<a href="#n">12]</a>）。
+// Expand short text markers to absorb adjacent matching brackets left outside the <a> tag.
+static void expand_note_marker_brackets(const char* utf8, size_t text_len,
+                                        size_t* marker_off, size_t* marker_len) {
+    size_t start = *marker_off, mlen = *marker_len;
+    if (!mlen || start + mlen > text_len) return;
+    if (!note_is_short_badge(utf8 + start, mlen)) return;
+    size_t end = start + mlen;
+    size_t fs = 0, ls = 0;
+    uint32_t first_cp = note_decode_cp_at(utf8 + start, mlen, &fs);
+    size_t back = end;
+    do { --back; } while (back > start && ((unsigned char)utf8[back] & 0xc0) == 0x80);
+    uint32_t last_cp = note_decode_cp_at(utf8 + back, end - back, &ls);
+    (void)ls;
+    // Case 1: <a href>[12</a>] -> swallow trailing matching closer.
+    uint32_t want_close = note_matching_closer(first_cp);
+    if (want_close && last_cp != want_close && end < text_len) {
+        size_t ns = 0;
+        uint32_t next_cp = note_decode_cp_at(utf8 + end, text_len - end, &ns);
+        if (next_cp == want_close) end += ns;
+    }
+    // Case 2: [<a href>12]</a> -> swallow leading matching opener.
+    uint32_t want_open = note_matching_opener(last_cp);
+    if (want_open && first_cp != want_open && start > 0) {
+        size_t p = start;
+        do { --p; } while (p > 0 && ((unsigned char)utf8[p] & 0xc0) == 0x80);
+        size_t ps = 0;
+        uint32_t prev_cp = note_decode_cp_at(utf8 + p, start - p, &ps);
+        if (prev_cp == want_open && p + ps == start) start = p;
+    }
+    // Case 3: [<a href>12</a>] -> swallow paired brackets on both sides.
+    if (start > 0 && end < text_len) {
+        size_t p = start;
+        do { --p; } while (p > 0 && ((unsigned char)utf8[p] & 0xc0) == 0x80);
+        size_t ps = 0, ns = 0;
+        uint32_t prev_cp = note_decode_cp_at(utf8 + p, start - p, &ps);
+        uint32_t next_cp = note_decode_cp_at(utf8 + end, text_len - end, &ns);
+        uint32_t pair_close = note_matching_closer(prev_cp);
+        if (pair_close && p + ps == start && next_cp == pair_close) {
+            start = p;
+            end += ns;
+        }
+    }
+    *marker_off = start;
+    *marker_len = end - start;
+}
+
+static bool note_is_backlink_attr(const char* attrs, const char* end) {
+    const char* v = NULL;
+    size_t vlen = 0;
+    if (attr_value(attrs, end, "epub:type", &v, &vlen) && bounded_case_find(v, v + vlen, "backlink"))
+        return true;
+    if (attr_value(attrs, end, "role", &v, &vlen) && bounded_case_find(v, v + vlen, "backlink"))
+        return true;
+    return false;
 }
 
 esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
@@ -860,14 +1064,17 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                 // 在块结束之前保留其来源；关闭容器后不影响后面的正文块。
                 // Preserve provenance until the block ends; closing a container must not taint later body text.
                 if (closing) {
-                    if (w.note_open && w.depth == w.note_depth && w.note_ref_count < 12) {
-                        char *target = w.note_refs[w.note_ref_count].id;
-                        memcpy(target, w.note_target, sizeof(w.note_refs[0].id));
-                        target[sizeof(w.note_refs[0].id) - 1] = 0;
-                        w.note_refs[w.note_ref_count].marker = w.note_marker;
-                        w.note_refs[w.note_ref_count].image = w.note_image;
-                        w.note_refs[w.note_ref_count].ext = w.note_ext;
-                        ++w.note_ref_count;
+                    if (w.note_open && w.depth == w.note_depth) {
+                        html_note_ref_t ref = {0};
+                        memcpy(ref.id, w.note_target, sizeof(ref.id));
+                        ref.id[sizeof(ref.id) - 1] = 0;
+                        ref.marker = w.note_marker;
+                        ref.marker_len = (w.note_image < 0 && w.text.len > w.note_marker)
+                            ? (w.text.len - w.note_marker) : 0;
+                        ref.image = w.note_image;
+                        ref.ext = w.note_ext;
+                        if (ref.ext >= 0 || strncmp(ref.id, "noteref", 7) != 0)
+                            (void)note_push_ref(&w, &ref);
                         w.note_open = false;
                         w.note_ext = -1;
                     }
@@ -882,7 +1089,18 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                     if (w.depth) --w.depth;
                     if (w.family_rules && w.depth <= CSS_ANCESTOR_MAX)
                         w.family = w.depth ? w.family_at[w.depth - 1] : 0;
-                } else if (!self_closing && !void_tag(name) &&
+                } else if (self_closing) {
+                    const char* idv = NULL;
+                    size_t idlen = 0;
+                    if (attr_value(html + at, html + end, "id", &idv, &idlen) ||
+                        attr_value(html + at, html + end, "xml:id", &idv, &idlen) ||
+                        attr_value(html + at, html + end, "name", &idv, &idlen)) {
+                        char dec[HTML_NOTE_ID_CAP];
+                        size_t dlen = decode_xml_entities_copy(idv, idlen, dec, sizeof(dec));
+                        size_t id_pos = w.text.len + (!w.active && w.text.count ? 1 : 0);
+                        (void)note_push_id(&w, dec, dlen, id_pos, id_pos, w.depth);
+                    }
+                } else if (!void_tag(name) &&
                            !name_equal(name, "head") && !name_equal(name, "script") && !name_equal(name, "style")) {
                     ++w.depth;
                     if (w.depth <= CSS_ANCESTOR_MAX) w.align_at[w.depth] = w.align_at[w.depth - 1];
@@ -918,25 +1136,23 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                         attr_value(html + at, html + end, "href", &href, &href_len) && href_len)
                         w.link_depth = w.depth;
                     // 以 # 开头的链接视为注号引用；同章带 id 的元素稍后给出注释文本。
-                    // 带路径的 "文件#片段" 只在跨文件脚注表命中时按注号处理，否则保留为普通链接。
-                    // A '#fragment' link is a footnote reference; a same-chapter id supplies the note
-                    // text. A path-prefixed "file#fragment" is a footnote only when the cross-file
-                    // table has it, otherwise it stays an ordinary link.
-                    if (!w.note_open && name_equal(name, "a") && href && href_len > 1) {
+                    // 带路径的 "文件#片段" (以及大章分片里的 "#片段") 命中跨文件脚注表时按注号处理。
+                    // A '#fragment' link is a footnote reference; same-chapter ids or chunked ext
+                    // entries supply the note text. A "file#fragment" link matches ext_notes.
+                    if (!w.note_open && name_equal(name, "a") && href && href_len > 1 &&
+                        !note_is_backlink_attr(html + at, html + end)) {
+                        while (href_len && ascii_space((unsigned char)*href)) { ++href; --href_len; }
+                        while (href_len && ascii_space((unsigned char)href[href_len - 1])) --href_len;
                         w.note_target[0] = 0;
                         w.note_ext = -1;
-                        if (href[0] == '#') {
-                            size_t n = href_len - 1;
-                            if (n >= sizeof(w.note_target)) n = sizeof(w.note_target) - 1;
-                            memcpy(w.note_target, href + 1, n);
-                            w.note_target[n] = 0;
+                        int ext = ext_note_lookup(&w, href, href_len);
+                        if (ext >= 0) {
+                            w.note_ext = ext;
                             w.note_open = true;
-                        } else {
-                            int ext = ext_note_lookup(&w, href, href_len);
-                            if (ext >= 0) {
-                                w.note_ext = ext;
-                                w.note_open = true;
-                            }
+                        } else if (href_len > 1 && href[0] == '#') {
+                            size_t dlen = decode_xml_entities_copy(href + 1, href_len - 1,
+                                                                   w.note_target, sizeof(w.note_target));
+                            if (dlen) w.note_open = true;
                         }
                         if (w.note_open) {
                             w.note_depth = w.depth;
@@ -944,17 +1160,14 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                             w.note_image = -1;
                         }
                     }
-                    if (w.note_id_count < 16) {
-                        const char* idv = NULL; size_t idlen = 0;
-                        if (attr_value(html + at, html + end, "id", &idv, &idlen) && idlen &&
-                            idlen < sizeof(w.note_ids[0].id)) {
-                            memcpy(w.note_ids[w.note_id_count].id, idv, idlen);
-                            w.note_ids[w.note_id_count].id[idlen] = 0;
-                            w.note_ids[w.note_id_count].start = w.text.len;
-                            w.note_ids[w.note_id_count].end = SIZE_MAX;
-                            w.note_ids[w.note_id_count].depth = w.depth;
-                            ++w.note_id_count;
-                        }
+                    const char* idv = NULL; size_t idlen = 0;
+                    if (attr_value(html + at, html + end, "id", &idv, &idlen) ||
+                        attr_value(html + at, html + end, "xml:id", &idv, &idlen) ||
+                        attr_value(html + at, html + end, "name", &idv, &idlen)) {
+                        char dec[HTML_NOTE_ID_CAP];
+                        size_t dlen = decode_xml_entities_copy(idv, idlen, dec, sizeof(dec));
+                        size_t id_pos = w.text.len + (!w.active && w.text.count ? 1 : 0);
+                        (void)note_push_id(&w, dec, dlen, id_pos, SIZE_MAX, w.depth);
                     }
                 }
                 if (!closing && (name_equal(name, "img") || name_equal(name, "image") ||
@@ -1041,6 +1254,10 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                     memcpy(copy, ext->text, ext->len);
                     copy[ext->len] = 0;
                     notes[used].marker_offset = w.note_refs[r].marker;
+                    notes[used].marker_len = w.note_refs[r].marker_len;
+                    if (w.note_refs[r].image < 0)
+                        expand_note_marker_brackets(w.text.utf8, w.text.len,
+                                                    &notes[used].marker_offset, &notes[used].marker_len);
                     notes[used].text_len = ext->len;
                     notes[used].image = w.note_refs[r].image;
                     notes[used].owned_text = copy;
@@ -1053,14 +1270,46 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                 for (size_t i = 0; i < w.note_id_count; ++i) {
                     if (strcmp(w.note_refs[r].id, w.note_ids[i].id)) continue;
                     size_t start = w.note_ids[i].start, end = w.note_ids[i].end == SIZE_MAX ? w.text.len : w.note_ids[i].end;
+                    // 空锚点 (<a id="n1"></a>) 或仅包住注号本身 (<a id="n1">[1]</a>) 时，延展到注释正文。
+                    // Empty anchor or marker-only target (<a id="n1">[1]</a>): advance to the real note body text.
+                    bool marker_only = end > start && note_is_short_badge(w.text.utf8 + start, end - start);
+                    if ((end <= start || marker_only) && (marker_only ? end : start) < w.text.len) {
+                        size_t scan = marker_only ? end : start;
+                        while (scan < w.text.len && (w.text.utf8[scan] == ' ' || w.text.utf8[scan] == '\t' ||
+                               w.text.utf8[scan] == '\r' || w.text.utf8[scan] == ':' ||
+                               (scan + 3 <= w.text.len && !memcmp(w.text.utf8 + scan, "\xef\xbc\x9a", 3)))) {
+                            scan += (w.text.utf8[scan] == '\xef') ? 3 : 1;
+                        }
+                        if (scan < w.text.len && w.text.utf8[scan] != '\n') {
+                            size_t p = scan;
+                            while (p < w.text.len && w.text.utf8[p] != '\n') ++p;
+                            if (p > scan) { start = scan; end = p; }
+                        } else if (scan < w.text.len) {
+                            size_t next_line = scan;
+                            while (next_line < w.text.len && (w.text.utf8[next_line] == '\n' || w.text.utf8[next_line] == ' ' ||
+                                   w.text.utf8[next_line] == '\r' || w.text.utf8[next_line] == '\t')) ++next_line;
+                            if (next_line < w.text.len) {
+                                size_t p = next_line;
+                                while (p < w.text.len && w.text.utf8[p] != '\n') ++p;
+                                if (p > next_line && !note_is_short_badge(w.text.utf8 + next_line, p - next_line)) {
+                                    start = next_line;
+                                    end = p;
+                                }
+                            }
+                        }
+                    }
                     while (start < end && (w.text.utf8[start] == ' ' || w.text.utf8[start] == '\n' ||
                                            w.text.utf8[start] == '\r' || w.text.utf8[start] == '\t')) ++start;
                     while (end > start && (w.text.utf8[end - 1] == ' ' || w.text.utf8[end - 1] == '\n' ||
                                            w.text.utf8[end - 1] == '\r' || w.text.utf8[end - 1] == '\t')) --end;
                     if (end <= start) break;
                     if (w.note_refs[r].marker >= start && w.note_refs[r].marker < end) break;
-                    if (end - start > 2048) break;
+                    if (end - start > HTML_NOTE_TEXT_MAX) break;
                     notes[used].marker_offset = w.note_refs[r].marker;
+                    notes[used].marker_len = w.note_refs[r].marker_len;
+                    if (w.note_refs[r].image < 0)
+                        expand_note_marker_brackets(w.text.utf8, w.text.len,
+                                                    &notes[used].marker_offset, &notes[used].marker_len);
                     notes[used].text_start = start;
                     notes[used].text_len = end - start;
                     notes[used].image = w.note_refs[r].image;
@@ -1073,10 +1322,14 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
         }
     }
     *out = w.text;
+    free(w.note_refs);
+    free(w.note_ids);
     free(w.ancestors);
     free(w.rules);
     return ESP_OK;
 fail:
+    free(w.note_refs);
+    free(w.note_ids);
     free(w.ancestors);
     free(w.rules);
     html_text_free(&w.text);
@@ -1174,6 +1427,199 @@ static size_t skip_element(const char* html, size_t len, size_t pos, const char*
     return len;
 }
 
+static bool note_extract_block_stop(const char* t) {
+    return block_tag(t) || !strcmp(t, "dd") || !strcmp(t, "dt") ||
+           !strcmp(t, "aside") || !strcmp(t, "section");
+}
+
+static char* note_extract_range_text(const char* html, size_t scan_start, size_t content_end, size_t* text_len) {
+    char* out = heap_caps_malloc(HTML_NOTE_TEXT_MAX + 1, PSRAM_CAPS);
+    if (!out) return NULL;
+    size_t used = 0;
+    bool pending_space = false;
+    for (size_t p = scan_start; p < content_end;) {
+        if (html[p] == '<') {
+            bool cl;
+            size_t ns = 0, e = 0;
+            char t[16];
+            if (!tag_bounds(html, content_end, p, &cl, &ns, &e, t, sizeof(t))) break;
+            (void)ns;
+            if (!cl && (!strcmp(t, "script") || !strcmp(t, "style"))) {
+                p = skip_element(html, content_end, p, t);
+                continue;
+            }
+            if (!cl && !strcmp(t, "a")) {
+                size_t ne = ns;
+                while (ne < e && name_char((unsigned char)html[ne])) ++ne;
+                const char* ah = NULL;
+                size_t ah_len = 0;
+                if (note_is_backlink_attr(html + ne, html + e) ||
+                    (attr_value(html + ne, html + e, "href", &ah, &ah_len) && ah_len && memchr(ah, '#', ah_len))) {
+                    p = skip_element(html, content_end, p, t);
+                    continue;
+                }
+            }
+            p = e + 1;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t n = html[p] == '&' ? entity(html + p, content_end - p, &cp) : 0;
+        if (!n) n = utf8(html + p, content_end - p, &cp);
+        if (!n) { ++p; continue; }
+        p += n;
+        if (cp == 0xa0 || (cp < 128 && ascii_space((unsigned char)cp))) {
+            if (used) pending_space = true;
+            continue;
+        }
+        if (cp == 0x200b || cp == 0x200c || cp == 0x200d || cp == 0x2060 || cp == 0xfeff) continue;
+        char bytes[4];
+        size_t bytes_len;
+        if (cp < 0x80) { bytes[0] = (char)cp; bytes_len = 1; }
+        else if (cp < 0x800) {
+            bytes[0] = (char)(0xc0 | (cp >> 6)); bytes[1] = (char)(0x80 | (cp & 63)); bytes_len = 2;
+        } else if (cp < 0x10000) {
+            bytes[0] = (char)(0xe0 | (cp >> 12)); bytes[1] = (char)(0x80 | ((cp >> 6) & 63));
+            bytes[2] = (char)(0x80 | (cp & 63)); bytes_len = 3;
+        } else {
+            bytes[0] = (char)(0xf0 | (cp >> 18)); bytes[1] = (char)(0x80 | ((cp >> 12) & 63));
+            bytes[2] = (char)(0x80 | ((cp >> 6) & 63)); bytes[3] = (char)(0x80 | (cp & 63));
+            bytes_len = 4;
+        }
+        if (used + bytes_len + 1 > HTML_NOTE_TEXT_MAX) break;
+        if (pending_space && used) out[used++] = ' ';
+        pending_space = false;
+        memcpy(out + used, bytes, bytes_len);
+        used += bytes_len;
+    }
+    while (used && out[used - 1] == ' ') --used;
+    out[used] = 0;
+    if (!used) { free(out); return NULL; }
+    if (text_len) *text_len = used;
+    return out;
+}
+
+static char* note_extract_following_block(const char* html, size_t limit, size_t after, size_t* text_len) {
+    size_t stop = limit, scan = after;
+    while (scan < limit) {
+        if (html[scan] != '<') { ++scan; continue; }
+        bool cl;
+        size_t ns = 0, e = 0;
+        char t[16];
+        if (!tag_bounds(html, limit, scan, &cl, &ns, &e, t, sizeof(t))) break;
+        (void)ns;
+        if (note_extract_block_stop(t)) { stop = scan; break; }
+        scan = e + 1;
+    }
+    if (stop > after) {
+        size_t slen = 0;
+        char* s = note_extract_range_text(html, after, stop, &slen);
+        if (s) {
+            size_t skip = 0;
+            while (skip < slen && (s[skip] == ' ' || s[skip] == ':' || s[skip] == '.' ||
+                   (skip + 3 <= slen && !memcmp(s + skip, "\xef\xbc\x9a", 3)))) {
+                skip += (s[skip] == '\xef') ? 3 : 1;
+            }
+            if (skip < slen && !note_is_short_badge(s + skip, slen - skip)) {
+                if (skip) { memmove(s, s + skip, slen - skip + 1); slen -= skip; }
+                if (text_len) *text_len = slen;
+                return s;
+            }
+            free(s);
+        }
+    }
+    size_t next_open = SIZE_MAX, next_end = limit;
+    scan = stop;
+    while (scan < limit) {
+        if (html[scan] != '<') { ++scan; continue; }
+        bool cl;
+        size_t ns = 0, e = 0;
+        char t[16];
+        if (!tag_bounds(html, limit, scan, &cl, &ns, &e, t, sizeof(t))) break;
+        (void)ns;
+        if (!cl && (!strcmp(t, "p") || !strcmp(t, "dd") || !strcmp(t, "div") || !strcmp(t, "li"))) {
+            next_open = e + 1;
+            size_t s2 = next_open;
+            while (s2 < limit) {
+                if (html[s2] != '<') { ++s2; continue; }
+                bool cl2;
+                size_t ns2 = 0, e2 = 0;
+                char t2[16];
+                if (!tag_bounds(html, limit, s2, &cl2, &ns2, &e2, t2, sizeof(t2))) break;
+                (void)ns2;
+                if (note_extract_block_stop(t2)) { next_end = s2; break; }
+                s2 = e2 + 1;
+            }
+            break;
+        }
+        if (cl && (!strcmp(t, "aside") || !strcmp(t, "section") || !strcmp(t, "body"))) break;
+        scan = e + 1;
+    }
+    if (next_open != SIZE_MAX && next_end > next_open) {
+        size_t slen = 0;
+        char* s = note_extract_range_text(html, next_open, next_end, &slen);
+        if (s && !note_is_short_badge(s, slen)) {
+            if (text_len) *text_len = slen;
+            return s;
+        }
+        free(s);
+    }
+    return NULL;
+}
+
+static char* html_extract_id_text_body(const char* html, size_t len, size_t tag_start, size_t tag_end,
+                                       const char* tag, size_t* text_len) {
+    bool empty_anchor = (tag_end > tag_start && html[tag_end - 1] == '/');
+    const size_t window = 32768;
+    size_t limit = len - tag_end - 1 < window ? len : tag_end + 1 + window;
+    size_t scan_start = tag_end + 1, content_end = limit, after_close = limit;
+    if (!empty_anchor) {
+        size_t depth = 1, scan = scan_start;
+        while (scan < limit) {
+            if (html[scan] != '<') { ++scan; continue; }
+            bool cl;
+            size_t ns = 0, e = 0;
+            char t[16];
+            if (!tag_bounds(html, limit, scan, &cl, &ns, &e, t, sizeof(t))) break;
+            (void)ns;
+            if (!strcmp(t, tag)) {
+                if (cl) {
+                    if (--depth == 0) { content_end = scan; after_close = e + 1; break; }
+                } else if (!(e > scan && html[e - 1] == '/')) {
+                    ++depth;
+                }
+            }
+            scan = e + 1;
+        }
+        if (scan_start == content_end && (!strcmp(tag, "a") || !strcmp(tag, "span"))) {
+            empty_anchor = true;
+            scan_start = after_close;
+        }
+    } else {
+        after_close = tag_end + 1;
+    }
+    if (empty_anchor) {
+        if (!strcmp(tag, "a") || !strcmp(tag, "span")) {
+            return note_extract_following_block(html, limit, scan_start, text_len);
+        }
+        return NULL;
+    }
+    size_t used = 0;
+    char* out = note_extract_range_text(html, scan_start, content_end, &used);
+    // 若 id 元素里只有注号本身（如 <a id="n39">[39]</a> 正文 / <p id="n39">[39]</p><p>正文</p>），继续取紧随正文。
+    if (!out || note_is_short_badge(out, used)) {
+        size_t flen = 0;
+        char* follow = after_close < limit ? note_extract_following_block(html, limit, after_close, &flen) : NULL;
+        if (follow) {
+            free(out);
+            if (text_len) *text_len = flen;
+            return follow;
+        }
+    }
+    if (!out) return NULL;
+    if (text_len) *text_len = used;
+    return out;
+}
+
 char* html_extract_id_text(const char* html, size_t len, const char* id, size_t* text_len) {
     if (text_len) *text_len = 0;
     if (!html || !id || !id[0]) return NULL;
@@ -1196,13 +1642,11 @@ char* html_extract_id_text(const char* html, size_t len, const char* id, size_t*
         if (!closing) {
             const char* value = NULL;
             size_t value_len = 0;
-            // 属性解析从标签名之后开始（解析器其它调用点也这样传），否则首个空格会吞掉属性名。
-            // Attribute parsing starts after the tag name, matching the parser's other call sites;
-            // starting at the name makes the first space swallow the attribute name.
             size_t name_end = name_start;
             while (name_end < end && name_char((unsigned char)html[name_end])) ++name_end;
             const char* attrs = html + name_end;
             if ((attr_value(attrs, html + end, "id", &value, &value_len) ||
+                 attr_value(attrs, html + end, "xml:id", &value, &value_len) ||
                  attr_value(attrs, html + end, "name", &value, &value_len)) &&
                 value_len == id_len && !memcmp(value, id, id_len)) {
                 tag_start = pos;
@@ -1218,78 +1662,5 @@ char* html_extract_id_text(const char* html, size_t len, const char* id, size_t*
     char tag[16];
     if (!tag_bounds(html, len, tag_start, &closing, &name_start, &tag_end, tag, sizeof(tag))) return NULL;
     (void)name_start;
-    if (tag_end > tag_start && html[tag_end - 1] == '/') return NULL;
-    // 找同名结束标签；窗口有界，避免病态输入扫描整章。
-    // Find the matching close tag with a bounded window so malformed input cannot scan the chapter.
-    const size_t window = 16384;
-    size_t limit = len - tag_end - 1 < window ? len : tag_end + 1 + window;
-    size_t depth = 1, scan = tag_end + 1, content_end = limit;
-    while (scan < limit) {
-        if (html[scan] != '<') { ++scan; continue; }
-        bool cl;
-        size_t ns = 0, e = 0;
-        char t[16];
-        if (!tag_bounds(html, limit, scan, &cl, &ns, &e, t, sizeof(t))) break;
-        (void)ns;
-        if (!strcmp(t, tag)) {
-            if (cl) {
-                if (--depth == 0) { content_end = scan; break; }
-            } else if (!(e > scan && html[e - 1] == '/')) {
-                ++depth;
-            }
-        }
-        scan = e + 1;
-    }
-    char* out = heap_caps_malloc(2049, PSRAM_CAPS);
-    if (!out) return NULL;
-    size_t used = 0;
-    bool pending_space = false;
-    for (size_t p = tag_end + 1; p < content_end;) {
-        if (html[p] == '<') {
-            bool cl;
-            size_t ns = 0, e = 0;
-            char t[16];
-            if (!tag_bounds(html, content_end, p, &cl, &ns, &e, t, sizeof(t))) break;
-            (void)ns;
-            if (!cl && (!strcmp(t, "a") || !strcmp(t, "script") || !strcmp(t, "style"))) {
-                p = skip_element(html, content_end, p, t);
-                continue;
-            }
-            p = e + 1;
-            continue;
-        }
-        uint32_t cp = 0;
-        size_t n = html[p] == '&' ? entity(html + p, content_end - p, &cp) : 0;
-        if (!n) n = utf8(html + p, content_end - p, &cp);
-        if (!n) { ++p; continue; }
-        p += n;
-        if (cp == 0xa0 || (cp < 128 && ascii_space((unsigned char)cp))) {
-            if (used) pending_space = true;
-            continue;
-        }
-        if (cp == 0x200b || cp == 0xfeff) continue;
-        char bytes[4];
-        size_t bytes_len;
-        if (cp < 0x80) { bytes[0] = (char)cp; bytes_len = 1; }
-        else if (cp < 0x800) {
-            bytes[0] = (char)(0xc0 | (cp >> 6)); bytes[1] = (char)(0x80 | (cp & 63)); bytes_len = 2;
-        } else if (cp < 0x10000) {
-            bytes[0] = (char)(0xe0 | (cp >> 12)); bytes[1] = (char)(0x80 | ((cp >> 6) & 63));
-            bytes[2] = (char)(0x80 | (cp & 63)); bytes_len = 3;
-        } else {
-            bytes[0] = (char)(0xf0 | (cp >> 18)); bytes[1] = (char)(0x80 | ((cp >> 12) & 63));
-            bytes[2] = (char)(0x80 | ((cp >> 6) & 63)); bytes[3] = (char)(0x80 | (cp & 63));
-            bytes_len = 4;
-        }
-        if (used + bytes_len + 1 > 2048) break;
-        if (pending_space && used) out[used++] = ' ';
-        pending_space = false;
-        memcpy(out + used, bytes, bytes_len);
-        used += bytes_len;
-    }
-    while (used && out[used - 1] == ' ') --used;
-    out[used] = 0;
-    if (!used) { free(out); return NULL; }
-    if (text_len) *text_len = used;
-    return out;
+    return html_extract_id_text_body(html, len, tag_start, tag_end, tag, text_len);
 }

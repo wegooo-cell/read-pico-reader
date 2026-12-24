@@ -207,7 +207,8 @@ bool book_name_from_path(const char *path,char *title,size_t title_cap,char *aut
     const char *base=strrchr(path,'/');base=base?base+1:path;
     name_span_t s={base,strlen(base)},auth={0};
     const char *dot=strrchr(base,'.');
-    if(dot&&dot!=base&&(!strcasecmp(dot,".epub")||!strcasecmp(dot,".txt")))s.n=(size_t)(dot-base);
+    if(dot&&dot!=base&&(!strcasecmp(dot,".epub")||!strcasecmp(dot,".txt")||
+        !strcasecmp(dot,".mobi")||!strcasecmp(dot,".azw3")||!strcasecmp(dot,".fb2")))s.n=(size_t)(dot-base);
     s=name_trim(s);name_span_t candidate=s,body;size_t at;
     // 系统复制的“_副本”不阻碍来源识别，但普通书名中的同字样保持不变。
     // A copied "_副本" suffix may follow a source marker; leave the same text in ordinary titles alone.
