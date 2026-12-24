@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.5.0-beta.5",
+  "version": "0.5.0-beta.6",
   "project": "Kiikoread_Metalio_S31",
   "board": "Metalio-EINK4-Plus-S31",
   "layout": "metalio-s31-single-main-v1",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.5.bin",
-  "size": 5462032,
-  "sha256": "daf361150a2c2566c50437b8464b7c858498864af5b8ac90c0f73d42e04267f7",
-  "notes": "S31 0.5.0-beta.5：同步弹出脚注、MOBI/AZW3/FB2与4套排版预设；新增「脚注显示」开关并关闭归位；章节名去尾注；背景裁顶/缩放预览；二级菜单单次去残影与精简进度线底栏；修复深睡挂载与拼贴解锁全刷。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.6.bin",
+  "size": 5405152,
+  "sha256": "be7249788443b9aa7d61a459cf4ca0ea42a539fff4f66e9aef4a70b772e4d068",
+  "notes": "S31 0.5.0-beta.6：修复深睡唤醒挂载失败与误全刷；提速背景翻页；移除触控音效释放内存修复Wi-Fi登录（保留震动）；优化进出书缓存并缩短星瞳云校时卡顿。"
 }
