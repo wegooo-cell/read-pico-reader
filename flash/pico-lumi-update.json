@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.11",
+  "version": "0.5.0-beta.12",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.11.bin",
-  "size": 4939856,
-  "sha256": "a80bc177b12d402ef4791c1af56294a8d788f20cbd2ff0adb9c4ca10d7ea6879",
-  "notes": "阅读背景避让状态栏：新增纯白裁顶与避让缩放双方案，预览可实时切换。\n正文区对齐无背景波形，改善有背景时普通与水波纹翻页残影。\n新增「脚注显示」开关：关闭后回收空位并重排正文，保留字距对齐。\n状态栏章节名自动过滤尾部脚注标记，修复回滚与预览层级问题。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.12.bin",
+  "size": 4939520,
+  "sha256": "df13e2d99a9e840554f68d51a4c62c24a456ef14fea392d0b82597789b080658",
+  "notes": "修复「阅星瞳 APP 导入」提示后台任务创建失败：\n静态波形、字体槽位与同步缓冲迁至 PSRAM，释放约 43.75 KiB 内部 SRAM；\n联网前收敛封面/头像解码任务并清缓存，减少内部堆碎片；\n压缩同步任务栈帧并支持 24 KiB 重试与 16 KiB 内部栈安全回退。"
 }
