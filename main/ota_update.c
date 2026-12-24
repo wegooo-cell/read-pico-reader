@@ -13,6 +13,9 @@
 #endif
 #include "ota_update.h"
 #include "kiiko_board_config.h"
+#if KIIKO_BOARD_METALIO47 && defined(KIIKO_S31_SINGLE_READER) && KIIKO_S31_SINGLE_READER
+#include "ota_online.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,6 +200,11 @@ esp_err_t pico_ota_install(const char *path, char *message, size_t message_size)
 }
 
 void pico_ota_confirm_running(void) {
+#if KIIKO_BOARD_METALIO47 && defined(KIIKO_S31_SINGLE_READER) && KIIKO_S31_SINGLE_READER
+    // 平台 OTA 的 pending 时间戳在硬件、显示与触摸均通过后转正；版本不符时保留待确认。
+    // Promote the platform pending stamp only after hardware/display/touch succeed and the version matches.
+    (void)pico_platform_ota_confirm(esp_app_get_description()->version);
+#endif
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
     if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK ||

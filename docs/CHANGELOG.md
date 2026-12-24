@@ -1,3 +1,11 @@
+## S31 双来源 OTA 接入（未发布）
+
+- 维护模式与 Pico 一样区分两个独立来源：官方「GitHub OTA」保留 GitHub Pages 清单、版本号比较及原有安装/校验路径；自建平台「Algorithnm OTA」读取固定接口 `http://wall.smn.icu:52166/firmware/latest`，按平台 `publishedAt` 判断升级与回滚，校验应用来源、大小、SHA-256、芯片与项目/版本后才写入 S31 单阅读器分区。两来源分别显示确认状态，平台安装才更新 Algorithnm 时间戳。
+- S31 的 Algorithnm OTA 下载进度页新增两行慢速提示：“因设备硬件限制，OTA速度不佳，请耐心等待。感谢Algorithnm提供的 OTA 服务。”，并补齐维护字库字形。
+- 对照 CloudZao 上游 S31 网络实现，维护 STA 启动前关闭省电并限定 802.11b/g/n（关闭11ax）；实测首次关联更稳定，但吞吐仍约 9–12 KB/s，无线链路瓶颈未由该档位解决。
+- 下载使用平台 `urls.app`；直链不支持 Range 时断流后从零重试。进度改为 1% 刷新（旧版每 10% 才更新，弱网前约 50 秒一直显示 0%）；维护 STA 关联后关闭 WiFi 省电；Algorithnm 平台下载时限延长到 20 分钟，并记录下载阶段日志。安装前保存待确认时间戳与版本；整包校验与写入成功后由维护程序直接转正（兼容无转正回调的已发布 beta.5 阅读器），失败清除，不把旧版本误确认。
+- English: The S31 maintenance app now exposes independent GitHub OTA and Algorithnm OTA entries like Pico. GitHub keeps its official manifest, version ordering, checksum and download path. Algorithnm uses the pinned platform feed, orders updates/rollbacks by `publishedAt`, verifies the app URL, size, SHA-256 and S31 image identity before writing the single reader slot, restarts non-resumable downloads safely, and records the confirmed stamp only after a verified installation. Installing from GitHub never alters the Algorithnm stamp. No platform key is embedded.
+
 ## S31 0.5.0 Beta 5
 
 - 同步弹出脚注（浮卡、三角指向、紧凑圆形角标、学术注词条弱化与长注分页）、MOBI/AZW3/FB2 支持、4 套排版预设及未开书作者读取。

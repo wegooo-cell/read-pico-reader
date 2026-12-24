@@ -40,6 +40,9 @@
 #if KIIKO_BOARD_METALIO47
 #define UPDATE_PATH "/sdcard/Metalio-S31-update.bin"
 #define MAINTENANCE_BRAND "KIIKOREAD S31"
+// Algorithnm OTA 下载进度页提示（仅 S31 平台 OTA）。/ Slow-link notice for S31 Algorithnm OTA download progress only.
+#define OTA_SLOW_NOTICE_1 "因设备硬件限制，OTA速度不佳，请耐心等待。"
+#define OTA_SLOW_NOTICE_2 "感谢Algorithnm提供的 OTA 服务。"
 #define UPDATE_CHIP ESP_CHIP_ID_ESP32S31
 #else
 #define UPDATE_PATH "/sdcard/Pico-update.bin"
@@ -83,7 +86,9 @@ typedef enum {
     MENU_DOT,
 #endif
     MENU_GITHUB,
-#if !KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47
+    MENU_S31_PLATFORM,
+#else
     MENU_AP,
 #endif
     MENU_READER, MENU_ROWS
@@ -356,7 +361,13 @@ static void render_screen(const char *title, const char *detail, bool buttons, b
     epd_fill_rect((EpdRect){48, 266, 588, 236}, 0xee, s_hw.framebuffer);
     epd_fill_rect((EpdRect){48, 266, 5, 236}, 0x55, s_hw.framebuffer);
     draw_hanzi(73, 282, 36, title, 0);
-    draw_hanzi(73, 330, 27, detail, 0x44);
+#if KIIKO_BOARD_METALIO47
+    if (progress && !strcmp(detail, OTA_SLOW_NOTICE_1)) {
+        draw_hanzi(73, 330, 27, detail, 0);
+        draw_hanzi(73, 368, 27, OTA_SLOW_NOTICE_2, 0);
+    } else
+#endif
+        draw_hanzi(73, 330, 27, detail, 0x44);
     if (progress) {
         epd_fill_rect((EpdRect){PROGRESS_X, PROGRESS_Y, PROGRESS_WIDTH, PROGRESS_HEIGHT}, 0xff, s_hw.framebuffer);
         epd_draw_rect((EpdRect){PROGRESS_X - 2, PROGRESS_Y - 2, PROGRESS_WIDTH + 4, PROGRESS_HEIGHT + 4}, 0,
@@ -376,7 +387,12 @@ static void render_screen(const char *title, const char *detail, bool buttons, b
 #if !KIIKO_BOARD_METALIO47
             s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_MINDRESET ? "确认 OTA 安装" : "Dot OTA",
 #endif
+#if KIIKO_BOARD_METALIO47
             s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_GITHUB ? "确认 OTA 安装" : "GitHub OTA",
+            s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "确认 OTA 安装" : "Algorithnm OTA",
+#else
+            s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_GITHUB ? "确认 OTA 安装" : "GitHub OTA",
+#endif
 #if !KIIKO_BOARD_METALIO47
             "热点上传",
 #endif
@@ -387,6 +403,9 @@ static void render_screen(const char *title, const char *detail, bool buttons, b
                                     "连接已保存的网络并检查更新",
 #endif
                                     "连接已保存的网络并检查更新",
+#if KIIKO_BOARD_METALIO47
+                                    "连接已保存的网络并检查更新",
+#endif
 #if !KIIKO_BOARD_METALIO47
                                     "连接本机热点后在浏览器安装",
 #endif
@@ -419,7 +438,8 @@ static void begin_progress(const char *title, const char *detail) {
 
 static void update_progress(size_t done, size_t total) {
     if (!s_display || !total) return;
-    const unsigned percent = done >= total ? 100 : (unsigned)(done * 10 / total) * 10;
+    // 1% 粒度更新，避免慢速网络在前 10% 长时间显示 0%。/ Update every 1% so slow links do not sit at 0% for the first tenth.
+    const unsigned percent = done >= total ? 100 : (unsigned)((uint64_t)done * 100 / total);
     if (percent == s_progress) return;
     const int old_width = PROGRESS_WIDTH * s_progress / 100;
     const int new_width = PROGRESS_WIDTH * percent / 100;
@@ -562,7 +582,11 @@ static const char *ota_source_label(void) {
     if (s_offer.local) return "本地测试源";
     if (s_offer.source == PICO_UPDATE_SOURCE_MINDRESET) return "Dot 更新源";
 #endif
+#if KIIKO_BOARD_METALIO47
+    return s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "Algorithnm OTA" : "GitHub 更新源";
+#else
     return "GitHub 更新源";
+#endif
 }
 
 static esp_err_t check_ota(pico_update_source_t source) {
@@ -581,7 +605,11 @@ static esp_err_t check_ota(pico_update_source_t source) {
     result = maintenance_online_check(source, current, &s_offer, &s_ota_ready);
     if (result == ESP_OK) {
         if (s_ota_ready) {
+#if KIIKO_BOARD_METALIO47
+            const char *title = source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "发现 Algorithnm OTA" : "发现 GitHub OTA";
+#else
             const char *title = "发现 GitHub OTA";
+#endif
 #if !KIIKO_BOARD_METALIO47
             if (s_offer.local) title = "发现本地 OTA";
             else if (source == PICO_UPDATE_SOURCE_MINDRESET) title = "发现 Dot OTA";
@@ -599,7 +627,11 @@ static esp_err_t install_ota(void) {
         read_pico_sd_start_probe();
         return ESP_ERR_INVALID_STATE;
     }
+#if KIIKO_BOARD_METALIO47
+    begin_progress("正在下载 OTA", s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? OTA_SLOW_NOTICE_1 : ota_source_label());
+#else
     begin_progress("正在下载 OTA", ota_source_label());
+#endif
     esp_err_t result = connect_for_ota();
     if (result != ESP_OK) return result;
 
@@ -623,7 +655,19 @@ static esp_err_t install_ota(void) {
         if (!parse_digest(release->sha256, digest) || fseek(image, 0, SEEK_SET) != 0) result = ESP_ERR_INVALID_CRC;
         else {
             ESP_LOGI(TAG, "下载完成，正在检查完整性");
-            result = install_checked_file(image, release->size, digest);
+#if KIIKO_BOARD_METALIO47
+            // 平台 OTA 在写入唯一的阅读器分区前记录待确认时间戳与版本；安装失败则清除待确认。
+            // Remember the platform stamp/version before touching the only reader slot; drop it on failure.
+            if (s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                result = pico_platform_ota_mark_pending(release->published_at, release->version);
+#endif
+            if (result == ESP_OK) result = install_checked_file(image, release->size, digest);
+#if KIIKO_BOARD_METALIO47
+            if (result == ESP_OK && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                result = pico_platform_ota_confirm_install(release->published_at);
+            if (result != ESP_OK && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                (void)pico_platform_ota_clear_pending();
+#endif
         }
     }
     fclose(image);
@@ -678,8 +722,13 @@ void app_main(void) {
         epd_poweroff();
     }
     screen("请选择操作", "升级会保留设置和书籍", true);
+#if KIIKO_BOARD_METALIO47
+    ESP_LOGI(TAG, "TF: %s plus %s. USB console: T card, G GitHub OTA, A Algorithnm OTA, R reader.",
+             UPDATE_PATH, UPDATE_CHECKSUM);
+#else
     ESP_LOGI(TAG, "TF: %s plus %s. USB console: T card, G GitHub OTA, R reader.",
              UPDATE_PATH, UPDATE_CHECKSUM);
+#endif
 #if !KIIKO_BOARD_METALIO47
     ESP_LOGI(TAG, "O Dot OTA, W access point");
 #endif
@@ -703,13 +752,20 @@ void app_main(void) {
         else if (ch == 'o' || ch == 'O') action = MENU_DOT;
 #endif
         else if (ch == 'g' || ch == 'G') action = MENU_GITHUB;
-#if !KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47
+        else if (ch == 'a' || ch == 'A') action = MENU_S31_PLATFORM;
+#else
         else if (ch == 'w' || ch == 'W') action = MENU_AP;
 #endif
         else if (ch == 'r' || ch == 'R') action = MENU_READER;
         if (action >= 0 && claim()) {
             esp_err_t err = ESP_OK;
+#if KIIKO_BOARD_METALIO47
+            pico_update_source_t source = action == MENU_GITHUB ? PICO_UPDATE_SOURCE_GITHUB :
+                action == MENU_S31_PLATFORM ? PICO_UPDATE_SOURCE_S31_PLATFORM : PICO_UPDATE_SOURCE_NONE;
+#else
             pico_update_source_t source = action == MENU_GITHUB ? PICO_UPDATE_SOURCE_GITHUB : PICO_UPDATE_SOURCE_NONE;
+#endif
 #if !KIIKO_BOARD_METALIO47
             if (action == MENU_DOT) source = PICO_UPDATE_SOURCE_MINDRESET;
 #endif

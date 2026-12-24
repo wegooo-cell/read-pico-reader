@@ -7,6 +7,12 @@
 #include "epd_lcd.h"
 #include "output_lcd/lcd_driver.h"
 
+// 0.5.0 公开同步快照未包含私有 epdiy 的最小相位节拍钩子；保留弱定义以便公开驱动可链接，
+// 当匹配的私有驱动提供强符号时由链接器自动覆盖。未提供时保持驱动原有默认节拍。
+// The public sync snapshot has no private minimum-phase pacing hook. Keep a weak fallback so the
+// public driver links; a matching private driver strong definition overrides it automatically.
+__attribute__((weak)) void epd_lcd_set_min_phase_us(int us) { (void)us; }
+
 static int clock_mhz = 20;
 static int s_full_frame_target_us = 12000;
 static int s_fast_frame_target_us = 12000;

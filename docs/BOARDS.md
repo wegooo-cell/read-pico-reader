@@ -28,7 +28,7 @@ Pico 0.5.0 Beta uses one main application and an independent maintenance app. Th
 
 ### S31 0.5.0 本地安装
 
-S31 0.5.0 使用新的 `rescue`、`reader`、`font` 单主程序布局，保留板末尾的 `coredump`。旧 S31 首次安装须先导出配置、进度、书签和机内书籍，记录逐机 VCOM，再以 USB 清除板载 Flash 并写入五个镜像。保留 TF 卡数据；原 `/flash/books/` 下的文件按原目录结构放入 `/sdcard/books/Metalio-Internal/`，再从设置中恢复备份。首次开机进入维护模式，选择「返回阅读器」。后续从设置进入维护模式，用 TF 应用包或 S31 独立 GitHub Pages OTA 升级。TF 包包含应用和 SHA-256 文件。
+S31 0.5.0 使用新的 `rescue`、`reader`、`font` 单主程序布局，保留板末尾的 `coredump`。旧 S31 首次安装须先导出配置、进度、书签和机内书籍，记录逐机 VCOM，再以 USB 清除板载 Flash 并写入五个镜像。保留 TF 卡数据；原 `/flash/books/` 下的文件按原目录结构放入 `/sdcard/books/Metalio-Internal/`，再从设置中恢复备份。首次开机进入维护模式，选择「返回阅读器」。后续从设置进入维护模式，用 TF 应用包、官方「GitHub OTA」或自建平台「Algorithnm OTA」升级（后者固定读取 `http://wall.smn.icu:52166/firmware/latest`，详见 [S31 双来源 OTA](S31_OTA_PLATFORM.md)）。TF 包包含应用和 SHA-256 文件。
 
 S31 0.5.0 的首次引导、首页、书架、文件管理、传书、设置与全屏阅读采用公开的 PICO 0.5.0 Beta 6 页面。设置首页用左右滑动或数字页码翻页，连接与通用页提供触摸振动选项，锁屏与电源页提供前光设置。下拉菜单的两条前光滑杆分别显示亮度和暖光比例，点太阳图标开关前光。主页面模块区域和水波纹通过 S31 的显示接口输出，普通主页切换使用 192 行预填。
 
