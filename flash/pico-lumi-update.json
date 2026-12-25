@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.6.0-beta.1",
+  "version": "0.6.0-beta.2",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.6.0-beta.1.bin",
-  "size": 4952288,
-  "sha256": "4b8841f9656d5ebbb60f2e64f01515077d4d4fb41aa81b2abca6ea0349864768",
-  "notes": "1. 目录百分比跳转精准对应章节号与章节名，滑块切页不关弹窗，支持「返回/确定」；\n2. 修复大书籍内开启阅读背景提示内存不足；\n3. 支持 250MB 级大型漫画 EPUB（ZIP64、扩容条目与直连图片页）；\n4. 修复磁吸保护壳盖歪或晃动导致连续误翻页并放行自动锁屏。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.6.0-beta.2.bin",
+  "size": 4961728,
+  "sha256": "23011b9c45b064c4a0ecc3d25336727a9898a366c256979a2b1cacb102483f2a",
+  "notes": "1. 目录新增「全书搜索」，流式检索标题与正文，定位预览支持「返回搜索 / 跳转到该页」；\n2. 修复大单章分段 EPUB 书封/票根锁屏或重进后进度丢失；\n3. 修复大书翻页变慢与开背景内存不足，恢复原版触控手感；\n4. 优化目录百分比跳转，支持 250MB 漫画 EPUB。"
 }
