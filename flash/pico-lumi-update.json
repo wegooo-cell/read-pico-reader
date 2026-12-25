@@ -3,10 +3,10 @@
   "board": "RDP-G01-W",
   "project": "Read_Pico_Lumi",
   "layout": "pico-lumi-rescue-v1",
-  "version": "0.5.0-beta.12",
+  "version": "0.6.0-beta.1",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.5.0-beta.12.bin",
-  "size": 4939520,
-  "sha256": "df13e2d99a9e840554f68d51a4c62c24a456ef14fea392d0b82597789b080658",
-  "notes": "修复「阅星瞳 APP 导入」提示后台任务创建失败：\n静态波形、字体槽位与同步缓冲迁至 PSRAM，释放约 43.75 KiB 内部 SRAM；\n联网前收敛封面/头像解码任务并清缓存，减少内部堆碎片；\n压缩同步任务栈帧并支持 24 KiB 重试与 16 KiB 内部栈安全回退。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Pico-Lumi-update-0.6.0-beta.1.bin",
+  "size": 4952288,
+  "sha256": "4b8841f9656d5ebbb60f2e64f01515077d4d4fb41aa81b2abca6ea0349864768",
+  "notes": "1. 目录百分比跳转精准对应章节号与章节名，滑块切页不关弹窗，支持「返回/确定」；\n2. 修复大书籍内开启阅读背景提示内存不足；\n3. 支持 250MB 级大型漫画 EPUB（ZIP64、扩容条目与直连图片页）；\n4. 修复磁吸保护壳盖歪或晃动导致连续误翻页并放行自动锁屏。"
 }
