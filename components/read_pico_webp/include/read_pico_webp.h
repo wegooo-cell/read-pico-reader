@@ -42,7 +42,7 @@ bool read_pico_webp_info(const uint8_t *data, size_t size, read_pico_webp_info_t
 bool read_pico_webp_rgb565(const uint8_t *data, size_t size, size_t max_pixels,
                            uint8_t **out, unsigned *width, unsigned *height);
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 /// Decode a straight-alpha RGBA plane for transparent PICO lock covers. The caller frees *out.
 bool read_pico_webp_rgba(const uint8_t *data, size_t size, size_t max_pixels,
                          uint8_t **out, unsigned *width, unsigned *height);

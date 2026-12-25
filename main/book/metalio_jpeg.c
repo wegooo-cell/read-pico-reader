@@ -33,44 +33,161 @@ static atomic_uint jpeg_cancel_generation;
 static _Thread_local bool jpeg_last_cancelled, jpeg_progressive_claimed;
 static _Thread_local unsigned jpeg_operation_generation;
 
-// 强缩小时用面积平均保留细线；放大保留双线性，不加锐化或改灰阶。
-// Area averaging retains fine lines on reduction; enlargement remains bilinear with no sharpening/quantization.
-static bool jpeg_scale(const uint8_t *src,unsigned sw,unsigned sh,unsigned stride,
-                       unsigned dw,unsigned dh,uint8_t *out) {
-    if(!src||!out||!sw||!sh||sw>8192||sh>8192||stride<sw||!dw||!dh||dw>1216||dh>1216)return false;
-    book_crop_t c=book_cover_crop(sw,sh,dw,dh);
-    if(!c.width||!c.height||c.x+c.width>sw||c.y+c.height>sh)return false;
-    for(unsigned y=0;y<dh;++y) {
-        if(c.width>=dw && c.height>=dh) {
-            unsigned top=(uint64_t)y*c.height*256/dh,bottom=(uint64_t)(y+1)*c.height*256/dh;
-            for(unsigned x=0;x<dw;++x) {
-                unsigned left=(uint64_t)x*c.width*256/dw,right=(uint64_t)(x+1)*c.width*256/dw;
-                uint64_t sum=0,total=(uint64_t)(right-left)*(bottom-top);
-                for(unsigned sy=top/256;sy<(bottom+255)/256;++sy) {
-                    unsigned a=top>sy*256?top:sy*256,b=bottom<(sy+1)*256?bottom:(sy+1)*256;
-                    const uint8_t *row=src+(size_t)(c.y+sy)*stride+c.x;
-                    for(unsigned sx=left/256;sx<(right+255)/256;++sx) {
-                        unsigned l=left>sx*256?left:sx*256,r=right<(sx+1)*256?right:(sx+1)*256;
-                        sum+=(uint64_t)row[sx]*(r-l)*(b-a);
-                    }
+typedef struct {
+    uint16_t sx0, sx1;
+    uint16_t lw, rw;
+    uint32_t span;
+} jpeg_xspan_t;
+
+typedef struct {
+    uint16_t sx, sx1, fx;
+} jpeg_xbilin_t;
+
+static inline uint8_t rgb_to_gray(const uint8_t *rgb) {
+    return (uint8_t)((77u * rgb[0] + 150u * rgb[1] + 29u * rgb[2] + 128u) >> 8);
+}
+
+static bool build_xspans(unsigned cw, unsigned dw, jpeg_xspan_t *spans, uint32_t *max_span) {
+    uint32_t worst = 0;
+    for (unsigned x = 0; x < dw; ++x) {
+        unsigned left = (unsigned)((uint64_t)x * cw * 256u / dw);
+        unsigned right = (unsigned)((uint64_t)(x + 1) * cw * 256u / dw);
+        unsigned sx0 = left >> 8;
+        unsigned sx1 = (right + 255u) >> 8;
+        unsigned span = right - left;
+        if (!span || sx1 <= sx0) return false;
+        spans[x].sx0 = (uint16_t)sx0;
+        spans[x].sx1 = (uint16_t)sx1;
+        spans[x].span = span;
+        if (sx0 + 1 == sx1) {
+            spans[x].lw = (uint16_t)span;
+            spans[x].rw = 0;
+        } else {
+            spans[x].lw = (uint16_t)((sx0 + 1) * 256u - left);
+            spans[x].rw = (uint16_t)(right - (sx1 - 1) * 256u);
+        }
+        if (span > worst) worst = span;
+    }
+    if (max_span) *max_span = worst;
+    return true;
+}
+
+static inline uint32_t accum_hspan_gray(const uint8_t *row, const jpeg_xspan_t *sp) {
+    if (sp->sx0 + 1 == sp->sx1) return (uint32_t)row[sp->sx0] * sp->lw;
+    uint32_t acc = (uint32_t)row[sp->sx0] * sp->lw;
+    uint32_t mid = 0;
+    for (unsigned sx = sp->sx0 + 1; sx + 1 < sp->sx1; ++sx) mid += row[sx];
+    return acc + (mid << 8) + (uint32_t)row[sp->sx1 - 1] * sp->rw;
+}
+
+static inline uint32_t accum_hspan_rgb(const uint8_t *row, const jpeg_xspan_t *sp) {
+    if (sp->sx0 + 1 == sp->sx1) return (uint32_t)rgb_to_gray(row + (size_t)sp->sx0 * 3u) * sp->lw;
+    uint32_t acc = (uint32_t)rgb_to_gray(row + (size_t)sp->sx0 * 3u) * sp->lw;
+    uint32_t mid = 0;
+    for (unsigned sx = sp->sx0 + 1; sx + 1 < sp->sx1; ++sx)
+        mid += rgb_to_gray(row + (size_t)sx * 3u);
+    return acc + (mid << 8) + (uint32_t)rgb_to_gray(row + (size_t)(sp->sx1 - 1) * 3u) * sp->rw;
+}
+
+// 强缩小时用面积平均保留细线；放大保留双线性，预计算 x 区间并在 RGB 硬解下直读 crop 避免全图回写。
+// Area averaging retains fine lines on reduction; bilinear on enlargement, with precomputed x spans
+// and direct RGB luminance sampling inside crop to avoid full-frame PSRAM read-modify-write.
+static bool jpeg_scale_ex(const uint8_t *src, unsigned sw, unsigned sh, unsigned stride_bytes,
+                          unsigned channels, unsigned dw, unsigned dh, uint8_t *out) {
+    if (!src || !out || !sw || !sh || sw > 8192 || sh > 8192 ||
+        (channels != 1 && channels != 3) || stride_bytes < sw * channels ||
+        !dw || !dh || dw > 1216 || dh > 1216) return false;
+    book_crop_t c = book_cover_crop(sw, sh, dw, dh);
+    if (!c.width || !c.height || c.x + c.width > sw || c.y + c.height > sh) return false;
+    const bool downscale = c.width >= dw && c.height >= dh;
+    if (downscale) {
+        jpeg_xspan_t *xspans = malloc((size_t)dw * sizeof(*xspans));
+        uint32_t *ysum32 = malloc((size_t)dw * sizeof(*ysum32));
+        if (!xspans || !ysum32) { free(xspans); free(ysum32); return false; }
+        uint32_t max_xspan = 0;
+        if (!build_xspans(c.width, dw, xspans, &max_xspan)) { free(xspans); free(ysum32); return false; }
+        uint32_t max_yspan = (uint32_t)(((uint64_t)c.height * 256u + dh - 1u) / dh) + 1u;
+        const bool fit32 = max_xspan <= 3840u && max_yspan <= 3840u;
+        uint64_t *ysum64 = fit32 ? NULL : malloc((size_t)dw * sizeof(*ysum64));
+        if (!fit32 && !ysum64) { free(xspans); free(ysum32); return false; }
+
+        for (unsigned y = 0; y < dh; ++y) {
+            unsigned top = (unsigned)((uint64_t)y * c.height * 256u / dh);
+            unsigned bottom = (unsigned)((uint64_t)(y + 1) * c.height * 256u / dh);
+            unsigned yspan = bottom - top;
+            if (fit32) memset(ysum32, 0, (size_t)dw * sizeof(*ysum32));
+            else memset(ysum64, 0, (size_t)dw * sizeof(*ysum64));
+            unsigned sy_end = (bottom + 255u) >> 8;
+            for (unsigned sy = top >> 8; sy < sy_end; ++sy) {
+                unsigned a = top > (sy << 8) ? top : (sy << 8);
+                unsigned b = bottom < ((sy + 1) << 8) ? bottom : ((sy + 1) << 8);
+                uint32_t bw = b - a;
+                const uint8_t *row = src + (size_t)(c.y + sy) * stride_bytes + (size_t)c.x * channels;
+                if (channels == 1) {
+                    if (fit32) for (unsigned x = 0; x < dw; ++x) ysum32[x] += accum_hspan_gray(row, &xspans[x]) * bw;
+                    else for (unsigned x = 0; x < dw; ++x) ysum64[x] += (uint64_t)accum_hspan_gray(row, &xspans[x]) * bw;
+                } else {
+                    if (fit32) for (unsigned x = 0; x < dw; ++x) ysum32[x] += accum_hspan_rgb(row, &xspans[x]) * bw;
+                    else for (unsigned x = 0; x < dw; ++x) ysum64[x] += (uint64_t)accum_hspan_rgb(row, &xspans[x]) * bw;
                 }
-                out[(size_t)y*dw+x]=(uint8_t)((sum+total/2)/total);
+            }
+            uint8_t *dst = out + (size_t)y * dw;
+            if (fit32) {
+                for (unsigned x = 0; x < dw; ++x) {
+                    uint32_t total = xspans[x].span * yspan;
+                    dst[x] = (uint8_t)((ysum32[x] + total / 2u) / total);
+                }
+            } else {
+                for (unsigned x = 0; x < dw; ++x) {
+                    uint64_t total = (uint64_t)xspans[x].span * yspan;
+                    dst[x] = (uint8_t)((ysum64[x] + total / 2u) / total);
+                }
+            }
+            if ((y & 255u) == 0 && y) vTaskDelay(1);
+        }
+        free(ysum64);
+        free(ysum32);
+        free(xspans);
+        return true;
+    }
+
+    jpeg_xbilin_t *xmap = malloc((size_t)dw * sizeof(*xmap));
+    if (!xmap) return false;
+    for (unsigned x = 0; x < dw; ++x) {
+        int px = (int)(((uint64_t)(2 * x + 1) * c.width * 128u) / dw) - 128;
+        if (px < 0) px = 0;
+        unsigned sx = (unsigned)px >> 8;
+        xmap[x].sx = (uint16_t)sx;
+        xmap[x].sx1 = (uint16_t)(sx + 1 < c.width ? sx + 1 : sx);
+        xmap[x].fx = (uint16_t)(px & 255);
+    }
+    for (unsigned y = 0; y < dh; ++y) {
+        int py = (int)(((uint64_t)(2 * y + 1) * c.height * 128u) / dh) - 128;
+        if (py < 0) py = 0;
+        unsigned sy = (unsigned)py >> 8, fy = (unsigned)py & 255u, sy1 = sy + 1 < c.height ? sy + 1 : sy;
+        const uint8_t *a = src + (size_t)(c.y + sy) * stride_bytes + (size_t)c.x * channels;
+        const uint8_t *b = src + (size_t)(c.y + sy1) * stride_bytes + (size_t)c.x * channels;
+        uint8_t *dst = out + (size_t)y * dw;
+        if (channels == 1) {
+            for (unsigned x = 0; x < dw; ++x) {
+                const jpeg_xbilin_t xm = xmap[x];
+                unsigned n = (a[xm.sx] * (256u - xm.fx) + a[xm.sx1] * xm.fx) * (256u - fy) +
+                             (b[xm.sx] * (256u - xm.fx) + b[xm.sx1] * xm.fx) * fy;
+                dst[x] = (uint8_t)((n + 32768u) >> 16);
             }
         } else {
-            int py=(int)(((uint64_t)(2*y+1)*c.height*128)/dh)-128;
-            if(py<0)py=0;
-            unsigned sy=(unsigned)py/256,fy=(unsigned)py%256,sy1=sy+1<c.height?sy+1:sy;
-            for(unsigned x=0;x<dw;++x) {
-                int px=(int)(((uint64_t)(2*x+1)*c.width*128)/dw)-128;
-                if(px<0)px=0;
-                unsigned sx=(unsigned)px/256,fx=(unsigned)px%256,sx1=sx+1<c.width?sx+1:sx;
-                const uint8_t *a=src+(size_t)(c.y+sy)*stride+c.x,*b=src+(size_t)(c.y+sy1)*stride+c.x;
-                unsigned n=(a[sx]*(256-fx)+a[sx1]*fx)*(256-fy)+(b[sx]*(256-fx)+b[sx1]*fx)*fy;
-                out[(size_t)y*dw+x]=(uint8_t)((n+32768)/65536);
+            for (unsigned x = 0; x < dw; ++x) {
+                const jpeg_xbilin_t xm = xmap[x];
+                unsigned a0 = rgb_to_gray(a + (size_t)xm.sx * 3u), a1 = rgb_to_gray(a + (size_t)xm.sx1 * 3u);
+                unsigned b0 = rgb_to_gray(b + (size_t)xm.sx * 3u), b1 = rgb_to_gray(b + (size_t)xm.sx1 * 3u);
+                unsigned n = (a0 * (256u - xm.fx) + a1 * xm.fx) * (256u - fy) +
+                             (b0 * (256u - xm.fx) + b1 * xm.fx) * fy;
+                dst[x] = (uint8_t)((n + 32768u) >> 16);
             }
         }
-        if((y&63u)==0)vTaskDelay(1);
+        if ((y & 255u) == 0 && y) vTaskDelay(1);
     }
+    free(xmap);
     return true;
 }
 
@@ -83,7 +200,7 @@ static bool jpeg_budget_ok(size_t bytes) {
         bytes<=heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
 }
 
-#define JPEG_PROGRESSIVE_WORK_MAX (3u*1024u*1024u)
+#define JPEG_PROGRESSIVE_WORK_MAX (6u*1024u*1024u)
 #define JPEG_SOFT_DEADLINE_US INT64_C(30000000)
 void metalio_jpeg_cancel(void) { atomic_fetch_add(&jpeg_cancel_generation, 1); }
 bool metalio_jpeg_cancelled(void) { return jpeg_last_cancelled; }
@@ -105,6 +222,7 @@ typedef struct {
     jmp_buf escape;
     uint8_t *gray, *scan_rows;
     uint64_t *sums;
+    void *scale_tmp;
     jpeg_band_t bands[3];
     unsigned band_count, generation;
     size_t work_bytes;
@@ -246,46 +364,61 @@ static uint8_t *jpeg_soft_row(jpeg_soft_t *s,unsigned row) {
     }
     return s->scan_rows+(row%2)*s->jpeg.output_width;
 }
-// 两行灰度窗口直接缩放到目标，保留原面积/双线性规则，不保存整幅源灰度图。
-// Resample from two gray rows with the existing area/bilinear rules, without a full source plane.
+// 两行灰度窗口直接缩放到目标，预计算 x 区间消除三层循环 64 位除法，不保存整幅源灰度图。
+// Resample from two gray rows with precomputed x spans and no full source plane.
 static void jpeg_soft_scale(jpeg_soft_t *s,unsigned dw,unsigned dh) {
     unsigned sw=s->jpeg.output_width,sh=s->jpeg.output_height;
     book_crop_t c=book_cover_crop(sw,sh,dw,dh);
     if(!c.width||!c.height) ERREXIT(&s->jpeg,JERR_BAD_STATE);
-    for(unsigned y=0;y<dh;++y) {
-        jpeg_soft_check(s);
-        if(c.width>=dw && c.height>=dh) {
-            unsigned top=(uint64_t)y*c.height*256/dh,bottom=(uint64_t)(y+1)*c.height*256/dh;
+    if(c.width>=dw && c.height>=dh) {
+        jpeg_xspan_t *xspans=jpeg_soft_alloc(s,(size_t)dw*sizeof(*xspans));
+        s->scale_tmp=xspans;
+        if(!build_xspans(c.width,dw,xspans,NULL)) ERREXIT(&s->jpeg,JERR_BAD_STATE);
+        for(unsigned y=0;y<dh;++y) {
+            jpeg_soft_check(s);
+            unsigned top=(unsigned)((uint64_t)y*c.height*256u/dh),bottom=(unsigned)((uint64_t)(y+1)*c.height*256u/dh);
+            unsigned yspan=bottom-top;
             memset(s->sums,0,(size_t)dw*sizeof(*s->sums));
-            for(unsigned sy=top/256;sy<(bottom+255)/256;++sy) {
-                unsigned a=top>sy*256?top:sy*256,b=bottom<(sy+1)*256?bottom:(sy+1)*256;
+            for(unsigned sy=top>>8;sy<(bottom+255u)>>8;++sy) {
+                unsigned a=top>(sy<<8)?top:(sy<<8),b=bottom<((sy+1)<<8)?bottom:((sy+1)<<8);
+                uint64_t bw=b-a;
                 const uint8_t *row=jpeg_soft_row(s,c.y+sy)+c.x;
-                for(unsigned x=0;x<dw;++x) {
-                    unsigned left=(uint64_t)x*c.width*256/dw,right=(uint64_t)(x+1)*c.width*256/dw;
-                    for(unsigned sx=left/256;sx<(right+255)/256;++sx) {
-                        unsigned l=left>sx*256?left:sx*256,r=right<(sx+1)*256?right:(sx+1)*256;
-                        s->sums[x]+=(uint64_t)row[sx]*(r-l)*(b-a);
-                    }
-                }
+                for(unsigned x=0;x<dw;++x) s->sums[x]+=(uint64_t)accum_hspan_gray(row,&xspans[x])*bw;
             }
             for(unsigned x=0;x<dw;++x) {
-                unsigned left=(uint64_t)x*c.width*256/dw,right=(uint64_t)(x+1)*c.width*256/dw;
-                uint64_t total=(uint64_t)(right-left)*(bottom-top);
-                s->gray[(size_t)y*dw+x]=(uint8_t)((s->sums[x]+total/2)/total);
-            }
-        } else {
-            int py=(int)(((uint64_t)(2*y+1)*c.height*128)/dh)-128;
-            if(py<0)py=0;
-            unsigned sy=(unsigned)py/256,fy=(unsigned)py%256,sy1=sy+1<c.height?sy+1:sy;
-            const uint8_t *a=jpeg_soft_row(s,c.y+sy)+c.x,*b=jpeg_soft_row(s,c.y+sy1)+c.x;
-            for(unsigned x=0;x<dw;++x) {
-                int px=(int)(((uint64_t)(2*x+1)*c.width*128)/dw)-128;
-                if(px<0)px=0;
-                unsigned sx=(unsigned)px/256,fx=(unsigned)px%256,sx1=sx+1<c.width?sx+1:sx;
-                unsigned n=(a[sx]*(256-fx)+a[sx1]*fx)*(256-fy)+(b[sx]*(256-fx)+b[sx1]*fx)*fy;
-                s->gray[(size_t)y*dw+x]=(uint8_t)((n+32768)/65536);
+                uint64_t total=(uint64_t)xspans[x].span*yspan;
+                s->gray[(size_t)y*dw+x]=(uint8_t)((s->sums[x]+total/2u)/total);
             }
         }
+        free(s->scale_tmp);
+        s->scale_tmp=NULL;
+        s->work_bytes -= (size_t)dw*sizeof(*xspans);
+    } else {
+        jpeg_xbilin_t *xmap=jpeg_soft_alloc(s,(size_t)dw*sizeof(*xmap));
+        s->scale_tmp=xmap;
+        for(unsigned x=0;x<dw;++x) {
+            int px=(int)(((uint64_t)(2*x+1)*c.width*128u)/dw)-128;
+            if(px<0)px=0;
+            unsigned sx=(unsigned)px>>8;
+            xmap[x].sx=(uint16_t)sx;
+            xmap[x].sx1=(uint16_t)(sx+1<c.width?sx+1:sx);
+            xmap[x].fx=(uint16_t)(px&255);
+        }
+        for(unsigned y=0;y<dh;++y) {
+            jpeg_soft_check(s);
+            int py=(int)(((uint64_t)(2*y+1)*c.height*128u)/dh)-128;
+            if(py<0)py=0;
+            unsigned sy=(unsigned)py>>8,fy=(unsigned)py&255u,sy1=sy+1<c.height?sy+1:sy;
+            const uint8_t *a=jpeg_soft_row(s,c.y+sy)+c.x,*b=jpeg_soft_row(s,c.y+sy1)+c.x;
+            for(unsigned x=0;x<dw;++x) {
+                const jpeg_xbilin_t xm=xmap[x];
+                unsigned n=(a[xm.sx]*(256u-xm.fx)+a[xm.sx1]*xm.fx)*(256u-fy)+(b[xm.sx]*(256u-xm.fx)+b[xm.sx1]*xm.fx)*fy;
+                s->gray[(size_t)y*dw+x]=(uint8_t)((n+32768u)>>16);
+            }
+        }
+        free(s->scale_tmp);
+        s->scale_tmp=NULL;
+        s->work_bytes -= (size_t)dw*sizeof(*xmap);
     }
     if(s->jpeg.output_scanline<sh) (void)jpeg_soft_row(s,sh-1);
 }
@@ -344,7 +477,7 @@ done:
 #endif
         free(b->rows);free(b->blocks);free(b->present);
     }
-    free(s->gray);free(s->scan_rows);free(s->sums);free(s);return ok;
+    free(s->scale_tmp);free(s->gray);free(s->scan_rows);free(s->sums);free(s);return ok;
 }
 
 // 限制为原生支持的基线/采样；按MCU尺寸计算实际步长，不按可见宽度读填充行。
@@ -407,30 +540,29 @@ static bool jpeg_hardware(const uint8_t *data,size_t size,FILE *file,unsigned dw
     // 大图小封面优先沿用流式缩解，避免为缩略图分配整幅RGB。
     // Prefer existing streaming scaled decode for small thumbnails of large source images.
     if(dw<=BOOK_COVER_W&&dh<=BOOK_COVER_H&&(uint64_t)w*h>1024u*1024u)return false;
-    uint8_t *input=NULL,*pixels=NULL;bool ok=false;jpeg_decoder_handle_t engine=NULL;
+    static jpeg_decoder_handle_t s_hw_engine;
+    uint8_t *input=NULL,*pixels=NULL;bool ok=false;
     jpeg_decode_memory_alloc_cfg_t mem={.buffer_direction=JPEG_DEC_ALLOC_INPUT_BUFFER};
     input=jpeg_alloc_decoder_mem(size,&mem,&input_bytes);if(!input)goto done;
     if(file){if(fread(input,1,size,file)!=size)goto done;}else memcpy(input,data,size);
     mem.buffer_direction=JPEG_DEC_ALLOC_OUTPUT_BUFFER;
     pixels=jpeg_alloc_decoder_mem(bytes,&mem,&output_bytes);if(!pixels)goto done;
-    jpeg_decode_engine_cfg_t config={.timeout_ms=200};
-    if(jpeg_new_decoder_engine(&config,&engine)!=ESP_OK)goto done;
+    if(!s_hw_engine) {
+        jpeg_decode_engine_cfg_t config={.timeout_ms=200};
+        if(jpeg_new_decoder_engine(&config,&s_hw_engine)!=ESP_OK){s_hw_engine=NULL;goto done;}
+    }
     jpeg_decode_cfg_t cfg={.output_format=gray?JPEG_DECODE_OUT_FORMAT_GRAY:JPEG_DECODE_OUT_FORMAT_RGB888,
         .rgb_order=JPEG_DEC_RGB_ELEMENT_ORDER_RGB,.conv_std=JPEG_YUV_RGB_CONV_STD_BT601};
     uint32_t used=0;int64_t start=esp_timer_get_time();
-    if(jpeg_decoder_process(engine,&cfg,input,size,pixels,output_bytes,&used)!=ESP_OK||used<bytes)goto done;
-    if(!gray) {
-        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x) {
-            const uint8_t *rgb=pixels+((size_t)y*pw+x)*3;
-            // RGB888的实际字节顺序由rgb_order显式指定并由宿主/实机对照验证。
-            // Explicit rgb_order controls RGB888 byte order, covered by host/device comparisons.
-            pixels[(size_t)y*w+x]=(77u*rgb[0]+150u*rgb[1]+29u*rgb[2]+128u)>>8;
-        }
+    if(jpeg_decoder_process(s_hw_engine,&cfg,input,size,pixels,output_bytes,&used)!=ESP_OK||used<bytes) {
+        jpeg_del_decoder_engine(s_hw_engine);
+        s_hw_engine=NULL;
+        goto done;
     }
-    ok=jpeg_scale(pixels,w,h,gray?pw:w,dw,dh,out);
+    // RGB 硬解直接从 crop 区域采样亮度，跳过整幅全分辨率 PSRAM 原地读写。
+    ok=jpeg_scale_ex(pixels,w,h,gray?pw:(pw*3u),gray?1u:3u,dw,dh,out);
     if(ok)ESP_LOGI(TAG,"hardware %ux%u padded=%ux%u ms=%lld",w,h,pw,ph,(long long)((esp_timer_get_time()-start)/1000));
 done:
-    if(engine)jpeg_del_decoder_engine(engine);
     free(input);free(pixels);return ok;
 }
 

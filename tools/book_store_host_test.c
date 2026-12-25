@@ -14,11 +14,15 @@
 #include "book_store.h"
 #include "read_pico_sd.h"
 #include "esp_vfs_fat.h"
+#include "esp_timer.h"
 
 static bool sd_mounted;
 static bool sd_invalid_present;
-static int mount_calls, mount_error, mkdir_error, is_directory = 1, fat_error;
+static int mount_calls, format_mount_calls, unmount_calls, mount_error, format_mount_error, mkdir_error, is_directory = 1, fat_error;
 static int sd_mkdir_error;
+static bool mount_returns_wl, wl_blank_data, wl_read_error;
+static int64_t mock_now_us;
+static int64_t mock_esp_timer_get_time(void) { return mock_now_us; }
 static int file_mode = S_IFREG, file_error, unlink_error, forget_error, unlinks, forgets;
 static bool sd_exists = true, flash_exists = true;
 static bool legacy_dir;
@@ -73,17 +77,22 @@ static int mock_rename(const char* from, const char* to) {
 esp_err_t book_progress_forget(const char* path) {
     ++forgets; strcpy(forgotten, path); return forget_error;
 }
+#ifndef ESP_ERR_NO_MEM
+#define ESP_ERR_NO_MEM 0x101
+#endif
 #define mkdir mock_mkdir
 #define stat(path, out) mock_stat(path, out)
 #define lstat(path, out) mock_stat(path, out)
 #define unlink mock_unlink
 #define rename mock_rename
+#define esp_timer_get_time mock_esp_timer_get_time
 #include "../main/book/book_store.c"
 #undef mkdir
 #undef stat
 #undef lstat
 #undef unlink
 #undef rename
+#undef esp_timer_get_time
 
 esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* out) {
     memset(out, 0, sizeof(*out)); out->mounted = sd_mounted;
@@ -91,13 +100,31 @@ esp_err_t read_pico_sd_get_info(read_pico_sd_info_t* out) {
 }
 esp_err_t esp_vfs_fat_spiflash_mount_rw_wl(const char* path, const char* label,
     const esp_vfs_fat_mount_config_t* config, wl_handle_t* out) {
+#if KIIKO_S31_SINGLE_READER
+    assert(!strcmp(path, "/flash") && !strcmp(label, "font"));
+#else
     assert(!strcmp(path, "/flash") && !strcmp(label, "storage"));
-    assert(!config->format_if_mount_failed && config->max_files == 4 && config->allocation_unit_size == 4096);
-    ++mount_calls; if (!mount_error) *out = 1; return mount_error;
+#endif
+    assert(config->max_files == 4 && config->allocation_unit_size == 4096);
+    ++mount_calls;
+    if (config->format_if_mount_failed) {
+        ++format_mount_calls;
+        if (!format_mount_error) { *out = 1; return ESP_OK; }
+        if (mount_returns_wl) *out = 1;
+        return format_mount_error;
+    }
+    if (!mount_error) { *out = 1; return ESP_OK; }
+    if (mount_returns_wl) *out = 1;
+    return mount_error;
 }
-esp_err_t wl_unmount(wl_handle_t handle){assert(handle==1);return ESP_OK;}
+esp_err_t wl_unmount(wl_handle_t handle){assert(handle==1);++unmount_calls;return ESP_OK;}
 size_t wl_size(wl_handle_t handle){assert(handle==1);return 512;}
-esp_err_t wl_read(wl_handle_t handle,size_t at,void *data,size_t size){assert(handle==1);(void)at;memset(data,0,size);return ESP_OK;}
+esp_err_t wl_read(wl_handle_t handle,size_t at,void *data,size_t size){
+    assert(handle==1);(void)at;
+    if (wl_read_error) return ESP_FAIL;
+    memset(data, wl_blank_data ? 0xff : 0x55, size);
+    return ESP_OK;
+}
 esp_err_t esp_vfs_fat_info(const char* path, uint64_t* total, uint64_t* free_bytes) {
     assert(!strcmp(path, "/flash") || !strcmp(path, "/sdcard"));
     *total = 9999; *free_bytes = 1234; return fat_error;
@@ -105,9 +132,61 @@ esp_err_t esp_vfs_fat_info(const char* path, uint64_t* total, uint64_t* free_byt
 
 int main(void) {
     book_store_root_t roots[BOOK_STORE_ROOT_MAX], upload;
+    (void)roots; (void)upload;
     int n = -1;
     assert(!book_store_flash_ready());
     assert(book_store_roots(NULL, &n) == ESP_ERR_INVALID_ARG);
+
+    /* Fault-injection: non-blank ESP_FAIL with WL handle probes once and blocks background retries (incl. flash_root). */
+    mount_calls = format_mount_calls = unmount_calls = 0;
+    mock_now_us = 1000000;
+    mount_error = ESP_FAIL; format_mount_error = 0; mount_returns_wl = true; wl_blank_data = false; wl_read_error = false;
+    assert(book_store_prepare_flash() == ESP_FAIL);
+    assert(mount_calls == 1 && format_mount_calls == 0 && unmount_calls == 1 && s_flash_format_blocked && !book_store_flash_ready());
+    assert(book_store_prepare_flash() == ESP_FAIL && mount_calls == 1 && unmount_calls == 1);
+    mock_now_us += INT64_C(30000000);
+    assert(book_store_prepare_flash() == ESP_FAIL && mount_calls == 1 && unmount_calls == 1);
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
+    assert(book_store_roots(roots, &n) == ESP_FAIL && n == 0 && mount_calls == 1 && unmount_calls == 1);
+    assert(book_store_roots_degraded() && book_store_root_errors() == BOOK_STORE_ROOT_ERROR_FLASH);
+#endif
+    /* Explicit retry probes once; still non-blank -> remains blocked. */
+    assert(book_store_retry_flash() == ESP_FAIL && mount_calls == 2 && unmount_calls == 2 && s_flash_format_blocked);
+    mock_now_us += INT64_C(30000000);
+    assert(book_store_prepare_flash() == ESP_FAIL && mount_calls == 2 && unmount_calls == 2);
+
+    /* Erase to blank -> explicit retry auto-formats, clears lock, and recovers. */
+    wl_blank_data = true;
+    unsigned rev_before_format = book_store_revision();
+    assert(book_store_retry_flash() == ESP_OK);
+    assert(mount_calls == 4 && format_mount_calls == 1 && unmount_calls == 3);
+    assert(book_store_flash_ready() && !s_flash_format_blocked && s_flash_retry_us == 0);
+    assert(book_store_revision() == rev_before_format + 1);
+
+    /* Transient errors (ESP_ERR_NO_MEM, wl_mount failure without handle, blank format failure) never falsely lock. */
+    s_wl = WL_INVALID_HANDLE; s_flash_error = ESP_OK; s_flash_retry_us = 0; s_flash_format_blocked = false;
+    mount_calls = format_mount_calls = unmount_calls = 0;
+    mount_error = ESP_ERR_NO_MEM; mount_returns_wl = false;
+    assert(book_store_prepare_flash() == ESP_ERR_NO_MEM && !s_flash_format_blocked && mount_calls == 1);
+    assert(book_store_prepare_flash() == ESP_ERR_NO_MEM && mount_calls == 1);
+    mock_now_us += INT64_C(10000000);
+    mount_error = ESP_FAIL; mount_returns_wl = false;
+    assert(book_store_prepare_flash() == ESP_FAIL && !s_flash_format_blocked && mount_calls == 2 && unmount_calls == 0);
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
+    assert(book_store_roots(roots, &n) == ESP_FAIL && mount_calls == 2);
+#endif
+    mock_now_us += INT64_C(10000000);
+    mount_error = ESP_FAIL; mount_returns_wl = true; wl_blank_data = true; format_mount_error = ESP_FAIL;
+    assert(book_store_prepare_flash() == ESP_FAIL && !s_flash_format_blocked && mount_calls == 4 && format_mount_calls == 1 && unmount_calls == 2);
+    mock_now_us += INT64_C(10000000);
+    format_mount_error = 0;
+    assert(book_store_prepare_flash() == ESP_OK && book_store_flash_ready() && !s_flash_format_blocked);
+
+    /* Reset state for existing book_store root/delete regression suite. */
+    s_wl = WL_INVALID_HANDLE; s_flash_error = ESP_OK; s_flash_retry_us = 0; s_flash_format_blocked = false;
+    mount_calls = format_mount_calls = unmount_calls = 0;
+    mount_returns_wl = false; wl_blank_data = false; format_mount_error = 0;
+#if !KIIKO_S31_SINGLE_READER
     mount_error = ESP_FAIL;
     assert(book_store_roots(roots, &n) == ESP_FAIL && n == 0);
     assert(book_store_roots_degraded());
@@ -119,6 +198,7 @@ int main(void) {
     assert(book_store_upload_root(&upload) == ESP_OK && !upload.is_flash);
     unsigned before_recovery=book_store_revision();
     mount_error = 0;
+    mock_now_us += INT64_C(10000000);
     assert(book_store_roots(roots, &n) == ESP_OK && n == 2);
     assert(!book_store_roots_degraded());
     assert(!roots[0].is_flash && roots[1].is_flash && book_store_flash_ready());
@@ -243,4 +323,7 @@ int main(void) {
     }
     puts("book store: mount fallback, precedence, capacity, lazy init and directory errors passed");
     puts("book delete: path bounds, symlinks, unlink failure, partial cleanup, retry and root isolation passed");
+#else
+    puts("book store (S31 single-reader): format block, explicit retry, blank auto-format and transient retries passed");
+#endif
 }

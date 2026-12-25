@@ -38,19 +38,45 @@ static void battery_reset(void) {
 static unsigned unbcd(unsigned v) { return (v&15)>9 || (v>>4)>9 ? 255 : (v>>4)*10+(v&15); }
 static unsigned bcd(unsigned v) { return (v/10<<4)|(v%10); }
 static esp_err_t rtc_read(void) {
-    uint8_t regs[9]; esp_err_t err=metalio_read(0x51,0,regs,sizeof(regs)); state.time_ok=false; state.time_synced=0;
-    const uint8_t *r=regs+2;
-    if (err!=ESP_OK) return err;
-    if ((regs[0]&0x20) || (r[0]&0x80)) return ESP_ERR_INVALID_STATE;
+    uint8_t regs[9];
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        err = metalio_read(0x51, 0, regs, sizeof(regs));
+        if (err == ESP_OK) break;
+        if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    if (err != ESP_OK) {
+        // 瞬时 I2C 失败保留已有有效时间缓存，避免一次总线抖动抹掉时间标志。
+        // Preserve any previously valid RTC snapshot across transient I2C read faults.
+        ESP_LOGW("metalio_rtc", "PCF8563 read failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    const uint8_t *r = regs + 2;
+    if ((regs[0] & 0x20) || (r[0] & 0x80)) {
+        state.time_ok = false; state.time_synced = 0;
+        ESP_LOGW("metalio_rtc", "PCF8563 invalid flags: ctrl1=0x%02x sec=0x%02x", regs[0], r[0]);
+        return ESP_ERR_INVALID_STATE;
+    }
     struct tm t={.tm_sec=unbcd(r[0]&0x7f),.tm_min=unbcd(r[1]&0x7f),.tm_hour=unbcd(r[2]&0x3f),
         .tm_mday=unbcd(r[3]&0x3f),.tm_mon=unbcd(r[5]&0x1f)-1,.tm_year=100+unbcd(r[6]),.tm_isdst=0};
-    if (t.tm_sec>59 || t.tm_min>59 || t.tm_hour>23 || t.tm_mday<1 || t.tm_mday>31 || t.tm_mon<0 || t.tm_mon>11) return ESP_ERR_INVALID_RESPONSE;
-    if (t.tm_year>199) return ESP_ERR_INVALID_RESPONSE;
-    const struct tm requested=t;
-    time_t sec=timegm(&t); if (sec<946684800 || sec>4102444799LL) return ESP_ERR_INVALID_STATE;
-    // timegm会归一化2月31日，RTC坏日期必须拒绝。/ Reject calendar normalization of invalid RTC dates.
-    if (t.tm_mday!=requested.tm_mday || t.tm_mon!=requested.tm_mon || t.tm_year!=requested.tm_year)
+    if (t.tm_sec>59 || t.tm_min>59 || t.tm_hour>23 || t.tm_mday<1 || t.tm_mday>31 || t.tm_mon<0 || t.tm_mon>11 || t.tm_year>199) {
+        state.time_ok = false; state.time_synced = 0;
+        ESP_LOGW("metalio_rtc", "PCF8563 bad BCD: %02x %02x %02x %02x %02x %02x", r[0], r[1], r[2], r[3], r[5], r[6]);
         return ESP_ERR_INVALID_RESPONSE;
+    }
+    const struct tm requested=t;
+    time_t sec=timegm(&t);
+    if (sec<946684800 || sec>4102444799LL) {
+        state.time_ok = false; state.time_synced = 0;
+        ESP_LOGW("metalio_rtc", "PCF8563 out of range: sec=%lld", (long long)sec);
+        return ESP_ERR_INVALID_STATE;
+    }
+    // timegm会归一化2月31日，RTC坏日期必须拒绝。/ Reject calendar normalization of invalid RTC dates.
+    if (t.tm_mday!=requested.tm_mday || t.tm_mon!=requested.tm_mon || t.tm_year!=requested.tm_year) {
+        state.time_ok = false; state.time_synced = 0;
+        ESP_LOGW("metalio_rtc", "PCF8563 invalid date: %04d-%02d-%02d", requested.tm_year+1900, requested.tm_mon+1, requested.tm_mday);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     state.unix_sec=(uint32_t)sec; state.time_synced=1; state.time_ok=true; return ESP_OK;
 }
 static esp_err_t rtc_write(uint32_t sec) {
@@ -63,7 +89,12 @@ static esp_err_t rtc_write(uint32_t sec) {
     // Stop briefly for the write, then restore the oscillator on success or failure, preserving other control bits.
     err=metalio_write8(0x51,0,ctrl|0x20); if(err!=ESP_OK) return err;
     esp_err_t written=metalio_write(0x51,2,bytes,sizeof(bytes));
-    esp_err_t resumed=metalio_write8(0x51,0,ctrl&~0x20);
+    esp_err_t resumed=ESP_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        resumed = metalio_write8(0x51, 0, ctrl & ~0x20);
+        if (resumed == ESP_OK) break;
+        if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(10));
+    }
     err=written!=ESP_OK?written:resumed;
     if(err==ESP_OK) err=rtc_read();
     ESP_LOGI("metalio_rtc","sync utc=%lu oscillator=%s result=%s",(unsigned long)sec,

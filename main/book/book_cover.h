@@ -71,7 +71,7 @@ bool book_cover_load_list_gray(const char *path, const char *title, const char *
                                uint8_t out[BOOK_COVER_W * BOOK_COVER_H], bool allow_decode,
                                bool *pending, unsigned *width, unsigned *height);
 
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 /// Reuse a verified shelf cover across the filename and metadata variants used by lock screens.
 bool book_cover_read_lock_cached(const char *path, const char *title, const char *author,
         uint8_t *out, unsigned *width, unsigned *height);
@@ -138,7 +138,7 @@ bool book_cover_prefetch_fast_cached(const char *path,const char *title,const ch
 
 #else
 #endif
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 bool book_webp_file_layer(const char *path, unsigned width, unsigned height, uint8_t *gray, uint8_t *alpha);
 #endif
 /// PNG预乘灰度及alpha；输出缓冲各width*height字节。/ Premultiplied PNG gray and alpha; each output buffer holds width*height bytes.

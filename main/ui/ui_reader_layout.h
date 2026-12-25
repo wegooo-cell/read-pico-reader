@@ -8,6 +8,7 @@
 #include "../reader_controls.h"
 enum { UI_READER_STANDARD_TOP=176, UI_READER_STANDARD_HEADER_HEIGHT=152, UI_READER_STANDARD_BOTTOM=1048,
        UI_READER_METADATA_TOP=80, UI_READER_METADATA_BOTTOM=1168,
+       UI_PICO_READER_STATUS_BOTTOM=68,
        UI_READER_FULLSCREEN_TOP=0, UI_READER_FULLSCREEN_BOTTOM=1204,
        UI_READER_FOOTER_TEXT_Y=1180, UI_READER_FOOTER_TEXT_PX=21,
        UI_READER_HEADER_TEXT_PX=25, UI_READER_TOOLS_TOP=1096 };
@@ -28,12 +29,13 @@ static inline EpdRect ui_reader_body(bool fullscreen,bool immersive,int margin,i
     return (EpdRect){margin, r.y + margin_y, 684 - 2 * margin, r.height - 2 * margin_y};
 }
 static inline EpdRect ui_pico_reader_body(bool immersive, uint32_t edges) {
-    // Measure both vertical insets from the panel edge, including room for visible chrome.
-    const int inset = immersive ? 22 : UI_READER_METADATA_TOP + 4;
+    // Only the top edge reserves room for the optional status bar (y=0..68) plus 8px breathing gap; the bottom sits above the thin progress line.
+    const int top_inset = immersive ? 22 : UI_PICO_READER_STATUS_BOTTOM + 8;
+    const int bottom_inset = 22;
     const int left = reader_edge(edges, READER_EDGE_LEFT);
-    const int top = inset + reader_edge(edges, READER_EDGE_TOP);
+    const int top = top_inset + reader_edge(edges, READER_EDGE_TOP);
     const int right = reader_edge(edges, READER_EDGE_RIGHT);
-    const int bottom = inset + reader_edge(edges, READER_EDGE_BOTTOM);
+    const int bottom = bottom_inset + reader_edge(edges, READER_EDGE_BOTTOM);
     return (EpdRect){left, top, 684 - left - right, 1216 - top - bottom};
 }
 static inline EpdRect ui_reader_header(void){return (EpdRect){0,0,684,UI_READER_METADATA_TOP};}

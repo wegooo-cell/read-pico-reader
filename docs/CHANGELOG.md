@@ -1,3 +1,31 @@
+## S31 0.6.0 Beta 1
+
+- **全书搜索与定位预览**：目录底栏并列「全书搜索」入口，支持流式检索章节标题与正文、关键词高亮结果卡片与翻页；点选命中进入阅读预览后展示「返回搜索 / 跳转到该页」悬浮条，未确认前不覆盖原阅读进度，返回目录后退回阅读自动恢复原位置。
+- **目录百分比跳转优化**：滑块拖动实时切页不关闭弹窗，支持「返回 / 确定」确认并保留 S31 底部按键提示。
+- **大型 EPUB 与分段长章修复**：支持 250MB 级大型漫画 EPUB（ZIP64、扩容目录项与直连图片页）；修复大书籍开启阅读背景提示内存不足（加载前释放非必要字体映射缓存）；修复分段大章 EPUB（>128 KiB）跳转后 `s_part_base` 损坏导致锁屏/退出重进退回第一章开头与书签页码区间误判。
+- **维护模式双来源 OTA（GitHub OTA + Algorithnm OTA）**：维护程序与 Pico 一样区分两个独立来源：官方「GitHub OTA」保留 GitHub Pages 清单、版本号比较及原有安装/校验路径；自建平台「Algorithnm OTA」读取固定接口 `http://wall.smn.icu:52166/firmware/latest`，按平台 `publishedAt` 判断升级与回滚，校验应用来源、大小、SHA-256、芯片与项目/版本后写入 S31 单阅读器分区。下载进度改为 1% 刷新、关闭 STA 省电并限定 802.11b/g/n、新增慢速提示并延长超时至 20 分钟（经官网「保留数据并升级」可同步更新维护程序）。
+- English: S31 0.6.0 Beta 1 adds full-book streaming search from TOC with highlighted result cards and non-destructive reading preview confirmation, live TOC percentage jump with Return/Confirm, 250MB ZIP64/direct-image comic EPUB support, large-book reading-background OOM fix, segmented-EPUB progress-loss fix, and dual-source maintenance OTA (GitHub OTA + Algorithnm OTA).
+
+## S31 0.5.0 Beta 6
+
+- 修复待机/深睡唤醒后偶发 TF 卡封面、字体无法挂载与醒后误触发连续全刷问题。
+- 优化有阅读背景时的普通翻页路径，大幅降低翻页耗时。
+- 移除触控音效并清理静态内存占用（可用 DMA 内存由 55 KB 提升至 96 KB），修复高负载连接 Wi-Fi 提示资源不足；保留触控震动反馈。
+- 优化书架/阅读器进出与切书缓存，缩短进出书与返首页延迟；调整星瞳云绑定前网络校时（国内 NTP 优先并缩短超时），修复二维码生成长时间卡顿。
+
+## S31 0.5.0 Beta 5
+
+- 同步弹出脚注（浮卡、三角指向、紧凑圆形角标、学术注词条弱化与长注分页）、MOBI/AZW3/FB2 支持、4 套排版预设及未开书作者读取。
+- 阅读显示新增「脚注显示」开关，关闭时折叠短注号与行内图标注号占位并自动重排文字归位。
+- 阅读状态栏章节名自动去除末尾脚注标记；阅读背景新增「纯白裁顶 / 避让缩放」模式与预览切换；S31 阅读底栏精简为底部进度线。
+- 二级设置菜单改用单次模块去残影刷新（保留首次打开原波形与滑块轨迹局刷）；修复深睡开机挂载与拼贴锁屏解锁全刷。
+
+## S31 0.5.0 本地测试
+
+- 使用单阅读主程序和独立维护程序，旧版须清除板载 Flash 后通过 USB 全量安装，新布局支持 TF 与 GitHub Pages 维护升级。
+- 首页与底栏、下拉面板和前光设置使用 0.5.0 的视觉样式。前光滑杆以图标与百分比呈现。
+- 正文预绘优先当前翻页方向，复用四槽缓存。保留 S31 的普通和水波纹输出路径。
+
 ## PICO 0.5.0 Beta 6
 
 - 底栏图标显示当前页，设置图标的滑块随页面选中状态换位。

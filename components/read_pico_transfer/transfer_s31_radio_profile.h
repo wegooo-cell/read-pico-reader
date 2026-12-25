@@ -37,3 +37,24 @@ static inline void transfer_s31_cover_receive_config(wifi_init_config_t *init) {
     init->ampdu_rx_enable = 0;
     init->ampdu_tx_enable = 0;
 }
+
+// Provisioning uses only low-volume management traffic. Leave internal DMA
+// memory for the receive pool even when the display and setup UI are resident.
+static inline void transfer_s31_provision_receive_config(wifi_init_config_t *init) {
+    transfer_s31_cover_receive_config(init);
+    if (init->static_rx_buf_num > 4) init->static_rx_buf_num = 4;
+    if (init->static_tx_buf_num > 3) init->static_tx_buf_num = 3;
+    if (init->mgmt_sbuf_num > 6) init->mgmt_sbuf_num = 6;
+    if (!init->dynamic_rx_buf_num || init->dynamic_rx_buf_num > 16) init->dynamic_rx_buf_num = 16;
+}
+
+// Ultra-tight DMA profile for in-reader Wi-Fi when internal DMA is fragmented
+// (<40 KiB free or <16 KiB largest): stay at ESP-IDF Kconfig minimums
+// (static_rx >= 2, static_tx >= 1, mgmt_sbuf >= 6) so esp_wifi_init succeeds
+// on the first attempt instead of half-allocating and hitting deinit 0x3001.
+static inline void transfer_s31_tight_receive_config(wifi_init_config_t *init) {
+    transfer_s31_provision_receive_config(init);
+    if (init->static_rx_buf_num > 2) init->static_rx_buf_num = 2;
+    if (init->static_tx_buf_num > 2) init->static_tx_buf_num = 2;
+    if (!init->dynamic_rx_buf_num || init->dynamic_rx_buf_num > 12) init->dynamic_rx_buf_num = 12;
+}

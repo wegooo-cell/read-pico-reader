@@ -98,6 +98,9 @@
 #include "ota_update.h"
 #include "ota_online.h"
 #include "esp_app_desc.h"
+#if KIIKO_S31_SINGLE_READER
+#include "esp_ota_ops.h"
+#endif
 #include "esp_attr.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -428,6 +431,22 @@ static esp_err_t install_local_update(void) {
 
 #else
 #endif
+#if KIIKO_S31_SINGLE_READER
+static const EpdRect maintenance_button = {60, 436, 564, 76};
+
+static void enter_s31_maintenance(void) {
+    const esp_partition_t *rescue = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                            ESP_PARTITION_SUBTYPE_APP_FACTORY, "rescue");
+    if (!rescue || rescue->address != 0x20000 || rescue->size != 0x180000 ||
+        esp_ota_set_boot_partition(rescue) != ESP_OK) {
+        snprintf(s_upgrade_notice, sizeof(s_upgrade_notice), "维护程序不可用，请用 USB 修复");
+        return;
+    }
+    snprintf(s_upgrade_notice, sizeof(s_upgrade_notice), "正在进入维护模式");
+    s_upgrade_restart = true;
+}
+#endif
+
 static void upgrade_open(void) {
     (void)pico_ota_inspect(PICO_OTA_UPDATE_PATH, &s_local_update);
     pico_online_get_status(&s_update);
@@ -1230,18 +1249,81 @@ static char s_avatar_path[288];
 static bool s_avatar_ready, s_avatar_pending;
 static char s_main_wifi[33];
 static bool s_main_wifi_saved;
+#if KIIKO_BOARD_METALIO47
+static const EpdRect frontlight_toggle_row = {36, 212, 612, 82};
+static const EpdRect frontlight_haptic_row = {36, 654, 612, 88};
+
+static EpdRect frontlight_adjust_rect(bool warmth, bool increase) {
+    return (EpdRect){increase ? 349 : 54, warmth ? 553 : 387, 281, 62};
+}
+
+static void render_frontlight_settings(uint8_t *fb) {
+    ui_clear_page(fb);
+    ui_nav_status(fb);
+    ui_nav_back(fb, 36, 79);
+    ui_text_vc(fb, 96, 112, 44, "前光与振动", EPD_DRAW_ALIGN_LEFT, false);
+    const uint8_t card = 0xd0;
+    ui_fill_round_rect(fb, (EpdRect){36, 212, 612, 416}, 25, card);
+    ui_text_vc(fb, 58, 253, 30, "前光", EPD_DRAW_ALIGN_LEFT, false);
+    settings_switch(fb, 253, metalio_frontlight_enabled());
+    settings_divider(fb, 296, 58, 568);
+    for (int i = 0; i < 2; ++i) {
+        const bool warmth = i != 0;
+        const int center = warmth ? 513 : 347;
+        char percent[6];
+        snprintf(percent, sizeof(percent), "%u%%", warmth ? metalio_warmth() : metalio_brightness());
+        ui_text_vc(fb, 58, center, 30, warmth ? "暖光比例" : "亮度", EPD_DRAW_ALIGN_LEFT, false);
+        ui_text_vc(fb, 626, center, 29, percent, EPD_DRAW_ALIGN_RIGHT, false);
+        const char *labels[] = {warmth ? "冷光" : "降低 10%", warmth ? "暖光" : "增加 10%"};
+        for (int j = 0; j < 2; ++j) {
+            const EpdRect button = frontlight_adjust_rect(warmth, j != 0);
+            ui_fill_round_rect(fb, button, button.height / 2, 0xa0);
+            ui_text_vc(fb, button.x + button.width / 2, button.y + button.height / 2,
+                       25, labels[j], EPD_DRAW_ALIGN_CENTER, false);
+        }
+    }
+    settings_divider(fb, 470, 58, 568);
+    ui_fill_round_rect(fb, frontlight_haptic_row, 25, card);
+    ui_text_vc(fb, 58, 698, 30, "触摸振动", EPD_DRAW_ALIGN_LEFT, false);
+    settings_switch(fb, 698, metalio_haptic_enabled());
+    settings_navigation(fb);
+}
+
+static app_redraw_t frontlight_settings_tap(int x, int y) {
+    if (x < 170 && y < 190) {
+        s_page = SETTINGS_MAIN;
+        return APP_REDRAW_PAGE;
+    }
+    if (ui_rect_hit(frontlight_toggle_row, x, y)) {
+        metalio_frontlight_toggle();
+        return APP_REDRAW_PAGE;
+    }
+    if (ui_rect_hit(frontlight_haptic_row, x, y)) {
+        metalio_haptic_set_enabled(!metalio_haptic_enabled());
+        return APP_REDRAW_PAGE;
+    }
+    for (int row = 0; row < 2; ++row) {
+        for (int column = 0; column < 2; ++column) {
+            if (!ui_rect_hit(frontlight_adjust_rect(row != 0, column != 0), x, y)) continue;
+            int brightness = metalio_brightness(), warmth = metalio_warmth();
+            int *level = row ? &warmth : &brightness;
+            *level += column ? 10 : -10;
+            if (*level < 0) *level = 0;
+            if (*level > 100) *level = 100;
+            metalio_frontlight_save(brightness, warmth);
+            return APP_REDRAW_PAGE;
+        }
+    }
+    return APP_REDRAW_NONE;
+}
+#endif
+
 static void render_content(app_ctx_t *ctx, uint8_t *fb) {
 #if KIIKO_BOARD_METALIO47
-    if(s_page==SETTINGS_FRONTLIGHT) {
-        epd_fill_rect((EpdRect){0,0,684,1216},UI_GRAY_WHITE,fb); back_header(fb,"前光与振动");
-        char value[48]; snprintf(value,sizeof(value),"%u%%",metalio_brightness());
-        row(fb,300,"亮度",value); row(fb,390,"降低 10%","增加 10%");
-        snprintf(value,sizeof(value),"%u%%",metalio_warmth()); row(fb,530,"暖光比例",value);
-        row(fb,620,"冷光","暖光"); row(fb,750,"前光",metalio_frontlight_enabled()?"开启":"关闭");
-        row(fb,850,"触摸振动",metalio_haptic_enabled()?"开启":"关闭");
-        settings_navigation(fb); return;
+    if (s_page == SETTINGS_FRONTLIGHT) {
+        render_frontlight_settings(fb);
+        return;
     }
-#else
 #endif
     (void)ctx;
     if (s_page == SETTINGS_PIN_ENTRY) { ui_pinpad_paint(fb, &s_pinpad, ui_pinpad_full()); return; }
@@ -1749,6 +1831,14 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
         settings_card(fb, (EpdRect){36, 202, 612, 120}, 22, UI_GRAY_WHITE, 0x70);
         ui_text(fb, 60, 224, 22, "当前版本", EPD_DRAW_ALIGN_LEFT, false);
         ui_text(fb, 60, 264, 29, esp_app_get_description()->version, EPD_DRAW_ALIGN_LEFT, false);
+#if KIIKO_S31_SINGLE_READER
+        ui_text_vc(fb, 60, 383, 25, "在维护模式使用 TF 卡或 GitHub OTA", EPD_DRAW_ALIGN_LEFT, false);
+        ui_draw_button(fb, maintenance_button, "进入维护模式", true);
+        if (s_upgrade_notice[0])
+            ui_text_vc(fb, 60, 557, 24, s_upgrade_notice, EPD_DRAW_ALIGN_LEFT, false);
+        settings_navigation(fb);
+        return;
+#endif
         if (s_upgrade_confirm) {
             settings_card(fb, (EpdRect){36, 356, 612, s_upgrade_online ? 574 : 344}, 22, UI_GRAY_WHITE, 0x70);
             ui_text_fixed(fb, 60, 383, 31, s_upgrade_online ? "发现新版本" : "确认 TF 卡升级", EPD_DRAW_ALIGN_LEFT, false);
@@ -2860,20 +2950,21 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     }
     if (s_page == SETTINGS_UPGRADE) {
         if (ev->type != UI_GESTURE_TAP || s_local_pending || s_upgrade_restart) return APP_REDRAW_NONE;
-        int y = ev->y0;
-#if KIIKO_BOARD_METALIO47
-    if(s_page==SETTINGS_FRONTLIGHT) {
-        if(y<190) { s_page=SETTINGS_MAIN; return APP_REDRAW_PAGE; }
-        unsigned brightness=metalio_brightness(), warmth=metalio_warmth();
-        if(y>=390 && y<458) brightness=ev->x0<342?(brightness>=10?brightness-10:0):(brightness<=90?brightness+10:100);
-        else if(y>=620 && y<688) warmth=ev->x0<342?(warmth>=10?warmth-10:0):(warmth<=90?warmth+10:100);
-        else if(y>=750 && y<818) { metalio_frontlight_toggle(); return APP_REDRAW_PAGE; }
-        else if(y>=850 && y<918) { metalio_haptic_set_enabled(!metalio_haptic_enabled()); return APP_REDRAW_PAGE; }
-        else return APP_REDRAW_NONE;
-        metalio_frontlight_save(brightness,warmth); return APP_REDRAW_PAGE;
-    }
-#else
+#if KIIKO_S31_SINGLE_READER
+        if (ui_rect_hit(maintenance_button, ev->x0, ev->y0)) {
+            enter_s31_maintenance();
+            return APP_REDRAW_PAGE;
+        }
+        if (ev->x0 < 170 && ev->y0 < 190) {
+            s_page = SETTINGS_MAIN;
+            return APP_REDRAW_PAGE;
+        }
+        const int destination = settings_nav_hit(ev->x0, ev->y0);
+        if (destination >= 0) ui_nav_request(ctx, destination);
+        return APP_REDRAW_NONE;
 #endif
+        int y = ev->y0;
+
         if (y < 190 && ev->x0 < 170) {
             s_upgrade_job = UPGRADE_JOB_NONE;
             s_upgrade_offer_pending = false;
@@ -3017,17 +3108,8 @@ static app_redraw_t on_gesture(app_ctx_t *ctx, const ui_gesture_event_t *ev) {
     if (tab >= 0) { ui_nav_request(ctx, tab); return APP_REDRAW_NONE; }
     int y = ev->y0;
 #if KIIKO_BOARD_METALIO47
-    if(s_page==SETTINGS_FRONTLIGHT) {
-        if(y<190) { s_page=SETTINGS_MAIN; return APP_REDRAW_PAGE; }
-        unsigned brightness=metalio_brightness(), warmth=metalio_warmth();
-        if(y>=390 && y<458) brightness=ev->x0<342?(brightness>=10?brightness-10:0):(brightness<=90?brightness+10:100);
-        else if(y>=620 && y<688) warmth=ev->x0<342?(warmth>=10?warmth-10:0):(warmth<=90?warmth+10:100);
-        else if(y>=750 && y<818) { metalio_frontlight_toggle(); return APP_REDRAW_PAGE; }
-        else if(y>=850 && y<918) { metalio_haptic_set_enabled(!metalio_haptic_enabled()); return APP_REDRAW_PAGE; }
-        else return APP_REDRAW_NONE;
-        metalio_frontlight_save(brightness,warmth); return APP_REDRAW_PAGE;
-    }
-#else
+    if (s_page == SETTINGS_FRONTLIGHT)
+        return ev->type == UI_GESTURE_TAP ? frontlight_settings_tap(ev->x0, ev->y0) : APP_REDRAW_NONE;
 #endif
     if (s_page == SETTINGS_PROFILE) {
         if(y<190)return shelf_style_finish(ctx);
@@ -3634,7 +3716,9 @@ static bool settings_present(app_ctx_t *ctx, app_redraw_t redraw) {
         guard_draw_result(ctx->hl,redraw==APP_REDRAW_FULL?update_display_full(ctx->hl):
             s_page==SETTINGS_MAIN&&app_settings_main_refresh_mode()==APP_MAIN_REFRESH_WATER?
                 update_display_main_turn(ctx->hl,area,E0470_TURN_RTL):
-                update_display_area_diff_with(ctx->hl,display_main_normal_waveform(),MODE_GL16,area));
+                update_display_area_diff_with(ctx->hl,
+                    display_main_normal_waveform(),
+                    MODE_GL16,area));
         display_system_binary_set(binary);
         return true;
     }

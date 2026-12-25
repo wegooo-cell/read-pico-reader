@@ -52,7 +52,12 @@ static bool s_wifi_stage,s_wifi_live;
 static bool s_resume_refresh;
 static unsigned s_seen_revision;
 static unsigned s_seen_imports;
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+static EXT_RAM_BSS_ATTR char s_qr[1024];
+#else
 static char s_qr[1024];
+#endif
 
 static EpdRect row_rect(int index) {
     return (EpdRect){36, CLOUD_ROW_TOP + index * CLOUD_ROW_STEP, 612, CLOUD_ROW_HEIGHT};

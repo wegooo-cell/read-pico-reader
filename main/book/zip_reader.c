@@ -5,8 +5,8 @@
  * 验证 ZIP 中央目录与本地头，用 ROM miniz 解压到调用方缓冲。
  * Validate ZIP central/local headers and inflate through ROM miniz into caller buffers.
  *
- * 冻结：只读文件，PSRAM 有界；拒绝加密、真正的 ZIP64、多磁盘及重复路径。
- * Frozen: read-only files and bounded PSRAM; reject encryption, actual ZIP64, multiple disks and duplicate paths.
+ * 冻结：只读文件，PSRAM 有界；支持单盘有界 ZIP64，拒绝加密、多磁盘、越界条目及重复文件。
+ * Frozen: read-only files and bounded PSRAM; support bounded single-disk ZIP64; reject encryption, multi-disk, out-of-bounds entries and duplicate files.
  */
 #include "zip_reader.h"
 #include <limits.h>
@@ -21,6 +21,10 @@
 #endif
 #include "esp_heap_caps.h"
 #include "miniz.h"
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 #if KIIKO_BOARD_METALIO47
 #include "metalio_memory.h"
 #else
@@ -28,13 +32,14 @@
 
 #define PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define NAME_MAX_BYTES 1024U
-#define DIRECTORY_MAX (4U * 1024U * 1024U)
+#define DIRECTORY_MAX (6U * 1024U * 1024U)
 #define ARCHIVE_ENTRY_MAX (256U * 1024U * 1024U)
+#define CD_READ_BUF_SIZE (16U * 1024U)
 #define INFLATE_CHUNK 32768U
 #define TRAILING_WHITESPACE_MAX 4096U
 
 typedef struct {
-    char* name;
+    uint32_t name_off;
     uint32_t offset, packed, unpacked, crc;
     uint16_t method, flags;
 } zip_entry_t;
@@ -47,8 +52,9 @@ struct zip_reader {
 #else
 #endif
     zip_entry_t* entries;
+    char* name_pool;
     uint16_t* slots;
-    uint16_t slot_mask;
+    uint32_t slot_mask;
     uint32_t size, directory;
     uint16_t count;
 #if KIIKO_BOARD_METALIO47
@@ -71,6 +77,16 @@ static uint32_t name_hash(const char* name) {
 
 static uint16_t u16(const uint8_t* p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t u32(const uint8_t* p) { return (uint32_t)u16(p) | ((uint32_t)u16(p + 2) << 16); }
+static uint64_t u64(const uint8_t* p) { return (uint64_t)u32(p) | ((uint64_t)u32(p + 4) << 32); }
+static bool ascii_str_eq_ci(const char* a, const char* b) {
+    for (;; ++a, ++b) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return false;
+        if (!ca) return true;
+    }
+}
 static bool read_at(zip_reader_t* z, uint32_t pos, void* dst, size_t size) {
 #if KIIKO_BOARD_METALIO47
     if(z->prefetch_ready && pos>=z->prefetch_offset &&
@@ -85,24 +101,174 @@ static bool read_at(zip_reader_t* z, uint32_t pos, void* dst, size_t size) {
         fseek(z->file, (long)pos, SEEK_SET) == 0 && fread(dst, 1, size, z->file) == size;
 }
 
-// 只兼容本地头单个全零的16字节ZIP64预留载荷；尺寸仍须由两份32位头一致给出。
-// Accept only one zero-filled 16-byte ZIP64 placeholder in a local header, with matching 32-bit sizes.
-static bool extras_valid(zip_reader_t* z, uint32_t pos, uint16_t len, bool local_padding) {
-    bool padding_seen = false;
+typedef struct {
+    FILE* file;
+    uint8_t* buf;
+    uint32_t buf_pos;
+    size_t buf_len;
+    size_t buf_cap;
+    uint32_t limit;
+} cd_reader_t;
+
+static bool cd_read(cd_reader_t* r, uint32_t pos, void* dst, size_t size) {
+    if (!size) return true;
+    if (pos > r->limit || size > r->limit - pos) return false;
+    if (r->buf && pos >= r->buf_pos && (size_t)(pos - r->buf_pos) <= r->buf_len &&
+        size <= r->buf_len - (size_t)(pos - r->buf_pos)) {
+        memcpy(dst, r->buf + (pos - r->buf_pos), size);
+        return true;
+    }
+    if (r->buf && size <= r->buf_cap) {
+        size_t avail = (size_t)(r->limit - pos);
+        size_t take = avail < r->buf_cap ? avail : r->buf_cap;
+        if (fseek(r->file, (long)pos, SEEK_SET) != 0 || fread(r->buf, 1, take, r->file) != take) {
+            r->buf_len = 0;
+            return false;
+        }
+        r->buf_pos = pos;
+        r->buf_len = take;
+        memcpy(dst, r->buf, size);
+        return true;
+    }
+    return fseek(r->file, (long)pos, SEEK_SET) == 0 && fread(dst, 1, size, r->file) == size;
+}
+
+// 有界解析中央目录 ZIP64 扩展（0x0001）：仅允许单盘且数值在既有边界内，拒绝截断、重复或不一致载荷。
+// Parse bounded central-directory ZIP64 extra (0x0001); enforce single-disk and existing size limits.
+static bool cd_extras_parse(cd_reader_t* cd, uint32_t pos, uint16_t len,
+                            uint32_t* unpacked, uint32_t* packed, uint32_t* offset,
+                            uint16_t* disk, uint32_t dir_start, esp_err_t* err) {
+    bool z64_seen = false;
     while (len) {
         uint8_t h[4];
-        if (len < 4 || !read_at(z, pos, h, 4) || u16(h + 2) > len - 4) return false;
-        if (u16(h) == 1) {
-            uint8_t reserved[16];
-            if (!local_padding || padding_seen || u16(h + 2) != sizeof(reserved) ||
-                !read_at(z, pos + 4, reserved, sizeof(reserved))) return false;
-            for (size_t i = 0; i < sizeof(reserved); ++i) if (reserved[i]) return false;
-            padding_seen = true;
+        if (len < 4 || !cd_read(cd, pos, h, 4)) { *err = ESP_ERR_INVALID_SIZE; return false; }
+        uint16_t tag = u16(h), dlen = u16(h + 2);
+        if (dlen > len - 4) { *err = ESP_ERR_INVALID_SIZE; return false; }
+        if (tag == 1) {
+            if (z64_seen || dlen > 28) { *err = ESP_ERR_INVALID_SIZE; return false; }
+            uint8_t data[28];
+            if (dlen && !cd_read(cd, pos + 4, data, dlen)) { *err = ESP_ERR_INVALID_SIZE; return false; }
+            const bool need_unp = *unpacked == UINT32_MAX;
+            const bool need_pkd = *packed == UINT32_MAX;
+            const bool need_off = *offset == UINT32_MAX;
+            const bool need_dsk = *disk == UINT16_MAX;
+            const uint16_t need = (uint16_t)((need_unp ? 8u : 0u) + (need_pkd ? 8u : 0u) +
+                                             (need_off ? 8u : 0u) + (need_dsk ? 4u : 0u));
+            size_t at = 0;
+            if (need && dlen == need) {
+                if (need_unp) {
+                    uint64_t v = u64(data + at); at += 8;
+                    if (v > ARCHIVE_ENTRY_MAX) { *err = ESP_ERR_NOT_SUPPORTED; return false; }
+                    *unpacked = (uint32_t)v;
+                }
+                if (need_pkd) {
+                    uint64_t v = u64(data + at); at += 8;
+                    if (v > ARCHIVE_ENTRY_MAX) { *err = ESP_ERR_NOT_SUPPORTED; return false; }
+                    *packed = (uint32_t)v;
+                }
+                if (need_off) {
+                    uint64_t v = u64(data + at); at += 8;
+                    if (v >= dir_start) { *err = ESP_ERR_INVALID_SIZE; return false; }
+                    *offset = (uint32_t)v;
+                }
+                if (need_dsk) {
+                    uint32_t v = u32(data + at);
+                    if (v != 0) { *err = ESP_ERR_NOT_SUPPORTED; return false; }
+                    *disk = 0;
+                }
+            } else if (dlen == 0 && !need) {
+                /* Empty ZIP64 extra block with no sentinel fields. */
+            } else if (dlen == 16 || dlen == 24 || dlen == 28) {
+                if ((need_off && dlen < 24) || (need_dsk && dlen < 28)) {
+                    *err = ESP_ERR_INVALID_SIZE; return false;
+                }
+                uint64_t unp64 = u64(data);
+                uint64_t pkd64 = u64(data + 8);
+                if (unp64 > ARCHIVE_ENTRY_MAX || pkd64 > ARCHIVE_ENTRY_MAX) {
+                    *err = ESP_ERR_NOT_SUPPORTED; return false;
+                }
+                if (!need_unp && unp64 != *unpacked) { *err = ESP_ERR_INVALID_SIZE; return false; }
+                if (!need_pkd && pkd64 != *packed) { *err = ESP_ERR_INVALID_SIZE; return false; }
+                *unpacked = (uint32_t)unp64;
+                *packed = (uint32_t)pkd64;
+                if (dlen >= 24) {
+                    uint64_t off64 = u64(data + 16);
+                    if (off64 >= dir_start) { *err = ESP_ERR_INVALID_SIZE; return false; }
+                    if (!need_off && off64 != *offset) { *err = ESP_ERR_INVALID_SIZE; return false; }
+                    *offset = (uint32_t)off64;
+                }
+                if (dlen == 28) {
+                    uint32_t dsk32 = u32(data + 24);
+                    if (dsk32 != 0 || (!need_dsk && dsk32 != *disk)) {
+                        *err = ESP_ERR_NOT_SUPPORTED; return false;
+                    }
+                    *disk = 0;
+                }
+            } else {
+                *err = ESP_ERR_INVALID_SIZE;
+                return false;
+            }
+            z64_seen = true;
         }
-        uint32_t step = 4U + u16(h + 2);
+        uint32_t step = 4U + dlen;
         pos += step;
         len = (uint16_t)(len - step);
     }
+    if (*unpacked == UINT32_MAX || *packed == UINT32_MAX ||
+        *offset == UINT32_MAX || *disk == UINT16_MAX) {
+        *err = ESP_ERR_NOT_SUPPORTED;
+        return false;
+    }
+    return true;
+}
+
+// 校验本地头扩展字段：兼容全零 16 字节预留占位及与中央目录一致的有界 ZIP64 尺寸字段。
+// Validate local extras: accept a zero-filled 16-byte placeholder or consistent bounded ZIP64 sizes.
+static bool local_extras_valid(zip_reader_t* z, uint32_t pos, uint16_t len,
+                               const zip_entry_t* entry,
+                               uint32_t local_packed, uint32_t local_unpacked) {
+    const bool dd = (entry->flags & 8u) != 0;
+    const bool sentinel_pkd = local_packed == UINT32_MAX;
+    const bool sentinel_unp = local_unpacked == UINT32_MAX;
+    bool z64_seen = false;
+    while (len) {
+        uint8_t h[4];
+        if (len < 4 || !read_at(z, pos, h, 4)) return false;
+        uint16_t tag = u16(h), dlen = u16(h + 2);
+        if (dlen > len - 4) return false;
+        if (tag == 1) {
+            if (z64_seen) return false;
+            if (sentinel_pkd || sentinel_unp) {
+                uint8_t data[16];
+                if (dlen != sizeof(data) || !read_at(z, pos + 4, data, sizeof(data))) return false;
+                uint64_t unp64 = u64(data), pkd64 = u64(data + 8);
+                if (!dd) {
+                    if (unp64 != entry->unpacked || pkd64 != entry->packed) return false;
+                } else {
+                    const bool zeros = unp64 == 0 && pkd64 == 0;
+                    const bool exact = unp64 == entry->unpacked && pkd64 == entry->packed;
+                    if (!zeros && !exact) return false;
+                }
+            } else {
+                if (dd) return false;
+                if (dlen == 16) {
+                    uint8_t data[16];
+                    if (!read_at(z, pos + 4, data, sizeof(data))) return false;
+                    uint64_t unp64 = u64(data), pkd64 = u64(data + 8);
+                    const bool zeros = unp64 == 0 && pkd64 == 0;
+                    const bool exact = unp64 == entry->unpacked && pkd64 == entry->packed;
+                    if (!zeros && !exact) return false;
+                } else if (dlen != 0) {
+                    return false;
+                }
+            }
+            z64_seen = true;
+        }
+        uint32_t step = 4U + dlen;
+        pos += step;
+        len = (uint16_t)(len - step);
+    }
+    if ((sentinel_pkd || sentinel_unp) && !z64_seen) return false;
     return true;
 }
 
@@ -149,7 +315,7 @@ void zip_close(zip_reader_t* z) {
 #else
 #endif
     if (z->file) fclose(z->file);
-    if (z->entries) for (unsigned i = 0; i < z->count; ++i) free(z->entries[i].name);
+    free(z->name_pool);
     free(z->entries);
     free(z->slots);
     free(z);
@@ -190,6 +356,7 @@ esp_err_t zip_open(const char* path, zip_reader_t** out) {
     if (!z) return ESP_ERR_NO_MEM;
     esp_err_t err = ESP_ERR_INVALID_SIZE;
     uint8_t* tail = NULL;
+    uint8_t* cd_buf = NULL;
     z->file = fopen(path, "rb");
     if (!z->file) { err = ESP_ERR_NOT_FOUND; goto fail; }
     if (fseek(z->file, 0, SEEK_END)) goto fail;
@@ -213,80 +380,179 @@ esp_err_t zip_open(const char* path, zip_reader_t** out) {
         --end;
     }
     const uint8_t* eocd = tail + end;
-    err = ESP_ERR_NOT_SUPPORTED;
-    if (u16(eocd + 4) || u16(eocd + 6) || u16(eocd + 8) != u16(eocd + 10) ||
-        u16(eocd + 10) > ZIP_ENTRY_MAX || u32(eocd + 12) == UINT32_MAX || u32(eocd + 16) == UINT32_MAX) goto fail;
-    z->count = u16(eocd + 10);
-    z->directory = u32(eocd + 16);
-    uint32_t dir_size = u32(eocd + 12), eocd_pos = tail_pos + end;
-    err = ESP_ERR_INVALID_SIZE;
-    if (dir_size > DIRECTORY_MAX || z->directory > eocd_pos || dir_size != eocd_pos - z->directory) goto fail;
-    free(tail); tail = NULL;
-    if (z->count) {
-        z->entries = heap_caps_calloc(z->count, sizeof(*z->entries), PSRAM);
-        unsigned slots = 16;
-        while (slots < (unsigned)z->count * 2) slots *= 2;
-        z->slots = heap_caps_calloc(slots, sizeof(*z->slots), PSRAM);
-        z->slot_mask = (uint16_t)(slots - 1);
-        if (!z->entries || !z->slots) { err = ESP_ERR_NO_MEM; goto fail; }
+    uint32_t eocd_pos = tail_pos + (uint32_t)end;
+    uint16_t disk_this = u16(eocd + 4), disk_cd = u16(eocd + 6);
+    uint16_t entries_disk = u16(eocd + 8), entries_total = u16(eocd + 10);
+    uint32_t dir_size = u32(eocd + 12), dir_off = u32(eocd + 16);
+    uint32_t cd_end = eocd_pos;
+    uint16_t total_records = entries_total;
+    bool zip64_eocd = false;
+    const bool needs_zip64 = disk_this == UINT16_MAX || disk_cd == UINT16_MAX ||
+        entries_disk == UINT16_MAX || entries_total == UINT16_MAX ||
+        dir_size == UINT32_MAX || dir_off == UINT32_MAX ||
+        dir_off > eocd_pos || dir_size != eocd_pos - dir_off;
+    if (needs_zip64 && eocd_pos >= 76U) {
+        uint8_t loc[20];
+        bool loc_ok = end >= sizeof(loc)
+            ? (memcpy(loc, tail + end - sizeof(loc), sizeof(loc)), true)
+            : read_at(z, eocd_pos - (uint32_t)sizeof(loc), loc, sizeof(loc));
+        if (loc_ok && u32(loc) == UINT32_C(0x07064b50)) {
+            uint32_t loc_disk = u32(loc + 4), loc_disks = u32(loc + 16);
+            uint64_t z64_off = u64(loc + 8);
+            uint32_t loc_pos = eocd_pos - (uint32_t)sizeof(loc);
+            err = ESP_ERR_NOT_SUPPORTED;
+            if (loc_disk != 0 || loc_disks != 1) goto fail;
+            err = ESP_ERR_INVALID_SIZE;
+            if (z64_off > loc_pos || loc_pos - z64_off < 56U) goto fail;
+            uint8_t z64[56];
+            if (!read_at(z, (uint32_t)z64_off, z64, sizeof(z64)) ||
+                u32(z64) != UINT32_C(0x06064b50)) goto fail;
+            uint64_t z64_rem = u64(z64 + 4);
+            if (z64_rem < 44U || z64_rem > (uint64_t)(loc_pos - z64_off) - 12U ||
+                12U + z64_rem != (uint64_t)(loc_pos - z64_off)) goto fail;
+            err = ESP_ERR_NOT_SUPPORTED;
+            uint32_t z64_disk_this = u32(z64 + 16), z64_disk_cd = u32(z64 + 20);
+            uint64_t z64_disk_cnt = u64(z64 + 24), z64_total_cnt = u64(z64 + 32);
+            uint64_t z64_dir_size = u64(z64 + 40), z64_dir_off = u64(z64 + 48);
+            if (z64_disk_this != 0 || z64_disk_cd != 0 ||
+                z64_disk_cnt != z64_total_cnt || z64_total_cnt > ZIP_ENTRY_MAX ||
+                (disk_this != 0 && disk_this != UINT16_MAX) ||
+                (disk_cd != 0 && disk_cd != UINT16_MAX) ||
+                (entries_disk != UINT16_MAX && entries_disk != z64_total_cnt) ||
+                (entries_total != UINT16_MAX && entries_total != z64_total_cnt) ||
+                (dir_size != UINT32_MAX && dir_size != z64_dir_size) ||
+                (dir_off != UINT32_MAX && dir_off != z64_dir_off)) goto fail;
+            err = ESP_ERR_INVALID_SIZE;
+            if (z64_dir_size > DIRECTORY_MAX || z64_dir_off > z64_off ||
+                z64_dir_size != z64_off - z64_dir_off) goto fail;
+            total_records = (uint16_t)z64_total_cnt;
+            dir_off = (uint32_t)z64_dir_off;
+            dir_size = (uint32_t)z64_dir_size;
+            cd_end = (uint32_t)z64_off;
+            zip64_eocd = true;
+        }
     }
+    if (!zip64_eocd) {
+        err = ESP_ERR_NOT_SUPPORTED;
+        if (disk_this || disk_cd || entries_disk != entries_total ||
+            entries_total > ZIP_ENTRY_MAX || dir_size == UINT32_MAX || dir_off == UINT32_MAX) goto fail;
+        err = ESP_ERR_INVALID_SIZE;
+        if (dir_size > DIRECTORY_MAX || dir_off > cd_end || dir_size != cd_end - dir_off) goto fail;
+    }
+    z->directory = dir_off;
+    free(tail); tail = NULL;
+    size_t pool_cap = 0, pool_used = 0;
+    if (total_records) {
+        z->entries = heap_caps_calloc(total_records, sizeof(*z->entries), PSRAM);
+        uint32_t slots = 16;
+        while (slots < (uint32_t)total_records * 2U) slots *= 2U;
+        z->slots = heap_caps_calloc(slots, sizeof(*z->slots), PSRAM);
+        z->slot_mask = slots - 1U;
+        // 每条中央目录记录至少 46 字节定长头 + name_len，故全部 (name_len+1) 总和必不超过 dir_size - 45*N。
+        // Each CD record has 46 fixed bytes + name_len, so sum(name_len+1) <= dir_size - 45*N.
+        pool_cap = dir_size > (uint32_t)total_records * 45U ?
+            (size_t)(dir_size - (uint32_t)total_records * 45U) : (size_t)total_records * 2U;
+        z->name_pool = heap_caps_malloc(pool_cap ? pool_cap : 1U, PSRAM);
+        if (!z->entries || !z->slots || !z->name_pool) { err = ESP_ERR_NO_MEM; goto fail; }
+    }
+    size_t cd_buf_cap = dir_size < CD_READ_BUF_SIZE ? dir_size : CD_READ_BUF_SIZE;
+    if (cd_buf_cap) cd_buf = heap_caps_malloc(cd_buf_cap, PSRAM);
+    cd_reader_t cd = {.file = z->file, .buf = cd_buf, .buf_cap = cd_buf ? cd_buf_cap : 0, .limit = cd_end};
     uint32_t pos = z->directory;
-    for (unsigned i = 0; i < z->count; ++i) {
+    unsigned stored = 0;
+    for (unsigned i = 0; i < total_records; ++i) {
+#ifdef ESP_PLATFORM
+        if ((i & 511U) == 511U) vTaskDelay(1);
+#endif
         uint8_t h[46];
         err = ESP_ERR_INVALID_SIZE;
-        if (pos > eocd_pos || eocd_pos - pos < sizeof(h) || !read_at(z, pos, h, sizeof(h)) || u32(h) != UINT32_C(0x02014b50)) goto fail;
-        zip_entry_t* entry = &z->entries[i];
+        if (pos > cd_end || cd_end - pos < sizeof(h) || !cd_read(&cd, pos, h, sizeof(h)) ||
+            u32(h) != UINT32_C(0x02014b50)) goto fail;
+        zip_entry_t* entry = &z->entries[stored];
         entry->flags = u16(h + 8); entry->method = u16(h + 10);
         entry->crc = u32(h + 16); entry->packed = u32(h + 20); entry->unpacked = u32(h + 24); entry->offset = u32(h + 42);
-        uint16_t name_len = u16(h + 28), extra_len = u16(h + 30), comment_len = u16(h + 32);
-        uint32_t record_len = sizeof(h) + (uint32_t)name_len + extra_len + comment_len;
+        uint16_t name_len = u16(h + 28), extra_len = u16(h + 30), comment_len = u16(h + 32), entry_disk = u16(h + 34);
+        uint32_t record_len = (uint32_t)sizeof(h) + (uint32_t)name_len + extra_len + comment_len;
+        if (!name_len || name_len > NAME_MAX_BYTES || record_len > cd_end - pos) goto fail;
+        if (!cd_extras_parse(&cd, pos + 46U + name_len, extra_len,
+                             &entry->unpacked, &entry->packed, &entry->offset,
+                             &entry_disk, z->directory, &err)) goto fail;
         err = ESP_ERR_NOT_SUPPORTED;
         // 部分制作工具为普通存储或 DEFLATE 条目设置 bit 4；内容仍按 method 与 CRC 验证。
         // Some EPUB packagers set bit 4 on stored/DEFLATE entries; method and CRC still validate the payload.
-        if ((entry->flags & ~UINT16_C(0x081e)) || u16(h + 34) ||
+        if ((entry->flags & ~UINT16_C(0x081e)) || entry_disk ||
             (entry->method != 0 && entry->method != 8) ||
             entry->packed > ARCHIVE_ENTRY_MAX || entry->unpacked > ARCHIVE_ENTRY_MAX) goto fail;
         err = ESP_ERR_INVALID_SIZE;
-        if (!name_len || name_len > NAME_MAX_BYTES || record_len > eocd_pos - pos ||
-            entry->offset >= z->directory || z->directory - entry->offset < 30 ||
+        if (entry->offset >= z->directory || z->directory - entry->offset < 30 ||
             entry->packed > z->directory - entry->offset - 30 ||
             (entry->method == 0 && entry->packed != entry->unpacked)) goto fail;
-        entry->name = heap_caps_malloc((size_t)name_len + 1, PSRAM);
-        if (!entry->name) { err = ESP_ERR_NO_MEM; goto fail; }
-        if (!read_at(z, pos + 46, entry->name, name_len) || memchr(entry->name, 0, name_len)) goto fail;
-        entry->name[name_len] = 0;
-        uint16_t slot = (uint16_t)(name_hash(entry->name) & z->slot_mask);
+        if (pool_used + (size_t)name_len + 1U > pool_cap) goto fail;
+        entry->name_off = (uint32_t)pool_used;
+        char* name_ptr = z->name_pool + pool_used;
+        if (!cd_read(&cd, pos + 46U, name_ptr, name_len) || memchr(name_ptr, 0, name_len)) goto fail;
+        name_ptr[name_len] = 0;
+        bool duplicate_dir = false;
+        uint32_t slot = name_hash(name_ptr) & z->slot_mask;
         while (z->slots[slot]) {
-            if (!strcmp(entry->name, z->entries[z->slots[slot] - 1].name)) goto fail;
-            slot = (uint16_t)((slot + 1) & z->slot_mask);
+            const zip_entry_t* prev = &z->entries[z->slots[slot] - 1];
+            if (!strcmp(name_ptr, z->name_pool + prev->name_off)) {
+                if (name_ptr[name_len - 1] == '/' && entry->packed == 0 && entry->unpacked == 0 &&
+                    prev->packed == 0 && prev->unpacked == 0) {
+                    duplicate_dir = true;
+                    break;
+                }
+                goto fail;
+            }
+            slot = (slot + 1U) & z->slot_mask;
         }
-        z->slots[slot] = (uint16_t)(i + 1);
-        if (!extras_valid(z, pos + 46 + name_len, extra_len, false)) goto fail;
+        if (!duplicate_dir) {
+            pool_used += (size_t)name_len + 1U;
+            z->slots[slot] = (uint16_t)(stored + 1U);
+            ++stored;
+        }
         pos += record_len;
     }
-    if (pos != eocd_pos) goto fail;
+    if (pos != cd_end) goto fail;
+    free(cd_buf); cd_buf = NULL;
+    z->count = (uint16_t)stored;
+    if (z->name_pool && pool_cap > pool_used + 32768U) {
+        char* shrunk = heap_caps_realloc(z->name_pool, pool_used ? pool_used : 1U, PSRAM);
+        if (shrunk) z->name_pool = shrunk;
+    }
     *out = z;
     return ESP_OK;
 fail:
+    free(cd_buf);
     free(tail);
     zip_close(z);
     return err;
 }
 
 int zip_find(const zip_reader_t* z, const char* name) {
-    if (z && name && z->slots) {
-        uint16_t slot = (uint16_t)(name_hash(name) & z->slot_mask);
+    if (z && name && z->slots && z->name_pool) {
+        uint32_t slot = name_hash(name) & z->slot_mask;
         while (z->slots[slot]) {
             int index = z->slots[slot] - 1;
-            if (!strcmp(z->entries[index].name, name)) return index;
-            slot = (uint16_t)((slot + 1) & z->slot_mask);
+            if (!strcmp(z->name_pool + z->entries[index].name_off, name)) return index;
+            slot = (slot + 1U) & z->slot_mask;
         }
     }
     return -1;
 }
 
+int zip_find_ci(const zip_reader_t* z, const char* name) {
+    if (!z || !name || !*name || !z->name_pool) return -1;
+    int exact = zip_find(z, name);
+    if (exact >= 0) return exact;
+    for (unsigned i = 0; i < z->count; ++i) {
+        if (ascii_str_eq_ci(z->name_pool + z->entries[i].name_off, name)) return (int)i;
+    }
+    return -1;
+}
+
 const char* zip_entry_name(const zip_reader_t* z, int index) {
-    return z && index >= 0 && index < z->count ? z->entries[index].name : NULL;
+    return z && z->name_pool && index >= 0 && index < z->count ? z->name_pool + z->entries[index].name_off : NULL;
 }
 
 size_t zip_entry_count(const zip_reader_t* z) { return z ? z->count : 0; }
@@ -298,21 +564,28 @@ size_t zip_entry_size(const zip_reader_t* z, int index) {
 static esp_err_t entry_data_offset(zip_reader_t *z, const zip_entry_t *entry, uint32_t *data_pos) {
     uint8_t h[30];
     if (!read_at(z, entry->offset, h, sizeof(h)) || u32(h) != UINT32_C(0x04034b50) ||
-        u16(h + 6) != entry->flags || u16(h + 8) != entry->method ||
-        u32(h + 18) == UINT32_MAX || u32(h + 22) == UINT32_MAX) return ESP_ERR_INVALID_SIZE;
+        u16(h + 6) != entry->flags || u16(h + 8) != entry->method) return ESP_ERR_INVALID_SIZE;
+    uint32_t local_crc = u32(h + 14), local_packed = u32(h + 18), local_unpacked = u32(h + 22);
     uint16_t name_len = u16(h + 26), extra_len = u16(h + 28);
     uint32_t header_size = 30U + name_len + extra_len;
-    if (name_len != strlen(entry->name) || header_size > z->directory - entry->offset ||
+    const char* entry_name = z->name_pool + entry->name_off;
+    if (name_len != strlen(entry_name) || header_size > z->directory - entry->offset ||
         entry->packed > z->directory - entry->offset - header_size) return ESP_ERR_INVALID_SIZE;
-    if (!(entry->flags & 8) && (u32(h + 14) != entry->crc || u32(h + 18) != entry->packed || u32(h + 22) != entry->unpacked)) return ESP_ERR_INVALID_SIZE;
+    if (!(entry->flags & 8)) {
+        if (local_crc != entry->crc ||
+            (local_packed != UINT32_MAX && local_packed != entry->packed) ||
+            (local_unpacked != UINT32_MAX && local_unpacked != entry->unpacked))
+            return ESP_ERR_INVALID_SIZE;
+    }
     // 名字最长 1024 字节；留在栈上的话下面的 inflate 就顶着它跑，放 PSRAM，用完立刻还。
     // The name runs to 1024 bytes; on the stack the inflate below would sit on top of it, so it
     // lives in PSRAM and is handed back before the inflate starts.
     uint8_t* name = heap_caps_malloc(NAME_MAX_BYTES, PSRAM);
     if (name == NULL) return ESP_ERR_NO_MEM;
     bool name_ok = read_at(z, entry->offset + 30, name, name_len) &&
-                   memcmp(name, entry->name, name_len) == 0 &&
-                   extras_valid(z, entry->offset + 30 + name_len, extra_len, !(entry->flags & 8));
+                   memcmp(name, entry_name, name_len) == 0 &&
+                   local_extras_valid(z, entry->offset + 30 + name_len, extra_len, entry,
+                                      local_packed, local_unpacked);
     free(name);
     if (!name_ok) return ESP_ERR_INVALID_SIZE;
     *data_pos = entry->offset + header_size;
@@ -417,7 +690,7 @@ esp_err_t zip_stream_open(zip_reader_t *z, int index, zip_stream_t **out) {
     *out = NULL;
     if (!z || index < 0 || index >= z->count) return ESP_ERR_INVALID_ARG;
     const zip_entry_t *entry = &z->entries[index];
-    if (entry->packed > ZIP_INPUT_MAX || entry->unpacked > ZIP_OUTPUT_MAX) return ESP_ERR_INVALID_SIZE;
+    if (entry->packed > ZIP_STREAM_INPUT_MAX || entry->unpacked > ZIP_STREAM_MAX) return ESP_ERR_INVALID_SIZE;
     uint32_t data;
     esp_err_t err = entry_data_offset(z, entry, &data);
     if (err != ESP_OK) return err;

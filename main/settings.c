@@ -63,7 +63,7 @@ static bool reader_full_pages_valid(uint8_t pages) {
 #define NVS_KEY_HOME_FULL "home_full"
 #define NVS_KEY_CLOCK_12H "clk12"
 #define NVS_KEY_LOW_GHOST "lowghost"
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 #define NVS_KEY_NAV_STYLE "nav_style"
 #endif
 #define NVS_KEY_HOME_COMPONENT "home_widget"
@@ -89,6 +89,7 @@ static bool reader_full_pages_valid(uint8_t pages) {
 #define NVS_KEY_BOOK_AA "bk_aa"
 #define NVS_KEY_BOOK_BACKGROUND "bk_bg"
 #define NVS_KEY_READER_FULL "rd_gc16"
+#define NVS_KEY_READER_CLEAN "rd_clean"
 #define NVS_KEY_FULL_OFF_MIGRATION "gc16off"
 #define NVS_KEY_READER_TURN "rd_turn"
 #define NVS_KEY_POWER_TURN "rd_power"
@@ -138,10 +139,15 @@ static uint32_t s_pin_locked_at;
 static bool s_home_full_refresh = true;
 static bool s_clock_12h;
 static bool s_low_ghost = false;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 static app_nav_style_t s_nav_style = APP_NAV_ROUNDED;
 #endif
-static app_home_component_t s_home_component = APP_HOME_MOON;
+#if KIIKO_S31_SINGLE_READER
+#define DEFAULT_HOME_COMPONENT APP_HOME_DOT
+#else
+#define DEFAULT_HOME_COMPONENT APP_HOME_MOON
+#endif
+static app_home_component_t s_home_component = DEFAULT_HOME_COMPONENT;
 static uint8_t s_home_goal_minutes = 30;
 static app_main_refresh_mode_t s_main_refresh;
 #if KIIKO_BOARD_METALIO47
@@ -167,6 +173,7 @@ static int8_t s_book_weight_fine;
 static bool s_book_antialias = true;
 static char s_book_background[288];
 static uint8_t s_reader_full_pages = 15;
+static bool s_reader_soft_cleanup = true;
 static uint8_t s_reader_turn_effect;
 static int s_book_line = 130;
 static int s_book_para = 50;
@@ -271,7 +278,7 @@ static void migrate_reader_full_off(nvs_handle_t read) {
 }
 
 void app_settings_init(void) {
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     s_nav_style = APP_NAV_ROUNDED;
 #endif
     s_reader_controls_loaded=false;s_shelf_badges=true;
@@ -281,7 +288,8 @@ void app_settings_init(void) {
     // 缺省与读取失败采用新默认，随后仅由有效的已保存选择覆盖。
     // Use current defaults on missing/failed reads, then apply valid saved preferences.
     s_home_full_refresh = true;
-    s_home_component = APP_HOME_MOON;
+    s_reader_soft_cleanup = true;
+    s_home_component = DEFAULT_HOME_COMPONENT;
     s_shelf_style = 6;
     s_fast_charge = true;
     esp_err_t err = nvs_flash_init();
@@ -324,12 +332,12 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_CLOCK_12H, &raw) == ESP_OK) s_clock_12h = raw != 0;
     raw = 0;
     if (nvs_get_u8(h, NVS_KEY_LOW_GHOST, &raw) == ESP_OK) s_low_ghost = raw != 0;
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     if (nvs_get_u8(h, NVS_KEY_NAV_STYLE, &raw) == ESP_OK && raw < APP_NAV_STYLE_COUNT) s_nav_style = (app_nav_style_t)raw;
 #endif
     raw = 0;
     s_home_component = nvs_get_u8(h, NVS_KEY_HOME_COMPONENT, &raw) == ESP_OK && raw < APP_HOME_COMPONENT_COUNT
-        ? (raw == 3 ? APP_HOME_CLOCK : (app_home_component_t)raw) : APP_HOME_MOON;
+        ? (raw == 3 ? APP_HOME_CLOCK : (app_home_component_t)raw) : DEFAULT_HOME_COMPONENT;
     raw = 30;
     s_home_goal_minutes = nvs_get_u8(h, NVS_KEY_HOME_GOAL, &raw) == ESP_OK && raw >= 5 && raw <= 180 && raw % 5 == 0 ? raw : 30;
     raw = 0;
@@ -411,6 +419,8 @@ void app_settings_init(void) {
         reader_full_pages_valid(reader_full_pages))
         s_reader_full_pages = reader_full_pages;
     migrate_reader_full_off(h);
+    uint8_t reader_soft_clean = 1;
+    s_reader_soft_cleanup = nvs_get_u8(h, NVS_KEY_READER_CLEAN, &reader_soft_clean) != ESP_OK || reader_soft_clean != 0;
     uint8_t reader_turn_effect = 0;
     if (nvs_get_u8(h, NVS_KEY_READER_TURN, &reader_turn_effect) == ESP_OK && reader_turn_effect <= READER_TURN_EFFECT_MAX)
         s_reader_turn_effect = reader_turn_effect;
@@ -649,7 +659,7 @@ bool app_settings_clock_12h(void){return s_clock_12h;}
 void app_settings_set_clock_12h(bool enabled){
     if(enabled!=s_clock_12h&&shelf_preference_put(NVS_KEY_CLOCK_12H,enabled))s_clock_12h=enabled;
 }
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 app_nav_style_t app_settings_nav_style(void) { return s_nav_style; }
 bool app_settings_set_nav_style(app_nav_style_t style) {
     if ((unsigned)style >= APP_NAV_STYLE_COUNT) return false;
@@ -875,6 +885,12 @@ void app_settings_set_reader_full_pages(uint8_t pages) {
     if (!reader_full_pages_valid(pages) || pages == s_reader_full_pages) return;
     s_reader_full_pages = pages;
     nvs_put_u8(NVS_KEY_READER_FULL, pages);
+}
+bool app_settings_reader_soft_cleanup(void) { return s_reader_soft_cleanup; }
+void app_settings_set_reader_soft_cleanup(bool soft) {
+    if (soft == s_reader_soft_cleanup) return;
+    s_reader_soft_cleanup = soft;
+    nvs_put_u8(NVS_KEY_READER_CLEAN, soft ? 1 : 0);
 }
 uint8_t app_settings_reader_turn_effect(void) { return s_reader_turn_effect; }
 void app_settings_set_reader_turn_effect(uint8_t effect) {

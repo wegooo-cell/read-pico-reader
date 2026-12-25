@@ -890,3 +890,29 @@ void book_txt_heading_blocks(const book_txt_t *b, html_text_t *text) {
     if (text->count) text->blocks = blocks;
     else free(blocks);
 }
+
+esp_err_t book_txt_search_chapter(book_txt_t *b, size_t chapter,
+                                  book_search_chunk_cb_t cb, void *user,
+                                  size_t *chapter_text_len) {
+    if (chapter_text_len) *chapter_text_len = 0;
+    if (!b || !b->file || !cb || chapter >= b->count) return ESP_ERR_INVALID_ARG;
+    const size_t saved_chapter = b->mapped_chapter;
+    const size_t saved_begin = b->mapped_begin;
+    const size_t saved_end = b->mapped_end;
+    const size_t saved_title = b->mapped_title;
+    const bool saved_mapped = b->mapped;
+    char *utf8 = NULL;
+    size_t len = 0;
+    esp_err_t err = book_txt_load_target(b, chapter, SIZE_MAX, NULL, &utf8, &len);
+    if (err == ESP_OK) {
+        if (chapter_text_len) *chapter_text_len = len;
+        if (utf8 && len) (void)cb(utf8, len, NULL, 0, 0, len, user);
+        free(utf8);
+    }
+    b->mapped_chapter = saved_chapter;
+    b->mapped_begin = saved_begin;
+    b->mapped_end = saved_end;
+    b->mapped_title = saved_title;
+    b->mapped = saved_mapped;
+    return err;
+}

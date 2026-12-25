@@ -91,6 +91,12 @@ int main(void){
  book_excerpt_offer_position(source,&position,&current_text,true,0,true);
  assert(writes==before+1);memset(&s_ticket_excerpt,0,sizeof(s_ticket_excerpt));
  assert(book_excerpt_load_position(source,&position,output)&&!strcmp(output,middle));
+ // Tagged windowed EPUB part_base (bit 31 set) must also round-trip live and persisted excerpts.
+ current_text.part_base=(UINT32_C(1)<<31)|(45u<<16);
+ position.byte_off=(uint32_t)(current_text.part_base+next_body);
+ book_excerpt_offer_position(source,&position,&current_text,true,0,true);
+ memset(&s_ticket_excerpt,0,sizeof(s_ticket_excerpt));
+ assert(book_excerpt_load_position(source,&position,output)&&!strcmp(output,middle));
  --position.byte_off;
  assert(!book_excerpt_load_position(source,&position,output)&&!output[0]);
  const char *fragment="没有标点也可以从当前正文提取这段书摘";

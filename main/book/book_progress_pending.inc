@@ -3,7 +3,11 @@
 // Bound the internal queue of unsynced PICO checkpoints and reuse the existing card slots.
 enum { PENDING_SLOTS = 4, PENDING_HEADER = 17, PENDING_MAX = PENDING_HEADER + RECORD_CAP };
 static const char *const pending_keys[PENDING_SLOTS] = {"p0", "p1", "p2", "p3"};
+#if KIIKO_BOARD_METALIO47
+static const char *const pending_ns = "mt_pending";
+#else
 static const char *const pending_ns = "rp_pending";
+#endif
 
 static esp_err_t read_pending(nvs_handle_t h, unsigned slot, uint8_t bytes[PENDING_MAX], size_t *length) {
     *length = PENDING_MAX;
@@ -103,7 +107,16 @@ static esp_err_t erase_pending(unsigned slot) {
 
 static esp_err_t replay_last(const char *path, uint32_t sequence, uint32_t media, uint32_t mount) {
     char last[PATH_CAP]; size_t len = sizeof(last);
+#if KIIKO_S31_SINGLE_READER
+    nvs_handle_t reader;
+    esp_err_t err = nvs_open(NS, NVS_READONLY, &reader);
+    if (err == ESP_OK) {
+        err = nvs_get_str(reader, "last", last, &len);
+        nvs_close(reader);
+    }
+#else
     esp_err_t err = book_card_read_legacy(BOOK_CARD_READER, "last", last, &len);
+#endif
     if (err == ESP_OK) {
         if (!len || !memchr(last, 0, len) || !path_valid(last)) return ESP_ERR_INVALID_STATE;
         if (!strcmp(last, path)) return ESP_OK;

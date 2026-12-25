@@ -16,7 +16,14 @@
 typedef enum {
     BOOK_KIND_TXT, ///< 文本 / Plain text
     BOOK_KIND_EPUB, ///< EPUB 容器 / EPUB container
+    BOOK_KIND_MOBI, ///< MOBI / PalmDOC 电子书 / MOBI container
+    BOOK_KIND_AZW3, ///< AZW3 / KF8 电子书 / AZW3 (KF8) container
+    BOOK_KIND_FB2, ///< FB2 / FictionBook 2.0 XML
 } book_kind_t;
+static inline bool book_kind_is_structured(book_kind_t kind) {
+    return kind == BOOK_KIND_EPUB || kind == BOOK_KIND_MOBI ||
+           kind == BOOK_KIND_AZW3 || kind == BOOK_KIND_FB2;
+}
 /// 打开并替换当前书源。/ Open and replace the current source.
 esp_err_t book_open(const char *path);
 /// 关闭书源并释放目录。/ Close the source and free its index.
@@ -31,6 +38,7 @@ size_t book_chapter_count(void);
 /// Keep corroborated authored navigation, recovering weak indexes from body headings while retaining spine progress.
 /// TXT目录按需读标题并定位到旧阅读分段内，保留已有进度/书签编号。/ TXT titles load on demand and target offsets inside legacy reading segments, preserving progress/bookmark IDs.
 size_t book_navigation_count(void);
+bool book_navigation_is_fallback(void);
 size_t book_navigation_chapter(size_t position);
 esp_err_t book_navigation_title(size_t position, char *buf, size_t cap);
 const char *book_navigation_anchor(size_t position);
@@ -80,7 +88,7 @@ uint32_t book_chapter_byte_offset(size_t i);
 book_kind_t book_kind(void);
 
 esp_err_t book_chapter_image_dimensions(size_t chapter, const char *src, unsigned *width, unsigned *height);
-#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#if defined(ESP_PLATFORM) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
 /// PICO 正文直接 PNG 的探测和逐行解码。/ Pico inline direct-PNG probe and row decode.
 esp_err_t book_chapter_png_info(size_t chapter, const char *src, size_t *bytes, unsigned *width, unsigned *height);
 esp_err_t book_chapter_png_grayscale(size_t chapter, const char *src, unsigned width, unsigned height, uint8_t *out);
@@ -100,3 +108,25 @@ int book_chapter_prefetch_step(size_t chapter);
 /// 优先读小型章节摘要，缺失时只校验已有索引并保存摘要；不解析书籍，未知返回0。
 /// Prefer tiny summaries; otherwise validate an existing index and save its count, without parsing a book; unknown returns zero.
 uint16_t book_cached_chapter_count(const char *path,uint32_t size,int64_t modified);
+
+/// 流式全书搜索回调：返回 true 继续扫描，返回 false 提前结束当前章。
+/// Streaming search chunk callback: return true to continue, false to stop this chapter early.
+typedef bool (*book_search_chunk_cb_t)(const char *utf8, size_t len,
+                                       const uint32_t *source_offsets,
+                                       size_t chunk_base_offset,
+                                       size_t scan_start, size_t scan_limit,
+                                       void *user);
+typedef struct book_source_search_stream book_source_search_stream_t;
+/// 打开单章流式搜索（仅 EPUB 需分片流式；其他格式返回 NULL 并由 book_source_search_chapter 一次扫描）。
+/// Open incremental per-chapter search stream (used for EPUB); returns NULL if unsupported/non-EPUB.
+esp_err_t book_source_search_stream_open(size_t chapter, book_source_search_stream_t **out);
+/// 推进流式章扫描最多 max_raw_bytes 源字节；返回 1=未完、0=本章完成或提前停、-1=出错。
+int book_source_search_stream_step(book_source_search_stream_t *stream, size_t max_raw_bytes,
+                                   book_search_chunk_cb_t cb, void *user, size_t *raw_advanced);
+void book_source_search_stream_close(book_source_search_stream_t *stream);
+/// 整章只读扫描（TXT/FB2/MOBI，保留当前阅读章节映射不变）。
+esp_err_t book_source_search_chapter(size_t chapter, book_search_chunk_cb_t cb, void *user,
+                                     size_t *chapter_text_len);
+/// 根据命中的章节与偏移解析真实章节展示标题（EPUB 按 source_offset，TXT 按 byte_off）。
+esp_err_t book_source_search_title(size_t chapter, size_t byte_offset, size_t source_offset,
+                                   char *buf, size_t cap);

@@ -96,3 +96,19 @@ int book_epub_prefetch_step(book_epub_t *book,size_t chapter);
 /// 只读与文件身份匹配的已有索引；未知/过期/损坏返回0，不打开或解析书籍。
 /// Read an identity-matching existing index only; unknown/stale/corrupt returns zero without parsing a book.
 uint16_t book_epub_cached_chapter_count(const char *path,uint32_t size,int64_t modified);
+
+typedef struct book_epub_search book_epub_search_t;
+typedef bool (*book_epub_search_cb_t)(const char *utf8, size_t len,
+                                      const uint32_t *source_offsets,
+                                      size_t chunk_base_offset,
+                                      size_t scan_start, size_t scan_limit,
+                                      void *user);
+/// 以独立 zip_stream 流式检索单章纯文本，不触碰 book->parts / CSS / 字体状态。
+/// Stream-search one XHTML chapter via an independent zip_stream without touching book->parts/CSS/fonts.
+esp_err_t book_epub_search_open(book_epub_t *book, size_t chapter, book_epub_search_t **out);
+int book_epub_search_step(book_epub_search_t *sc, size_t max_raw_bytes,
+                          book_epub_search_cb_t cb, void *user, size_t *raw_advanced);
+void book_epub_search_close(book_epub_search_t *sc);
+/// 按 spine 章节与原始 XHTML 偏移解析最匹配的目录标题（含大单章内分节）。
+esp_err_t book_epub_search_title(book_epub_t *book, size_t chapter, size_t source_offset,
+                                 char *buf, size_t cap);

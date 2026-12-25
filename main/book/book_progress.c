@@ -14,6 +14,9 @@
 #include "book_card_records.h"
 #include "book_font_size.h"
 #include "book_store.h"
+#if KIIKO_S31_SINGLE_READER
+#include "kiiko_board_config.h"
+#endif
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -28,7 +31,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
 #include "read_pico_sd.h"
 #endif
 #if defined(__GNUC__) && !defined(__clang__)
@@ -123,10 +126,9 @@ void book_progress_prepare_at_boot(void) {}
 static esp_err_t read_record(nvs_handle_t h, const char *key, uint8_t *data, size_t *len) {
 #ifdef ESP_PLATFORM
     size_t capacity=*len;
-    esp_err_t disk_error = disk_read(key,data,len,NULL);
-    char active[PROGRESS_ROOT_MAX];uint8_t selected[RECORD_CAP];size_t selected_len=sizeof(selected);
-    if(disk_error==ESP_OK && progress_active_dir(active,NULL) &&
-       disk_read_at(active,key,selected,&selected_len,NULL)==ESP_OK)return ESP_OK;
+    bool from_active=false;
+    esp_err_t disk_error = disk_read_ex(key,data,len,NULL,&from_active);
+    if(disk_error==ESP_OK && from_active)return ESP_OK;
     if(!h)return disk_error;
     uint8_t legacy[RECORD_CAP];size_t legacy_len=sizeof(legacy);
     esp_err_t err=nvs_get_blob(h,key,legacy,&legacy_len);
@@ -215,12 +217,17 @@ bool book_progress_load_batch(book_progress_query_t *queries, size_t count) {
 }
 
 #ifdef ESP_PLATFORM
-typedef struct {nvs_handle_t h;book_progress_record_fn visit;void *ctx;} progress_record_walk_t;
+typedef struct {nvs_handle_t h;book_progress_record_fn visit;void *ctx;bool from_active;} progress_record_walk_t;
 static esp_err_t visit_checked_file(const char *key,const uint8_t *value,size_t size,void *ctx) {
-    (void)value;(void)size;progress_record_walk_t *walk=ctx;
-    uint8_t data[RECORD_CAP];size_t len=sizeof(data);
-    esp_err_t err=read_record(walk->h,key,data,&len);
-    return err==ESP_OK && record_valid(data,len) ? walk->visit(key,data,len,walk->ctx) : err;
+    progress_record_walk_t *walk=ctx;
+    if(!record_valid(value,size))return ESP_OK;
+    if(!walk->from_active && walk->h){
+        uint8_t legacy[RECORD_CAP];size_t legacy_len=sizeof(legacy);
+        if(nvs_get_blob(walk->h,key,legacy,&legacy_len)==ESP_OK && record_valid(legacy,legacy_len) &&
+           record_newer(legacy,value))
+            return walk->visit(key,legacy,legacy_len,walk->ctx);
+    }
+    return walk->visit(key,value,size,walk->ctx);
 }
 #endif
 
@@ -229,12 +236,23 @@ esp_err_t book_progress_records(book_progress_record_fn visit, void *ctx) {
     nvs_handle_t h=0;esp_err_t opened=nvs_open(NS,NVS_READONLY,&h);
     if(opened!=ESP_OK)h=0;
 #ifdef ESP_PLATFORM
-    progress_record_walk_t walk={h,visit,ctx};
-    esp_err_t file_err=disk_walk(visit_checked_file,&walk,false);
-    if(file_err!=ESP_OK){if(h)nvs_close(h);return file_err;}
+    progress_seen_t visited_ok={0};
+    progress_record_walk_t walk={h,visit,ctx,false};
+    esp_err_t file_err=disk_walk_ex(visit_checked_file,&walk,false,&visited_ok,&walk.from_active);
+    if(file_err!=ESP_OK){progress_seen_free(&visited_ok);if(h)nvs_close(h);return file_err;}
 #endif
-    if(opened==ESP_ERR_NVS_NOT_FOUND)return ESP_OK;
-    if(opened!=ESP_OK)return warn_error(opened);
+    if(opened==ESP_ERR_NVS_NOT_FOUND){
+#ifdef ESP_PLATFORM
+        progress_seen_free(&visited_ok);
+#endif
+        return ESP_OK;
+    }
+    if(opened!=ESP_OK){
+#ifdef ESP_PLATFORM
+        progress_seen_free(&visited_ok);
+#endif
+        return warn_error(opened);
+    }
     nvs_iterator_t it=NULL;
     esp_err_t err=nvs_entry_find(NVS_DEFAULT_PART_NAME,NS,NVS_TYPE_BLOB,&it);
     uint8_t data[RECORD_CAP];
@@ -243,6 +261,10 @@ esp_err_t book_progress_records(book_progress_record_fn visit, void *ctx) {
         if(nvs_entry_info(it,&info)==ESP_OK){
             size_t len=sizeof(data);
 #ifdef ESP_PLATFORM
+            uint32_t khash=0;
+            if(!visited_ok.overflow && progress_key_hash(info.key,&khash) && progress_seen_has(&visited_ok,khash)){
+                err=nvs_entry_next(&it);continue;
+            }
             if(disk_read(info.key,data,&len,NULL)==ESP_OK){err=nvs_entry_next(&it);continue;}
             len=sizeof(data);
 #endif
@@ -252,6 +274,9 @@ esp_err_t book_progress_records(book_progress_record_fn visit, void *ctx) {
         err=nvs_entry_next(&it);
     }
     nvs_release_iterator(it);nvs_close(h);
+#ifdef ESP_PLATFORM
+    progress_seen_free(&visited_ok);
+#endif
     return err==ESP_ERR_NVS_NOT_FOUND?ESP_OK:err;
 }
 
@@ -336,7 +361,7 @@ static esp_err_t reserve_sequence(nvs_handle_t h, uint8_t *data, uint32_t floor)
     return err;
 }
 
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
 #include "book_progress_pending.inc"
 #endif
 
@@ -356,10 +381,10 @@ esp_err_t book_progress_save(const char* path, const book_progress_t* progress) 
     uint8_t original[RECORD_CAP];size_t original_len=sizeof(original);
     if(err==ESP_OK && read_record(h,key,original,&original_len)==ESP_OK) {
         data[20]=original[20];data[21]=original[21];
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
         order_floor = record_order(original);
 #endif
-#if !KIIKO_PICO_RESCUE_LAYOUT
+#if !KIIKO_PICO_RESCUE_LAYOUT && !KIIKO_S31_SINGLE_READER
     } else if(err==ESP_OK && !book_store_flash_ready()) data[21]=0x80;
 #else
     }
@@ -412,7 +437,7 @@ esp_err_t book_progress_copy_to(const char *old_path,const char *new_path,uint32
 
 esp_err_t book_progress_clear(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
     esp_err_t pending = pending_forget(path);
     if (pending != ESP_OK) return warn_error(pending);
 #endif
@@ -435,7 +460,7 @@ esp_err_t book_progress_forget(const char* path) {
     if (!path_valid(path)) return ESP_ERR_INVALID_ARG;
     for (book_progress_watch_t* watch = s_watches; watch; watch = watch->next)
         if (!strcmp(watch->path, path)) atomic_store(&watch->invalidated, true);
-#if defined(ESP_PLATFORM) && KIIKO_PICO_RESCUE_LAYOUT
+#if defined(ESP_PLATFORM) && (KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER)
     esp_err_t pending = pending_forget(path);
     if (pending != ESP_OK) return warn_error(pending);
 #endif

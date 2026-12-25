@@ -9,6 +9,7 @@ void metalio_frontlight_preview(unsigned,unsigned);
 void metalio_frontlight_toggle(void);
 void metalio_frontlight_commit(void);
 esp_err_t metalio_haptic_click(void);
+static inline uint32_t metalio_haptic_sequence(void) { return 0; }
 int metalio_take_volume(void);
 
 enum {METALIO_AI_NONE,METALIO_AI_SHORT,METALIO_AI_LONG};

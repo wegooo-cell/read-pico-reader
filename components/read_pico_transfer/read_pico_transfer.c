@@ -607,6 +607,17 @@ static int s_active_rx_ba = CONFIG_ESP_WIFI_RX_BA_WIN;
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 
+static void wait_s31_wifi_heap(size_t min_internal, size_t min_largest, size_t min_dma_largest) {
+    // Wait briefly for prior radio allocations to drain without stalling the UI for 4 s.
+    const int64_t wait_deadline = esp_timer_get_time() + INT64_C(1000000);
+    while ((heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_internal ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_largest ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < min_dma_largest) &&
+           esp_timer_get_time() < wait_deadline) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 // 对齐官方AP实现：小响应及时发送，上传仍由有界TCP窗口与写卡队列背压。
 // Match vendor AP: send small replies promptly; bounded TCP/card queues still provide upload backpressure.
 static esp_err_t transfer_socket_open(httpd_handle_t server, int socket) {
@@ -910,8 +921,29 @@ static esp_err_t sync_time_impl(uint32_t *utc_seconds) {
     if (err != ESP_OK) goto time_cleanup;
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     init.nvs_enable = false; // 与原厂S31一致；凭据只由本设备设置区管理。/ Reference S31 RAM-only driver config.
+    // 后台 NTP 对时仅收发单个 UDP 包，复用轻量无 AMPDU 的配置避免申请 64 个 RX 缓冲触发 ESP_ERR_NO_MEM。
+    // Background NTP exchanges one tiny UDP packet; use the AMPDU-free provision profile and retry on transient OOM.
+    wait_s31_wifi_heap(92u * 1024u, 24u * 1024u, 16u * 1024u);
+    ESP_LOGI("time_sync", "wifi pre-init internal free=%u largest=%u dma free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    const size_t time_dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t time_dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (time_dma_free < 56u * 1024u || time_dma_largest < 24u * 1024u)
+        transfer_s31_tight_receive_config(&init);
+    else
+        transfer_s31_provision_receive_config(&init);
     stage="wifi-init";
-    err = esp_wifi_init(&init); if (err != ESP_OK) goto time_cleanup;
+    for (unsigned attempt = 0;; ++attempt) {
+        err = esp_wifi_init(&init);
+        if (err == ESP_OK) break;
+        if (err != ESP_ERR_NO_MEM || attempt >= 2) goto time_cleanup;
+        if (esp_wifi_deinit() != ESP_OK) goto time_cleanup;
+        transfer_s31_tight_receive_config(&init);
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
     wifi_initialized = true;
     err = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                                time_wifi_event, NULL, &wifi_handler);
@@ -1013,9 +1045,12 @@ esp_err_t read_pico_transfer_scan_wifi(read_pico_transfer_network_t out[READ_PIC
     bool initialized = false, started = false, loop_owned = false;
     esp_netif_t *scan_netif = NULL;
     const char *stage = "netif";
-    ESP_LOGI("transfer", "wifi scan heap internal free=%u largest=%u psram free=%u largest=%u",
+    wait_s31_wifi_heap(92u * 1024u, 24u * 1024u, 16u * 1024u);
+    ESP_LOGI("transfer", "wifi scan heap internal free=%u largest=%u dma free=%u largest=%u psram free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     err = esp_netif_init();
@@ -1030,8 +1065,21 @@ esp_err_t read_pico_transfer_scan_wifi(read_pico_transfer_network_t out[READ_PIC
     if (err != ESP_OK) goto cleanup;
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     init.nvs_enable = false; // 与原厂S31一致；凭据只由本设备设置区管理。/ Reference S31 RAM-only driver config.
+    // A scan exchanges management frames only. Use the smaller AMPDU-free STA profile.
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < 56u * 1024u ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < 24u * 1024u)
+        transfer_s31_tight_receive_config(&init);
+    else
+        transfer_s31_provision_receive_config(&init);
     stage = "wifi-init";
-    err = esp_wifi_init(&init); if (err != ESP_OK) goto cleanup;
+    for (unsigned attempt = 0;; ++attempt) {
+        err = esp_wifi_init(&init);
+        if (err == ESP_OK) break;
+        if (err != ESP_ERR_NO_MEM || attempt >= 2) goto cleanup;
+        if (esp_wifi_deinit() != ESP_OK) goto cleanup;
+        transfer_s31_tight_receive_config(&init);
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
     initialized = true;
     stage = "wifi-storage";
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM); if (err != ESP_OK) goto cleanup;
@@ -2223,10 +2271,16 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // internal RAM; under rc111 a network-only session (router connect/time sync/cloud) must also
     // release it when memory is tight, otherwise WiFi static RX buffers fail to init and the UI
     // reports "connection start failed". Keep the old coexistence behaviour when RAM is ample.
-    const bool low_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 100u * 1024u;
+    const size_t start_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t start_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t start_dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const bool low_internal = start_internal < 110u * 1024u ||
+                              start_largest < 32u * 1024u ||
+                              start_dma_largest < 24u * 1024u;
     if (!cfg->network_only || low_internal) {
-        if (cfg->network_only) ESP_LOGW("transfer", "wifi network-only: release BLE for memory (internal free=%u)",
-                                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (cfg->network_only)
+            ESP_LOGW("transfer", "wifi network-only: release BLE for memory (internal free=%u largest=%u dma_largest=%u)",
+                     (unsigned)start_internal, (unsigned)start_largest, (unsigned)start_dma_largest);
         const esp_err_t reserve=ble_pt_network_acquire();
         if(reserve!=ESP_OK){release_config();return reserve;}
         s_ble_network_reserved=true;
@@ -2281,13 +2335,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // WiFi 静态RX缓冲需要连续的 DMA 可见内部内存；只看 free 不够，DMA 最大块也必须够。
     // Static WiFi RX buffers need a contiguous DMA-capable internal block, so bound that too.
     const size_t min_dma_largest = 16u * 1024u;
-    const int64_t wait_deadline = esp_timer_get_time() + INT64_C(4000000);
-    while ((heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_internal ||
-            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_largest ||
-            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < min_dma_largest) &&
-           esp_timer_get_time() < wait_deadline) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
+    wait_s31_wifi_heap(min_internal, min_largest, min_dma_largest);
     const size_t pre_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t pre_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t pre_dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
@@ -2300,22 +2348,34 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // With rc111's smaller internal headroom the SoftAP beacon/association allocations failed and
     // crashed the radio library or looped on ASSOC_FAIL; with BLE kept on only ~90 KB is free
     // before transfer, so require 128 KB and enable the larger pool only when memory is ample.
-    const bool bulk_rx = !cfg->network_only && pre_internal >= 128u * 1024u;
+    const bool bulk_rx = !cfg->network_only && pre_internal >= 128u * 1024u && pre_dma_largest >= 32u * 1024u;
     ESP_LOGI("transfer", "wifi pre-init internal free=%u largest=%u dma free=%u largest=%u bulk=%d",
              (unsigned)pre_internal, (unsigned)pre_largest,
              (unsigned)pre_dma_free, (unsigned)pre_dma_largest, (int)bulk_rx);
     transfer_s31_bulk_receive_config(&init, bulk_rx);
+    if (pre_dma_free < 56u * 1024u || pre_dma_largest < 24u * 1024u ||
+        (!cfg->network_only && (pre_dma_free < 72u * 1024u || pre_dma_largest < 32u * 1024u || pre_internal < 110u * 1024u)))
+        transfer_s31_tight_receive_config(&init);
+    else if (cfg->network_only && (pre_internal < 110u * 1024u || pre_dma_largest < 24u * 1024u))
+        transfer_s31_provision_receive_config(&init);
     if (cfg->cover_lookup) {
         transfer_s31_cover_receive_config(&init);
         ESP_LOGI("transfer", "cover STA profile: RX/TX aggregation disabled");
     }
     err = esp_wifi_init(&init);
     for (int retry = 0; err != ESP_OK && retry < 3; ++retry) {
-        ESP_LOGW("transfer", "wifi init retry=%d err=%s internal free=%u largest=%u",
+        ESP_LOGW("transfer", "wifi init retry=%d err=%s internal free=%u largest=%u dma free=%u largest=%u",
                  retry + 1, esp_err_to_name(err),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        (void)esp_wifi_deinit();
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+        // If IDF could not unwind a partial init (e.g. 0x3001), retrying leaks more DMA buffers.
+        if (esp_wifi_deinit() != ESP_OK) break;
+        if (err == ESP_ERR_NO_MEM) {
+            if (!s_ble_network_reserved && ble_pt_network_acquire() == ESP_OK) s_ble_network_reserved = true;
+            transfer_s31_tight_receive_config(&init);
+        }
         vTaskDelay(pdMS_TO_TICKS(250));
         err = esp_wifi_init(&init);
     }
@@ -2366,7 +2426,10 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // File metadata and wallpaper settings access NVS; the HTTP stack must remain readable while caches are disabled.
     // 在无线电启动前预留网页任务，避免 WiFi 内存碎片导致任务创建失败。
     // Reserve the HTTP task before starting the radio to avoid WiFi heap fragmentation.
-    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 3;
+    const bool low_dma = pre_dma_free < 56u * 1024u || pre_dma_largest < 24u * 1024u;
+    http.stack_size = low_dma ? 9216 : 12288;
+    http.max_uri_handlers = 18;
+    http.max_open_sockets = low_dma ? 2 : 3;
     http.recv_wait_timeout = 15;
     http.send_wait_timeout = 15;
     http.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -2405,12 +2468,22 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     err = transfer_register_routes(s_http, routes, sizeof(routes)/sizeof(*routes));
     if (err != ESP_OK) goto fail;
     }
+    const size_t wifi_dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t wifi_dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     ESP_LOGI("transfer", "wifi start internal free=%u largest=%u dma free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)wifi_dma_free, (unsigned)wifi_dma_largest);
+    if (wifi_dma_largest < 2048u || (cfg->mode == READ_PICO_TRANSFER_MODE_AP && wifi_dma_free < 8u * 1024u)) {
+        ESP_LOGW("transfer", "wifi start blocked: insufficient DMA headroom (%u / %u)",
+                 (unsigned)wifi_dma_free, (unsigned)wifi_dma_largest);
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+    err = esp_wifi_start(); if (err != ESP_OK) goto fail;
+    ESP_LOGI("transfer", "wifi started dma free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
-    err = esp_wifi_start(); if (err != ESP_OK) goto fail;
     s_started = true;
 #ifdef KIIKO_LOCAL_NETWORK_PROBE
     transfer_network_probe_start();
@@ -4019,7 +4092,10 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // File metadata and wallpaper settings access NVS; the HTTP stack must remain readable while caches are disabled.
     // 在无线电启动前预留网页任务，避免 WiFi 内存碎片导致任务创建失败。
     // Reserve the HTTP task before starting the radio to avoid WiFi heap fragmentation.
-    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 3;
+    const bool low_dma = pre_dma_free < 56u * 1024u || pre_dma_largest < 24u * 1024u;
+    http.stack_size = low_dma ? 9216 : 12288;
+    http.max_uri_handlers = 18;
+    http.max_open_sockets = low_dma ? 2 : 3;
     http.recv_wait_timeout = 15;
     http.send_wait_timeout = 15;
     http.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

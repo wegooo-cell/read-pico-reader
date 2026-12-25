@@ -167,18 +167,28 @@ static void control_restore(uint8_t *fb,int slot,EpdRect r,EpdRect dirty) {
 static bool control_overlap(EpdRect a,EpdRect b) {
     return a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<a.y+a.height;
 }
+enum { POWER_CTRL_BG = 0x40, POWER_THUMB_BG = 0x20, POWER_PRESS_RING = 0x10 };
+static void power_label(uint8_t *fb, EpdRect box, int px, const char *text) {
+    if (!fb || !text || !text[0] || box.width <= 0 || box.height <= 0) return;
+    px = ui_text_effective_px(px);
+    while (px > 1 && ui_text_fixed_width_px(px, text) > box.width) --px;
+    // 指定与深灰按钮一致的背景色，避免 ui_text_box(..., true) 默认按纯黑抗锯齿导致白字边缘发黑。
+    // Match AA background to the dark-gray button fill so white glyphs do not pick up black halos.
+    ui_text_fixed_context_aa_vc(fb, box.x + box.width / 2, box.y + box.height / 2,
+                                px, text, text, EPD_DRAW_ALIGN_CENTER, UI_GRAY_WHITE, POWER_CTRL_BG);
+}
 static void power_control_base(uint8_t *fb,int slot) {
     EpdRect r=slot?power_button_rect(slot):power_track_rect();
     int radius=slot?UI_POWER_BUTTON_R:UI_POWER_TRACK_H/2;
-    ui_fill_round_rect(fb,r,radius,0x80);
+    ui_fill_round_rect_aa(fb,r,radius,ui_contrast_gray(POWER_CTRL_BG));
     if(!slot){
-        ui_text_box(fb,(EpdRect){r.x+80,r.y+45,r.width-160,60},40,"滑动关机",EPD_DRAW_ALIGN_CENTER,true);
+        power_label(fb,(EpdRect){r.x+80,r.y+45,r.width-160,60},40,"滑动关机");
         return;
     }
     int cx=r.x+r.width/2,cy=r.y+r.height/2;
     // 重启和取消都用图标库的描边字形，和锁、电源同一套线宽。/ Restart and cancel both use the icon set's stroke marks, matching the lock and power line weight.
     ui_draw_icon(fb,cx,cy-20,44,slot==1?UI_ICON_ROTATE_CW:UI_ICON_X,UI_GRAY_WHITE);
-    ui_text_box(fb,(EpdRect){cx-66,cy+18,132,38},24,slot==1?"重启":"取消",EPD_DRAW_ALIGN_CENTER,true);
+    power_label(fb,(EpdRect){cx-66,cy+18,132,38},24,slot==1?"重启":"取消");
 }
 void ui_power_dialog_end(void) {
     heap_caps_free(s_control_backdrop);s_control_backdrop=NULL;
@@ -192,13 +202,13 @@ void ui_power_dialog_draw_controls(uint8_t *fb,const ui_power_dialog_t *dialog,E
         else power_control_base(fb,slot);
         if(!slot){
             int cx=UI_POWER_THUMB_X+dialog->position;
-            epd_fill_circle(cx,UI_POWER_THUMB_Y,UI_POWER_THUMB_R,0x50,fb);
+            epd_fill_circle(cx,UI_POWER_THUMB_Y,UI_POWER_THUMB_R,ui_contrast_gray(POWER_THUMB_BG),fb);
             ui_draw_icon(fb,cx,UI_POWER_THUMB_Y,52,UI_ICON_POWER,UI_GRAY_WHITE);
         }else if(dialog->pressed&&dialog->hit==slot+1){
             // 内环不覆盖文字或图标，抬手从缓存恢复原灰阶，不出现方框。
             // The inner ring avoids labels/icons; release restores original gray pixels without a box.
             for(int rr=UI_POWER_BUTTON_R-8;rr>=UI_POWER_BUTTON_R-11;--rr)
-                epd_draw_circle(r.x+r.width/2,r.y+r.height/2,rr,0x50,fb);
+                epd_draw_circle(r.x+r.width/2,r.y+r.height/2,rr,ui_contrast_gray(POWER_PRESS_RING),fb);
         }
     }
 }

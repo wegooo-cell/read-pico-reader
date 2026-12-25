@@ -34,8 +34,10 @@ static void *heap_caps_realloc(void *p,size_t bytes,unsigned caps){assert(caps==
 static void test_free(void *p){if(p)live=0;free(p);}
 #define free(p) test_free(p)
 static bool book_image_file_dimensions(const char *p,bool png,unsigned *w,unsigned *h){(void)p;(void)png;*w=source_w;*h=source_h;return true;}
+static bool book_image_xth_dimensions(const char *p,unsigned *w,unsigned *h){(void)p;*w=source_w;*h=source_h;return true;}
 static uint8_t sample(unsigned x,unsigned y){return (uint8_t)(x*47u+y*37u);}
 static bool book_image_file_grayscale(const char *p,bool png,unsigned w,unsigned h,uint8_t *out){(void)p;(void)png;++decodes;if(decode_fail)return false;for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)out[(size_t)y*w+x]=sample(x,y);return true;}
+static bool book_image_file_xth_grayscale(const char *p,unsigned w,unsigned h,uint8_t *out){return book_image_file_grayscale(p,false,w,h,out);}
 static int epd_width(void){return device_w;}
 static int epd_height(void){return device_h;}
 static int epd_get_rotation(void){return rotation;}
@@ -88,7 +90,10 @@ int main(void){
  unsigned count=allocations,reads=decodes;assert(ui_reader_background_prepare("/sdcard/pictures/native.png")&&allocations==count&&decodes==reads);
  ++modified;assert(ui_reader_background_prepare("/sdcard/pictures/native.png")&&allocations==count+1);
  missing=true;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);missing=false;
- available=1024;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);available=2u*1024u*1024u;
+ available=1024;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);
+ available=831744u+256u*1024u;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);
+ available=831744u+400u*1024u;assert(ui_reader_background_prepare("/sdcard/pictures/native.png")&&live==415872);
+ ui_reader_background_release();available=2u*1024u*1024u;
  largest=100;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);largest=2u*1024u*1024u;
  oom=true;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);oom=false;
  decode_fail=true;assert(!ui_reader_background_prepare("/sdcard/pictures/native.png")&&!live);decode_fail=false;

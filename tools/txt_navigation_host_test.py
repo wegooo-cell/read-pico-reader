@@ -252,11 +252,12 @@ with tempfile.TemporaryDirectory(prefix='kiiko-txt-nav-') as folder:
                 separated=False
         e=expected_file(p,text,'utf-8',b'',titles,legacy_utf8_offsets(raw),True);rows.append((p,e))
         assert hashlib.sha256(source.read_bytes()).hexdigest()==digest
-    header=(ROOT/'main/book/book_epub.h').read_text()
     stubs=[]
-    for m in re.finditer(r'^(?:const char\s*\*|size_t|uint32_t|uint16_t|bool|void|int|esp_err_t)\s*book_epub_\w+\([^;]*\);',header,re.M):
-        proto=m.group()[:-1];ret=proto.split('book_epub_')[0].strip()
-        stubs.append(proto+' {'+('' if ret=='void' else 'return 0;')+'}')
+    for hdr, prefix in (('book_epub.h','book_epub_'),('book_fb2.h','book_fb2_'),('book_mobi.h','book_mobi_')):
+        header=(ROOT/'main/book'/hdr).read_text()
+        for m in re.finditer(rf'^(?:const char\s*\*|size_t|uint32_t|uint16_t|bool|void|int|esp_err_t)\s*{prefix}\w+\([^;]*\);',header,re.M):
+            proto=m.group()[:-1];ret=proto.split(prefix)[0].strip()
+            stubs.append(proto+' {'+('' if ret=='void' else 'return 0;')+'}')
     c=t/'test.c';c.write_text(UNIT+'\n'+'\n'.join(stubs))
     manifest=t/'manifest';manifest.write_text(''.join(f'{p} {e}\n' for p,e in rows))
     exe=t/'test'

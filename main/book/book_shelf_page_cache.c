@@ -49,7 +49,12 @@ typedef struct {
     bool valid,dirty,staged;
     uint64_t due;
 } page_slot_t;
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+static EXT_RAM_BSS_ATTR page_slot_t s_slots[PAGE_SLOTS];
+#else
 static page_slot_t s_slots[PAGE_SLOTS];
+#endif
 static page_header_t s_wanted;
 static int s_active=-1,s_work=-1,s_prime=-1;
 static unsigned s_prime_mask;

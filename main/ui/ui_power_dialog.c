@@ -177,7 +177,7 @@ static void power_control_base(uint8_t *fb,int slot,bool glass) {
     bool drawn=glass&&ui_glass_panel(fb,r,radius,25,160);
 #endif
     if(!drawn){
-        ui_fill_round_rect(fb,r,radius,slot?0xf0:0xd0);
+        ui_fill_round_rect(fb,r,radius,slot?0xf0:UI_SURFACE_SHADE(0xd0));
         ui_draw_control_frame(fb,r,radius,0x70);
     }
     if(!slot){

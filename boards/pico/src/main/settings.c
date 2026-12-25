@@ -88,6 +88,7 @@
 #define NVS_KEY_BOOK_AA "bk_aa"
 #define NVS_KEY_BOOK_BACKGROUND "bk_bg"
 #define NVS_KEY_READER_FULL "rd_gc16"
+#define NVS_KEY_READER_CLEAN "rd_clean"
 #define NVS_KEY_FULL_OFF_MIGRATION "gc16off"
 #define NVS_KEY_READER_TURN "rd_turn"
 #define NVS_KEY_POWER_TURN "rd_power"
@@ -126,6 +127,13 @@
 
 static app_sleep_mode_t s_sleep = APP_SLEEP_DEEP;
 static bool s_staged_shutdown;
+#if KIIKO_BOARD_METALIO47
+static bool s_deep_sleep_now;
+#define NVS_KEY_FAST_CHARGE "fast_chg"
+#define NVS_KEY_LOW_GHOST "lowghost"
+static bool s_fast_charge = true, s_low_ghost;
+static app_ai_action_t s_ai_short;
+#endif
 static uint8_t s_wake_presses = 1;
 static uint8_t s_pin_grace_code_v;  // 0-4 档位码，NVS 存码不存分钟 / 0-4 step code, NVS stores the code not minutes
 static uint32_t s_pin_locked_at;    // 最近一次带密码锁屏的 unix 秒 / last PIN-enabled lock, unix seconds
@@ -264,6 +272,7 @@ static bool reader_background_path_valid(const char *path) {
 }
 static char s_book_background[288];
 static uint8_t s_reader_full_pages = 15;
+static bool s_reader_soft_cleanup = true;
 static uint8_t s_reader_turn_effect;
 static int s_book_line = 130;
 static int s_book_para = 50;
@@ -312,6 +321,7 @@ static char s_books_dir[MEDIA_DIR_MAX] = "/sdcard/books";
 static char s_fonts_dir[MEDIA_DIR_MAX] = "/sdcard/fonts";
 static void nvs_put_u8(const char* key, uint8_t value);
 static void nvs_put_u32(const char* key, uint32_t value);
+static void book_layout_presets_load(nvs_handle_t h);
 
 static bool valid_media_dir(const char* path) {
     if (!path || strncmp(path, "/sdcard/", 8) || !path[8] ||
@@ -361,6 +371,8 @@ static void migrate_reader_full_off(nvs_handle_t read) {
     nvs_close(write);
 }
 
+static esp_err_t home_preference_save(const char *key, uint8_t value);
+
 void app_settings_init(void) {
     s_sound_feedback = true;
     s_battery_percent = false;
@@ -371,7 +383,11 @@ void app_settings_init(void) {
     s_night_utc_minute = -1;
     s_home_widget_options = APP_HOME_WIDGET_CLOCK | HOME_WIDGET_BACKGROUND | HOME_WIDGET_DOT_CLOCK;
     s_reader_immersive = s_reader_default_fullscreen = true;
+    s_reader_soft_cleanup = true;
     s_staged_shutdown = true;
+#if KIIKO_BOARD_METALIO47
+    s_deep_sleep_now = false;
+#endif
     s_lock_style = s_reader_lock_style = APP_LOCK_TICKET;
     memset(s_lock_art, 0, sizeof(s_lock_art));
     s_home_weather = (home_weather_settings_t){0};
@@ -405,8 +421,20 @@ void app_settings_init(void) {
         s_sleep = (app_sleep_mode_t)raw;
     }
     raw = 0;
-    if (nvs_get_u8(h, NVS_KEY_SHUTDOWN_MODE, &raw) == ESP_OK)
+    if (nvs_get_u8(h, NVS_KEY_SHUTDOWN_MODE, &raw) == ESP_OK) {
+#if KIIKO_BOARD_METALIO47
+        s_deep_sleep_now = raw == 3;
+        if (raw == 2) s_sleep = APP_SLEEP_LIGHT;
+        s_staged_shutdown = raw == 1 || raw == 2;
+#else
         s_staged_shutdown = raw == 1;
+#endif
+    }
+#if KIIKO_BOARD_METALIO47
+    s_fast_charge = nvs_get_u8(h, NVS_KEY_FAST_CHARGE, &raw) != ESP_OK || raw != 0;
+    s_low_ghost = nvs_get_u8(h, NVS_KEY_LOW_GHOST, &raw) == ESP_OK && raw != 0;
+    s_ai_short = nvs_get_u8(h, "ai_short", &raw) == ESP_OK && raw < APP_AI_ACTION_COUNT ? raw : APP_AI_NONE;
+#endif
     raw = 1;
     if (nvs_get_u8(h, NVS_KEY_WAKE_PRESSES, &raw) != ESP_OK || (raw != 1 && raw != 2)) raw = 1;
     s_wake_presses = raw;
@@ -430,9 +458,16 @@ void app_settings_init(void) {
     if (s_home_component == APP_HOME_FOLDER) s_home_widget_options = APP_HOME_WIDGET_COVER;
     if (nvs_get_u8(h, NVS_KEY_SOUND_FEEDBACK, &raw) == ESP_OK && raw <= 1) s_sound_feedback = raw == 1;
     if (nvs_get_u8(h, NVS_KEY_BATTERY_PERCENT, &raw) == ESP_OK) s_battery_percent = raw == 1;
+    bool clear_night = false;
     if (nvs_get_u8(h, NVS_KEY_NIGHT_MODE, &raw) == ESP_OK && raw <= APP_NIGHT_AUTO) {
+#if KIIKO_S31_SINGLE_READER
+        s_night_preference = APP_NIGHT_OFF;
+        s_night_mode = false;
+        if (raw != APP_NIGHT_OFF) clear_night = true;
+#else
         s_night_preference = (app_night_mode_t)raw;
         s_night_mode = raw == APP_NIGHT_ON;
+#endif
     }
     uint32_t night_hours;
     if (nvs_get_u32(h, NVS_KEY_NIGHT_HOURS, &night_hours) == ESP_OK) {
@@ -522,6 +557,8 @@ void app_settings_init(void) {
          reader_full_pages == 15 || reader_full_pages == 30))
         s_reader_full_pages = reader_full_pages;
     migrate_reader_full_off(h);
+    uint8_t reader_soft_clean = 1;
+    s_reader_soft_cleanup = nvs_get_u8(h, NVS_KEY_READER_CLEAN, &reader_soft_clean) != ESP_OK || reader_soft_clean != 0;
     uint8_t reader_turn_effect = 0;
     s_reader_turn_effect = nvs_get_u8(h, NVS_KEY_READER_TURN, &reader_turn_effect) == ESP_OK &&
         reader_turn_effect <= READER_TURN_EFFECT_MAX ? reader_turn_effect : 0;
@@ -575,6 +612,7 @@ void app_settings_init(void) {
     if (nvs_get_u8(h, NVS_KEY_BOOK_RULE, &reading_line) == ESP_OK && reading_line <= 2)
         s_book_reading_line = reading_line;
     book_heading_style_load(h);
+    book_layout_presets_load(h);
     uint8_t rule_full = 0;
     s_book_rule_full = nvs_get_u8(h, NVS_KEY_BOOK_RULE_FULL, &rule_full) == ESP_OK && rule_full == 1;
     if (nvs_get_u8(h, NVS_KEY_BOOK_RULE_OFFSET, &rule_offset) == ESP_OK && rule_offset <= 8)
@@ -618,6 +656,7 @@ void app_settings_init(void) {
     bool retired_shelf = saved_shelf && (shelf_style == 3 || shelf_style == 4);
     // 固定媒体根目录；忽略旧版自定义目录键。/ Fixed media roots ignore retired custom-directory keys.
     nvs_close(h);
+    if (clear_night) home_preference_save(NVS_KEY_NIGHT_MODE, APP_NIGHT_OFF);
     if ((migrate_shelf || retired_shelf) && nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
         // 旧标记只补齐迁移记录，不覆盖有效样式；无配置时持久保存液态玻璃默认。
         // Complete the legacy marker without overriding valid choices; persist liquid glass for an unconfigured shelf.
@@ -666,11 +705,41 @@ void app_settings_set_sleep_mode(app_sleep_mode_t mode) {
     nvs_close(h);
 }
 
+#if KIIKO_BOARD_METALIO47
+app_lock_sleep_mode_t app_settings_lock_sleep_mode(void) {
+    if (s_deep_sleep_now) return APP_LOCK_SLEEP_DEEP_NOW;
+    return s_sleep==APP_SLEEP_LIGHT?APP_LOCK_SLEEP_KEEP_LIGHT:
+        s_staged_shutdown?APP_LOCK_SLEEP_TIMED:APP_LOCK_SLEEP_OFF;
+}
+bool app_settings_keep_light_sleep(void) { return app_settings_lock_sleep_mode()==APP_LOCK_SLEEP_KEEP_LIGHT; }
+esp_err_t app_settings_set_lock_sleep_mode(app_lock_sleep_mode_t mode) {
+    if(mode<APP_LOCK_SLEEP_TIMED || mode>APP_LOCK_SLEEP_DEEP_NOW)return ESP_ERR_INVALID_ARG;
+    if(mode==app_settings_lock_sleep_mode())return ESP_OK;
+    nvs_handle_t h;esp_err_t err=nvs_open(NVS_NS,NVS_READWRITE,&h);
+    if(err!=ESP_OK)return err;
+    // 一个已存在的键保存四态；0彻底断电、1浅睡后深睡、2保持浅睡、3锁屏即深睡，提交成功才更新当前策略。
+    // One existing key stores all four states (0=off, 1=timed deep, 2=keep light, 3=deep now); commit before updating live state.
+    uint8_t raw=mode==APP_LOCK_SLEEP_KEEP_LIGHT?2:mode==APP_LOCK_SLEEP_TIMED?1:mode==APP_LOCK_SLEEP_DEEP_NOW?3:0;
+    err=nvs_set_u8(h,NVS_KEY_SHUTDOWN_MODE,raw);
+    if(err==ESP_OK)err=nvs_commit(h);
+    nvs_close(h);
+    if(err==ESP_OK){
+        s_deep_sleep_now=mode==APP_LOCK_SLEEP_DEEP_NOW;
+        s_sleep=mode==APP_LOCK_SLEEP_KEEP_LIGHT?APP_SLEEP_LIGHT:APP_SLEEP_DEEP;
+        s_staged_shutdown=raw==1||raw==2;
+    }
+    return err;
+}
+#endif
 bool app_settings_staged_shutdown(void) { return s_staged_shutdown; }
 void app_settings_set_staged_shutdown(bool staged) {
+#if KIIKO_BOARD_METALIO47
+    (void)app_settings_set_lock_sleep_mode(staged?APP_LOCK_SLEEP_TIMED:APP_LOCK_SLEEP_OFF);
+#else
     if (staged == s_staged_shutdown) return;
     s_staged_shutdown = staged;
     nvs_put_u8(NVS_KEY_SHUTDOWN_MODE, staged ? 1 : 0);
+#endif
 }
 uint8_t app_settings_wake_presses(void) { return s_wake_presses; }
 void app_settings_set_wake_presses(uint8_t presses) {
@@ -723,8 +792,34 @@ bool app_settings_set_battery_percent(bool enabled) {
     return true;
 }
 
+#if KIIKO_BOARD_METALIO47
+bool app_settings_low_ghost(void) { return s_low_ghost; }
+void app_settings_set_low_ghost(bool enabled) {
+    if (enabled != s_low_ghost && shelf_preference_put(NVS_KEY_LOW_GHOST, enabled)) s_low_ghost = enabled;
+}
+#else
 bool app_settings_low_ghost(void) { return false; }
+#endif
 
+#if KIIKO_S31_SINGLE_READER
+bool app_settings_night_mode(void) { return false; }
+app_night_mode_t app_settings_night_preference(void) { return APP_NIGHT_OFF; }
+unsigned app_settings_night_start(bool night) { return night ? s_night_night_start : s_night_day_start; }
+
+bool app_settings_night_tick(int64_t utc_minute) {
+    s_night_utc_minute = utc_minute;
+    s_night_mode = false;
+    s_night_preference = APP_NIGHT_OFF;
+    return false;
+}
+
+bool app_settings_set_night_preference(app_night_mode_t mode) {
+    (void)mode;
+    s_night_preference = APP_NIGHT_OFF;
+    s_night_mode = false;
+    return mode == APP_NIGHT_OFF;
+}
+#else
 bool app_settings_night_mode(void) { return s_night_mode; }
 app_night_mode_t app_settings_night_preference(void) { return s_night_preference; }
 unsigned app_settings_night_start(bool night) { return night ? s_night_night_start : s_night_day_start; }
@@ -750,6 +845,7 @@ bool app_settings_set_night_preference(app_night_mode_t mode) {
     (void)app_settings_night_tick(s_night_utc_minute);
     return true;
 }
+#endif
 
 bool app_settings_set_night_start(bool night, unsigned minute) {
     const unsigned day_start = night ? s_night_day_start : minute;
@@ -1196,6 +1292,12 @@ void app_settings_set_reader_full_pages(uint8_t pages) {
     s_reader_full_pages = pages;
     nvs_put_u8(NVS_KEY_READER_FULL, pages);
 }
+bool app_settings_reader_soft_cleanup(void) { return s_reader_soft_cleanup; }
+void app_settings_set_reader_soft_cleanup(bool soft) {
+    if (soft == s_reader_soft_cleanup) return;
+    s_reader_soft_cleanup = soft;
+    nvs_put_u8(NVS_KEY_READER_CLEAN, soft ? 1 : 0);
+}
 uint8_t app_settings_reader_turn_effect(void) { return s_reader_turn_effect; }
 void app_settings_set_reader_turn_effect(uint8_t effect) {
     if (effect == 2) effect = 3; // 旧速读黑白迁移到快速，保留原3灰阶ID。/ Retire FastBW into fast while retaining gray ID3.
@@ -1209,7 +1311,13 @@ void app_settings_set_reader_power_turn(bool on) {
     s_reader_power_turn = on;
     nvs_put_u8(NVS_KEY_POWER_TURN, on ? 1 : 0);
 }
-bool app_settings_reader_default_fullscreen(void) { return s_reader_default_fullscreen; }
+bool app_settings_reader_default_fullscreen(void) {
+#if KIIKO_S31_SINGLE_READER
+    return true;
+#else
+    return s_reader_default_fullscreen;
+#endif
+}
 bool app_settings_set_reader_default_fullscreen(bool on) {
     if (on == s_reader_default_fullscreen) return true;
     nvs_handle_t h;
@@ -1272,9 +1380,17 @@ void app_settings_set_ble_reverse(bool reverse) {
     nvs_put_u8(NVS_KEY_BLE_REVERSE, reverse);
 }
 app_reader_key_action_t app_settings_reader_key_action(unsigned key) {
-    return key < 3 ? (app_reader_key_action_t)s_reader_keys[key] : APP_READER_KEY_NONE;
+    const app_reader_key_action_t action = key < 3 ? (app_reader_key_action_t)s_reader_keys[key] : APP_READER_KEY_NONE;
+#if KIIKO_S31_SINGLE_READER
+    return action == APP_READER_KEY_FULLSCREEN ? APP_READER_KEY_TOOLS : action;
+#else
+    return action;
+#endif
 }
 bool app_settings_reader_key_action_allowed(unsigned key, app_reader_key_action_t action) {
+#if KIIKO_S31_SINGLE_READER
+    if (action == APP_READER_KEY_FULLSCREEN) return false;
+#endif
     return key < 4 && action >= 0 && action < APP_READER_KEY_COUNT;
 }
 bool app_settings_set_reader_key_action(unsigned key, app_reader_key_action_t action) {
@@ -1288,7 +1404,12 @@ bool app_settings_set_reader_key_action(unsigned key, app_reader_key_action_t ac
     if (err == ESP_OK) s_reader_keys[key] = action;
     return err == ESP_OK;
 }
-app_reader_key_action_t app_settings_reader_hold_action(void) { return (app_reader_key_action_t)s_reader_hold_action; }
+app_reader_key_action_t app_settings_reader_hold_action(void) {
+#if KIIKO_S31_SINGLE_READER
+    if (s_reader_hold_action == APP_READER_KEY_FULLSCREEN) return APP_READER_KEY_TOOLS;
+#endif
+    return (app_reader_key_action_t)s_reader_hold_action;
+}
 bool app_settings_set_reader_hold_action(app_reader_key_action_t action) {
     if (!app_settings_reader_key_action_allowed(3, action)) return false;
     if (s_reader_hold_action == action) return true;
@@ -1303,7 +1424,11 @@ bool app_settings_set_reader_hold_action(app_reader_key_action_t action) {
 void app_settings_set_reader_key_preset(unsigned preset) {
     static const uint8_t values[2][3] = {
         {APP_READER_KEY_PREV, APP_READER_KEY_TOOLS, APP_READER_KEY_NEXT},
+#if KIIKO_S31_SINGLE_READER
+        {APP_READER_KEY_HOME, APP_READER_KEY_TOOLS, APP_READER_KEY_REFRESH}
+#else
         {APP_READER_KEY_HOME, APP_READER_KEY_FULLSCREEN, APP_READER_KEY_TOOLS}
+#endif
     };
     if (preset < 1 || preset > 2) return;
     nvs_handle_t h;
@@ -1458,6 +1583,8 @@ const char* app_settings_books_dir(void) { return s_books_dir; }
 const char* app_settings_fonts_dir(void) { return s_fonts_dir; }
 bool app_settings_set_books_dir(const char* path) { return set_media_dir(s_books_dir,NVS_KEY_BOOKS_DIR,path); }
 bool app_settings_set_fonts_dir(const char* path) { return set_media_dir(s_fonts_dir,NVS_KEY_FONTS_DIR,path); }
+
+#include "settings_layout_presets.inc"
 
 #ifndef APP_SETTINGS_BACKUP_ROOT
 #define APP_SETTINGS_BACKUP_ROOT "/sdcard"
@@ -2183,3 +2310,44 @@ esp_err_t app_settings_sync_import(const uint8_t *data, size_t length) {
     if (error != ESP_OK) ESP_LOGW(TAG, "configuration restore: %s", esp_err_to_name(error));
     return error;
 }
+
+#if KIIKO_BOARD_METALIO47
+app_ai_action_t app_settings_ai_short(void){return s_ai_short;}
+esp_err_t app_settings_set_ai_short(app_ai_action_t action){
+    if((unsigned)action>=APP_AI_ACTION_COUNT)return ESP_ERR_INVALID_ARG;
+    if(action==s_ai_short)return ESP_OK;
+    nvs_handle_t h;esp_err_t err=nvs_open(NVS_NS,NVS_READWRITE,&h);
+    if(err!=ESP_OK)return err;
+    err=nvs_set_u8(h,"ai_short",(uint8_t)action);
+    if(err==ESP_OK)err=nvs_commit(h);
+    nvs_close(h);if(err==ESP_OK)s_ai_short=action;return err;
+}
+#endif
+
+#if KIIKO_BOARD_METALIO47
+bool app_settings_fast_charge(void) { return s_fast_charge; }
+void app_settings_set_fast_charge(bool on) {
+    if (on == s_fast_charge) return;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_FAST_CHARGE, on ? 1 : 0);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    // 写失败保留原值，UI 重绘仍显示实际生效的档位。/ Keep the old value on write failure so repaints show the active current.
+    if (err == ESP_OK) s_fast_charge = on;
+}
+#endif
+
+#if KIIKO_BOARD_METALIO47
+void app_settings_set_bookmark_path(const char *path) {
+    const char *ext=path?strrchr(path,'.'):NULL;
+    if(!path || (path[0] && (strncmp(path,"/sdcard/",8)||!ext||strcasecmp(ext,".png"))) ||
+        strnlen(path,sizeof(s_bookmark))>=sizeof(s_bookmark)) return;
+    nvs_handle_t h;
+    if(nvs_open(NVS_NS,NVS_READWRITE,&h)!=ESP_OK)return;
+    esp_err_t err=nvs_set_str(h,NVS_KEY_BOOKMARK,path);
+    if(err==ESP_OK)err=nvs_commit(h);
+    nvs_close(h);
+    if(err==ESP_OK)strlcpy(s_bookmark,path,sizeof(s_bookmark));
+}
+#endif

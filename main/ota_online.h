@@ -13,13 +13,22 @@
 #include "esp_err.h"
 
 #if KIIKO_BOARD_METALIO47
-#define PICO_OTA_IMAGE_MAX 0x500000
+#define PICO_OTA_IMAGE_MAX 0x760000
 #define PICO_OTA_PROJECT "Kiikoread_Metalio_S31"
-#define PICO_OTA_LAYOUT "metalio-s31-dual-5m-v1"
+#define PICO_OTA_LAYOUT "metalio-s31-single-main-v1"
 #define PICO_OTA_BOARD "Metalio-EINK4-Plus-S31"
-#define PICO_OTA_CAPABILITY "METALIO_S31_HTTPS_OTA_V1"
-#define PICO_OTA_FEED_URL "https://wegooo-cell.github.io/read-pico-reader/metalio-s31-update.json"
-#define PICO_OTA_FEED_FALLBACK_URL "https://kiikoread.com/metalio-s31-update.json"
+#define PICO_OTA_CAPABILITY "METALIO_S31_HTTPS_OTA_V2"
+// 旧阅读器保留的 GitHub 清单常量只供未使用的遗留代码与回归测试引用；
+// S31 0.5.0 单主程序的实际联网升级由维护程序读取以下自建 OTA 平台。
+// Legacy GitHub constants stay for dormant reader code/tests; the S31 0.5.0 maintenance app uses the self-hosted platform.
+#define S31_OTA_GITHUB_PREFIX "https://wegooo-cell.github.io/read-pico-reader/"
+#define PICO_OTA_FEED_URL S31_OTA_GITHUB_PREFIX "metalio-s31-050-update.json"
+#define S31_OTA_PLATFORM_ORIGIN "http://wall.smn.icu:52166"
+#define S31_OTA_PLATFORM_FEED_URL S31_OTA_PLATFORM_ORIGIN "/firmware/latest"
+#define S31_OTA_PLATFORM_FEED_MAX 16384
+#define S31_OTA_PLATFORM_MIN_BASE "0.5.0-beta.1"
+#define S31_OTA_PLATFORM_STAMP_CHARS 14
+#define S31_OTA_PLATFORM_STAMP_SIZE (S31_OTA_PLATFORM_STAMP_CHARS + 1)
 #else
 #define PICO_OTA_IMAGE_MAX 0x760000
 #define PICO_OTA_PROJECT "Read_Pico"
@@ -48,14 +57,18 @@
 typedef enum { PICO_UPDATE_IDLE, PICO_UPDATE_CHECKING, PICO_UPDATE_AVAILABLE,
                PICO_UPDATE_LATEST, PICO_UPDATE_DOWNLOADING, PICO_UPDATE_READY,
                PICO_UPDATE_FAILED, PICO_UPDATE_CANCELLED } pico_update_state_t;
-#if !KIIKO_BOARD_METALIO47
 typedef enum { PICO_UPDATE_SOURCE_NONE, PICO_UPDATE_SOURCE_GITHUB,
-               PICO_UPDATE_SOURCE_MINDRESET } pico_update_source_t;
+#if KIIKO_BOARD_METALIO47
+               PICO_UPDATE_SOURCE_S31_PLATFORM
+#else
+               PICO_UPDATE_SOURCE_MINDRESET
 #endif
+} pico_update_source_t;
 typedef struct {
     char version[33], project[33], board[24], layout[32], minimum_base_version[33];
     char url[256], sha256[65], notes[384];
     uint32_t size;
+    char published_at[15];
 } pico_release_t;
 typedef struct {
     pico_update_state_t state;
@@ -70,6 +83,24 @@ typedef struct {
 
 /// 有界解析、型号与版本验证；不接触网络。/ Bounded parsing, board and version validation without networking.
 esp_err_t pico_release_parse(const char *json, size_t length, pico_release_t *release);
+#if KIIKO_BOARD_METALIO47
+/// 解析自建 OTA 平台的 /firmware/latest；仅接受本平台固定的 app 下载地址。
+/// Parse the self-hosted OTA platform /firmware/latest, pinned to this platform app URL.
+esp_err_t pico_release_parse_platform(const char *json, size_t length, pico_release_t *release);
+/// 平台以 publishedAt 判断升级，回滚重发也得到更大的时间戳。/ The platform orders updates by publishedAt, including rollbacks.
+bool pico_platform_update_newer(const char *published_at, const char *confirmed_stamp);
+#if defined(ESP_PLATFORM)
+/// 已确认安装的平台发布时间戳（14 位数字）。/ Last confirmed platform publishedAt stamp (14 digits).
+bool pico_platform_ota_confirmed_stamp(char out[S31_OTA_PLATFORM_STAMP_SIZE]);
+/// 安装前记录待确认的时间戳与版本；新固件启动自检成功后转正。/ Record pending stamp/version before installation; promote after a healthy boot.
+esp_err_t pico_platform_ota_mark_pending(const char *stamp, const char *version);
+/// 维护程序完成整包校验并写入单一阅读器后直接确认时间戳（兼容未含转正回调的已发布阅读器）。/ Confirm the stamp after verified single-reader install for published readers without the callback.
+esp_err_t pico_platform_ota_confirm_install(const char *stamp);
+esp_err_t pico_platform_ota_clear_pending(void);
+/// 仅当运行中的阅读器版本与待确认版本一致时转正。/ Promote only when the running reader matches the pending version.
+bool pico_platform_ota_confirm(const char *running_version);
+#endif
+#endif
 #if !KIIKO_BOARD_METALIO47
 /// 构造匿名型号查询；不发送组织密钥或设备身份。/ Build an anonymous model query without organization secrets or device identity.
 esp_err_t pico_mindreset_query_body(const char *current, char *out, size_t capacity);

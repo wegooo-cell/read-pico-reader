@@ -11,6 +11,9 @@
 #include "freertos/task.h"
 #include "soc/lp_system_reg.h"
 #include "soc/soc.h"
+#ifdef ESP_PLATFORM
+#include "soc/lp_analog_peri_reg.h"
+#endif
 #include <string.h>
 #include "nvs.h"
 #include "soc/cnnt_io_mux_struct.h"
@@ -39,12 +42,18 @@ static SemaphoreHandle_t mutex;
 // 参考板启动时保持 P05 屏电、P12 触摸复位、P14 VOUT 为高。
 // Match reference boot rails: P05 display, P12 touch reset, P14 VOUT high.
 static uint8_t outputs[2]={0x20,0x14};
+// P0.6 低电平选板载音频芯片，P0.7 保留为 PGOOD 输入。
+// Drive P0.6 low for the onboard audio codec; retain P0.7 as the PGOOD input.
+enum { METALIO_PORT0_DIRECTIONS = 0x80 };
 static bool tps_on;
 static bool boot_power_key;
 static bool early_boot_power_key;
 static bool tps_prepared;
 static int64_t tps_wake_us;
 static int tps_last_vcom_mv=-1;
+static bool tps_revid_ready;
+static uint8_t tps_revid;
+static int tps_verified_vcom_mv=-1;
 static bool fl_ready;
 static uint8_t saved_brightness=30,saved_warmth=50;
 static uint8_t last_on_brightness=30;
@@ -53,6 +62,7 @@ static bool light_enabled=true;
 static bool light_dirty;
 static atomic_bool haptic_enabled=true;
 static atomic_bool haptic_stopped;
+static atomic_uint_fast32_t haptic_sequence;
 static SemaphoreHandle_t haptic_mutex;
 static TaskHandle_t haptic_task;
 static int64_t last_haptic_us;
@@ -62,6 +72,8 @@ static void frontlight_load(void);
 static portMUX_TYPE volume_lock=portMUX_INITIALIZER_UNLOCKED;
 static int volume_events[8];
 static unsigned volume_head,volume_count;
+static _Atomic bool s_sd_rail_needs_settle;
+static _Atomic int64_t s_sd_rail_restored_us;
 
 i2c_master_bus_handle_t metalio_bus(void) { return bus; }
 fca9555_handle_t metalio_ioe(void) { return ioe; }
@@ -146,7 +158,7 @@ esp_err_t metalio_restore_key_io(void) {
     esp_err_t err=ESP_OK,next;
     uint8_t ignored;
     next=fca9555_set_output(ioe,0,outputs[0]); if(err==ESP_OK) err=next;
-    next=fca9555_set_config(ioe,0,0xc0); if(err==ESP_OK) err=next;
+    next=fca9555_set_config(ioe,0,METALIO_PORT0_DIRECTIONS); if(err==ESP_OK) err=next;
     next=fca9555_set_output(ioe,1,outputs[1]); if(err==ESP_OK) err=next;
     next=fca9555_set_config(ioe,1,0xe3); if(err==ESP_OK) err=next;
     next=fca9555_read_input(ioe,0,&ignored); if(err==ESP_OK) err=next;
@@ -273,13 +285,14 @@ esp_err_t metalio_tps_on(int mv) {
     int64_t remaining=50000-(esp_timer_get_time()-tps_wake_us);
     if(remaining>0)vTaskDelay((remaining+portTICK_PERIOD_MS*1000-1)/(portTICK_PERIOD_MS*1000));
     tps_prepared=false;
-    uint8_t revision=0;
-    if (err==ESP_OK) {
+    uint8_t revision=tps_revid;
+    if (err==ESP_OK && !tps_revid_ready) {
         for (unsigned attempt=0;attempt<3;attempt++) {
             err=metalio_read(0x68,0x10,&revision,1);
             if (err==ESP_OK) break;
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        if (err==ESP_OK) { tps_revid=revision; tps_revid_ready=true; }
         ESP_LOGI(TAG,"TPS REVID read: %s value=0x%02x",esp_err_to_name(err),revision);
     }
     if (err==ESP_OK) err=metalio_write8(0x68,0x09,0xe4);
@@ -313,8 +326,11 @@ esp_err_t metalio_tps_on(int mv) {
     }
     if (err!=ESP_OK) { metalio_tps_off(); ESP_LOGE(TAG,"TPS startup failed; rails off: %s",esp_err_to_name(err)); return err; }
     tps_on=true;
-    int readback=metalio_tps_vcom_mv();
-    ESP_LOGI(TAG,"TPS ready REVID=0x%02x saved VCOM=%dmV register readback=%dmV",revision,mv,readback);
+    if (tps_verified_vcom_mv != mv) {
+        int readback=metalio_tps_vcom_mv();
+        if (readback == mv) tps_verified_vcom_mv = mv;
+        ESP_LOGI(TAG,"TPS ready REVID=0x%02x saved VCOM=%dmV register readback=%dmV",revision,mv,readback);
+    }
     return ESP_OK;
 }
 void metalio_frontlight(unsigned brightness,unsigned warmth) {
@@ -358,6 +374,8 @@ esp_err_t metalio_hw_init(void) {
     if (bus) return ESP_OK;
     const int held[]={4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,35,37,40};
     for(unsigned i=0;i<sizeof(held)/sizeof(held[0]);i++) gpio_hold_dis(held[i]);
+    // 深睡后立即释放 SDIO 脚的 OUTPUT LOW 和 CNNT 弱下拉，避免上电 80ms 等待期间钳位卡脚。
+    metalio_sd_release_hold();
     mutex=xSemaphoreCreateMutex(); if (!mutex) return ESP_ERR_NO_MEM;
     haptic_mutex=xSemaphoreCreateMutex(); if(!haptic_mutex) return ESP_ERR_NO_MEM;
     metalio_ana_sw(true);
@@ -370,12 +388,15 @@ esp_err_t metalio_hw_init(void) {
     fca9555_config_t fc=FCA9555_CONFIG_DEFAULT(); fc.i2c_addr=0x20; fc.int_gpio=GPIO_NUM_2; fc.scl_speed_hz=100000;
     err=fca9555_init(bus,&fc,&ioe); if (err!=ESP_OK) return err;
     // 写锁存后改方向；电源/音量感应脚保持输入。/ Write latches before direction; never drive key inputs.
+    // 先起 P14 (VOUT/SD) 再起 P05 (屏电)，错峰上电降低深睡唤醒时的瞬时压降毛刺。
+    // Bring up P14 (VOUT/SD) before P05 (display) with a short stagger to cut wake inrush dips.
     err=fca9555_set_output(ioe,0,outputs[0]);
     if (err==ESP_OK) err=fca9555_set_output(ioe,1,outputs[1]);
     if (err==ESP_OK) err=fca9555_set_inversion(ioe,0,0);
     if (err==ESP_OK) err=fca9555_set_inversion(ioe,1,0);
-    if (err==ESP_OK) err=fca9555_set_config(ioe,0,0xc0);
     if (err==ESP_OK) err=fca9555_set_config(ioe,1,0xe3);
+    if (err==ESP_OK) vTaskDelay(pdMS_TO_TICKS(15));
+    if (err==ESP_OK) err=fca9555_set_config(ioe,0,METALIO_PORT0_DIRECTIONS);
     if (err!=ESP_OK) return err;
     // 硬件/深睡启动尽早采样真实P17，后续挂卡/字体耗时不能用共享IRQ代替按键。
     // Sample real P17 early on hardware/deep boots; later media/font delays cannot turn a shared IRQ into a press.
@@ -519,16 +540,20 @@ static void haptic_worker(void *arg) {
     }
 }
 bool metalio_haptic_enabled(void) { return atomic_load(&haptic_enabled); }
-void metalio_haptic_set_enabled(bool enabled) {
+bool metalio_haptic_set_enabled(bool enabled) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("metalio_haptic", NVS_READWRITE, &h);
+    if (err != ESP_OK) return false;
+    err = nvs_set_u8(h, "enabled", enabled);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return false;
     atomic_store(&haptic_enabled,enabled);
     if(!enabled && haptic_mutex) {
         xSemaphoreTake(haptic_mutex,portMAX_DELAY);
         (void)metalio_io_set(3,false); xSemaphoreGive(haptic_mutex);
     }
-    nvs_handle_t h;
-    if(nvs_open("metalio_haptic",NVS_READWRITE,&h)==ESP_OK) {
-        nvs_set_u8(h,"enabled",enabled); nvs_commit(h); nvs_close(h);
-    }
+    return true;
 }
 // 关机/重启前等待当前脉冲结束，拒绝新脉冲。/ Drain the motor before shutdown or restart.
 void metalio_haptic_stop(void) {
@@ -539,8 +564,12 @@ void metalio_haptic_stop(void) {
         xSemaphoreGive(haptic_mutex);
     }
 }
-void metalio_haptic_resume(void) { atomic_store(&haptic_stopped, false); }
+void metalio_haptic_resume(void) {
+    atomic_store(&haptic_stopped, false);
+}
+uint32_t metalio_haptic_sequence(void) { return (uint32_t)atomic_load(&haptic_sequence); }
 esp_err_t metalio_haptic_click(void) {
+    atomic_fetch_add(&haptic_sequence, 1u);
     if(!metalio_haptic_enabled() || atomic_load(&haptic_stopped)) return ESP_OK;
     if(!haptic_task) return ESP_ERR_INVALID_STATE;
     const int64_t now=esp_timer_get_time();
@@ -551,7 +580,33 @@ esp_err_t metalio_haptic_click(void) {
     if(accepted) xTaskNotifyGive(haptic_task);
     return ESP_OK;
 }
-void metalio_sd_release_hold(void) { for (int pin=20;pin<=25;pin++) gpio_hold_dis(pin); }
+void metalio_sd_release_hold(void) {
+    for (int pin = 20; pin <= 25; ++pin) gpio_hold_dis(pin);
+    // 恢复深睡/浅睡前被置为弱下拉的 CNNT SDIO 焊盘（CMD/D0..D3 必须上拉，CLK 不下拉）。
+    CNNT_PAD_CTRL.sdio_clk.sdio_clk_fun_wpd = 0; CNNT_PAD_CTRL.sdio_clk.sdio_clk_fun_wpu = 0;
+    CNNT_PAD_CTRL.sdio_cmd.sdio_cmd_fun_wpd = 0; CNNT_PAD_CTRL.sdio_cmd.sdio_cmd_fun_wpu = 1;
+    CNNT_PAD_CTRL.sdio_data0.sdio_data0_fun_wpd = 0; CNNT_PAD_CTRL.sdio_data0.sdio_data0_fun_wpu = 1;
+    CNNT_PAD_CTRL.sdio_data1.sdio_data1_fun_wpd = 0; CNNT_PAD_CTRL.sdio_data1.sdio_data1_fun_wpu = 1;
+    CNNT_PAD_CTRL.sdio_data2.sdio_data2_fun_wpd = 0; CNNT_PAD_CTRL.sdio_data2.sdio_data2_fun_wpu = 1;
+    CNNT_PAD_CTRL.sdio_data3.sdio_data3_fun_wpd = 0; CNNT_PAD_CTRL.sdio_data3.sdio_data3_fun_wpu = 1;
+    // 解除深睡期间的 OUTPUT LOW，恢复输入态（CMD/D0..D3 上拉、CLK 悬空），避免上电钳位卡脚。
+    const gpio_config_t cmd_data = {
+        .pin_bit_mask = (1ULL << 20) | (1ULL << 21) | (1ULL << 22) | (1ULL << 23) | (1ULL << 25),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    const gpio_config_t clk_cfg = {
+        .pin_bit_mask = (1ULL << 24),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    (void)gpio_config(&cmd_data);
+    (void)gpio_config(&clk_cfg);
+}
 esp_err_t metalio_sd_single_line_idle(void) {
     // S31休眠曾把这些脚保持低；单线SDK不会重新配置未使用的D1～D3。
     // S31 sleep held these pins low; single-line SDK setup does not reconfigure unusedD1–D3.
@@ -611,17 +666,47 @@ esp_err_t metalio_sleep_cut_rails(uint16_t *saved) {
     *saved=(uint16_t)outputs[0]|((uint16_t)outputs[1]<<8);
     esp_err_t err=metalio_io_set(5,false);
     if(err==ESP_OK) err=metalio_io_set(12,false);
+    if(err==ESP_OK) atomic_store(&s_sd_rail_needs_settle,false);
     return err;
 }
 esp_err_t metalio_sleep_restore_rails(uint16_t saved) {
-    // 中文：P14先于P5恢复，任何一笔失败仍尝试下一笔。
-    // English: Restore P14 before P5, attempting both even after an error.
-    esp_err_t first=metalio_io_set(12,(saved&(1u<<12))!=0);
+    // 中文：P14先于P5恢复，且先释放 SDIO 脚 OUTPUT LOW，避免 TF 卡带电时信号线被钳位到地。
+    // English: Release SDIO pins before restoring P14 ahead of P5 so the card never powers up with bus lines clamped low.
+    const bool sd_rail_on=(saved&(1u<<12))!=0;
+    if(sd_rail_on) metalio_sd_release_hold();
+    esp_err_t first=metalio_io_set(12,sd_rail_on);
+    if(sd_rail_on && first==ESP_OK) {
+        atomic_store(&s_sd_rail_restored_us,esp_timer_get_time());
+        atomic_store(&s_sd_rail_needs_settle,true);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
     esp_err_t next=metalio_io_set(5,(saved&(1u<<5))!=0);
     return first!=ESP_OK?first:next;
 }
+void metalio_sd_wait_rail_settled(void) {
+    if (!atomic_exchange(&s_sd_rail_needs_settle, false)) return;
+    const int64_t restored_us = atomic_load(&s_sd_rail_restored_us);
+    const int64_t elapsed_us = esp_timer_get_time() - restored_us;
+    const int64_t min_settle_us = INT64_C(150000);
+    if (elapsed_us >= 0 && elapsed_us < min_settle_us) {
+        const uint32_t wait_ms = (uint32_t)((min_settle_us - elapsed_us + 999) / 1000);
+        ESP_LOGI(TAG, "SD rail settle wait=%u ms", (unsigned)wait_ms);
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    }
+}
+void metalio_disable_power_glitch_reset(void) {
+#ifdef ESP_PLATFORM
+    // ESP-IDF v6.1 bootloader_esp32s31.c 开启了 LP_ANA_POWER_GLITCH_RESET_ENA=0xf，
+    // 但 S31 移植层不像 C5/C61 在休眠流程关闭毛刺检测；深睡唤醒拉轨易触发 GLITCH_RTC_RESET(14)，
+    // 使 boot_state 遗留 starting=1 并在次次唤醒进入 recovery=1（屏蔽封面与字体）。
+    // 硬件欠压保护 (BOD / ESP_RST_BROWNOUT) 保持开启。
+    REG_SET_FIELD(LP_ANA_FIB_ENABLE_REG, LP_ANA_ANA_FIB_PWR_GLITCH_ENA, 0);
+    REG_SET_FIELD(LP_ANA_PG_GLITCH_CNTL_REG, LP_ANA_POWER_GLITCH_RESET_ENA, 0);
+#endif
+}
 void metalio_hold_for_deep_sleep(void) {
     metalio_haptic_stop();
+    metalio_disable_power_glitch_reset();
     // 专用 SDIO 先交还 GPIO，再保持低。/ Release dedicated SDIO before holding pins low.
     CNNT_PAD_CTRL.ctrl.sdio_pad_pin_ctrl_ded_sel=0;
     const int pins[]={4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,35,37,40};

@@ -101,6 +101,8 @@ void book_layout_set_image_dims(book_layout_image_dims_fn fn, void* ctx);
 /// Register the inline footnote icon table: U+FFFC placeholders in the text map to note images by
 /// marker_offset, and layout charges the icon width to the line and records its inline x.
 void book_layout_set_inline_images(const html_note_t* notes, size_t count);
+/// Toggle inline footnote badge reservation; false collapses short markers to 0px during layout & draw.
+void book_layout_set_show_footnotes(bool show);
 
 /// 插图通栏宽度（整屏像素宽）。设成屏宽后插图按整屏等比缩放、不再受正文边距约束；
 /// 0 关闭，退回正文栏宽。它是面板常量，改边距或字号后的重排不必重新调用。

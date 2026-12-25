@@ -136,7 +136,7 @@ static esp_err_t progress_dir_prepare(const char *dir) {
 }
 
 static bool progress_flash_ready(void) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     return false;
 #else
     return book_store_flash_ready();
@@ -151,8 +151,30 @@ static esp_err_t progress_card_prepare(void) {
     return err == ESP_OK ? progress_dir_prepare(BOOK_PROGRESS_SD_DIR) : err;
 }
 
+#if KIIKO_S31_SINGLE_READER
+static bool s_active_dir_cached;
+static bool s_active_dir_found;
+static uint32_t s_active_dir_media, s_active_dir_mount, s_active_dir_gen;
+static char s_active_dir_path[PROGRESS_ROOT_MAX];
+static void progress_active_dir_invalidate(void) { s_active_dir_cached = false; }
+#else
+static inline void progress_active_dir_invalidate(void) {}
+#endif
+
 static bool progress_active_dir(char out[PROGRESS_ROOT_MAX], uint32_t *generation) {
-    if (!progress_card_ready()) return false;
+    if (!progress_card_ready()) {
+        progress_active_dir_invalidate();
+        return false;
+    }
+#if KIIKO_S31_SINGLE_READER
+    uint32_t media = 0, mount = 0;
+    const bool have_id = read_pico_sd_cover_identity(&media, &mount);
+    if (have_id && s_active_dir_cached && s_active_dir_media == media && s_active_dir_mount == mount) {
+        if (generation) *generation = s_active_dir_gen;
+        if (s_active_dir_found) strcpy(out, s_active_dir_path);
+        return s_active_dir_found;
+    }
+#endif
     bool found = false; uint32_t best = 0;
     for (unsigned slot = 0; slot < 2; ++slot) {
         char path[PROGRESS_FILE_MAX]; uint8_t bytes[16];
@@ -167,6 +189,17 @@ static bool progress_active_dir(char out[PROGRESS_ROOT_MAX], uint32_t *generatio
         if (!id || stat(candidate,&st) || !S_ISDIR(st.st_mode)) continue;
         if (!found || id>best) {found=true;best=id;strcpy(out,candidate);}
     }
+#if KIIKO_S31_SINGLE_READER
+    if (have_id) {
+        s_active_dir_cached = true;
+        s_active_dir_found = found;
+        s_active_dir_media = media;
+        s_active_dir_mount = mount;
+        s_active_dir_gen = best;
+        if (found) strcpy(s_active_dir_path, out);
+        else s_active_dir_path[0] = 0;
+    }
+#endif
     if (generation) *generation=best;
     return found;
 }
@@ -177,7 +210,7 @@ bool book_progress_using_card_storage(void) {
 }
 
 static esp_err_t disk_prepare(void) {
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     esp_err_t err=ESP_ERR_INVALID_STATE;
 #else
     esp_err_t err=book_store_prepare_flash();
@@ -196,11 +229,12 @@ static bool record_newer(const uint8_t *a,const uint8_t *b) {
     return record_order(a)>record_order(b);
 }
 
-static esp_err_t disk_read(const char *key,uint8_t *data,size_t *len,unsigned *slot) {
+static esp_err_t disk_read_ex(const char *key,uint8_t *data,size_t *len,unsigned *slot,bool *from_active) {
+    if (from_active) *from_active = false;
     char active[PROGRESS_ROOT_MAX];
     if(progress_active_dir(active,NULL)) {
         esp_err_t err=disk_read_at(active,key,data,len,slot);
-        if(err==ESP_OK)return err;
+        if(err==ESP_OK){if(from_active)*from_active=true;return err;}
         if(err!=ESP_ERR_NVS_NOT_FOUND)return err;
     }
     uint8_t other[RECORD_CAP];size_t count=sizeof(other);unsigned second_slot=0;
@@ -216,6 +250,10 @@ static esp_err_t disk_read(const char *key,uint8_t *data,size_t *len,unsigned *s
     // An available TF store can journal new sessions; retain unknown internal originals and mark the new record.
     if(!progress_flash_ready() && progress_card_ready() && second==ESP_ERR_NVS_NOT_FOUND)return second;
     return first==ESP_ERR_NVS_NOT_FOUND?second:first;
+}
+
+static esp_err_t disk_read(const char *key,uint8_t *data,size_t *len,unsigned *slot) {
+    return disk_read_ex(key,data,len,slot,NULL);
 }
 
 static esp_err_t disk_write(const char *key,const uint8_t *data,size_t len) {
@@ -235,14 +273,73 @@ static esp_err_t disk_erase(const char *key) {
     return err;
 }
 
-static esp_err_t disk_walk(book_progress_record_fn visit,void *ctx,bool clear) {
+typedef struct {
+    uint32_t inline_keys[64];
+    uint32_t *heap_keys;
+    size_t count;
+    size_t capacity;
+    bool overflow;
+} progress_seen_t;
+
+static bool progress_key_hash(const char *key, uint32_t *out) {
+    if (!progress_key_valid(key)) return false;
+    uint32_t h = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        char c = key[i + 2];
+        uint32_t d = (c >= '0' && c <= '9') ? (uint32_t)(c - '0') : (uint32_t)(c - 'a' + 10);
+        h = (h << 4) | d;
+    }
+    *out = h;
+    return true;
+}
+
+static bool progress_seen_has(const progress_seen_t *s, uint32_t hash) {
+    const uint32_t *keys = s->heap_keys ? s->heap_keys : s->inline_keys;
+    for (size_t i = 0; i < s->count; ++i) {
+        if (keys[i] == hash) return true;
+    }
+    return false;
+}
+
+static void progress_seen_add(progress_seen_t *s, uint32_t hash) {
+    if (s->overflow || progress_seen_has(s, hash)) return;
+    const size_t inline_cap = sizeof(s->inline_keys) / sizeof(s->inline_keys[0]);
+    if (!s->heap_keys && s->count < inline_cap) {
+        s->inline_keys[s->count++] = hash;
+        return;
+    }
+    if (s->count == s->capacity) {
+        size_t next_cap = s->capacity ? s->capacity * 2 : inline_cap * 2;
+        if (next_cap > 4096) { s->overflow = true; return; }
+        uint32_t *next = s->heap_keys
+            ? realloc(s->heap_keys, next_cap * sizeof(uint32_t))
+            : malloc(next_cap * sizeof(uint32_t));
+        if (!next) { s->overflow = true; return; }
+        if (!s->heap_keys) memcpy(next, s->inline_keys, s->count * sizeof(uint32_t));
+        s->heap_keys = next;
+        s->capacity = next_cap;
+    }
+    s->heap_keys[s->count++] = hash;
+}
+
+static void progress_seen_free(progress_seen_t *s) {
+    free(s->heap_keys);
+    s->heap_keys = NULL;
+    s->count = s->capacity = 0;
+    s->overflow = false;
+}
+
+static esp_err_t disk_walk_ex(book_progress_record_fn visit,void *ctx,bool clear,
+                              progress_seen_t *visited_ok,bool *out_from_active) {
     if(!disk_available())return clear?ESP_ERR_INVALID_STATE:ESP_OK;
     char active[PROGRESS_ROOT_MAX];const char *roots[3];unsigned count=0;
-    if(progress_active_dir(active,NULL))roots[count++]=active;
+    const bool has_active=progress_active_dir(active,NULL);
+    if(has_active)roots[count++]=active;
     if(progress_card_ready())roots[count++]=BOOK_PROGRESS_SD_DIR;
     if(progress_flash_ready())roots[count++]=BOOK_PROGRESS_DIR;
+    progress_seen_t attempted={0};
     for(unsigned i=0;i<count;++i){
-        DIR *dir=opendir(roots[i]);if(!dir){if(errno==ENOENT)continue;return ESP_FAIL;}
+        DIR *dir=opendir(roots[i]);if(!dir){if(errno==ENOENT)continue;progress_seen_free(&attempted);return ESP_FAIL;}
         esp_err_t err=ESP_OK;
         for(struct dirent *ent;err==ESP_OK && (ent=readdir(dir));){
             const char *name=ent->d_name;
@@ -250,15 +347,44 @@ static esp_err_t disk_walk(book_progress_record_fn visit,void *ctx,bool clear) {
             char key[11]="b_";for(unsigned j=0;j<8;++j)key[j+2]=(char)tolower((unsigned char)name[j]);
             uint8_t data[RECORD_CAP];size_t len=sizeof(data);
             if(clear){err=disk_erase_at(roots[i],key);continue;}
+            uint32_t khash=0;
+            const bool hashed=progress_key_hash(key,&khash);
+            if(hashed && !attempted.overflow){
+                if(progress_seen_has(&attempted,khash))continue;
+                progress_seen_add(&attempted,khash);
+            }
+            if(hashed && !attempted.overflow){
+                bool from_active=false;
+                esp_err_t rerr = count==1
+                    ? (from_active=has_active, disk_read_at(roots[0],key,data,&len,NULL))
+                    : disk_read_ex(key,data,&len,NULL,&from_active);
+                if(rerr==ESP_OK){
+                    if(visited_ok)progress_seen_add(visited_ok,khash);
+                    if(out_from_active)*out_from_active=from_active;
+                    err=visit(key,data,len,ctx);
+                }
+                continue;
+            }
             unsigned chosen=0;if(disk_read_at(roots[i],key,data,&len,&chosen)!=ESP_OK || chosen!=(unsigned)(name[9]-'0'))continue;
             bool seen=false;
             for(unsigned j=0;j<i&&!seen;++j){size_t n=sizeof(data);seen=disk_read_at(roots[j],key,data,&n,NULL)==ESP_OK;}
             if(seen)continue;
-            len=sizeof(data);if(disk_read(key,data,&len,NULL)==ESP_OK)err=visit(key,data,len,ctx);
+            len=sizeof(data);
+            bool from_active=false;
+            if(disk_read_ex(key,data,&len,NULL,&from_active)==ESP_OK){
+                if(visited_ok && hashed)progress_seen_add(visited_ok,khash);
+                if(out_from_active)*out_from_active=from_active;
+                err=visit(key,data,len,ctx);
+            }
         }
-        closedir(dir);if(err!=ESP_OK)return err;
+        closedir(dir);if(err!=ESP_OK){progress_seen_free(&attempted);return err;}
     }
+    progress_seen_free(&attempted);
     return ESP_OK;
+}
+
+static esp_err_t disk_walk(book_progress_record_fn visit,void *ctx,bool clear) {
+    return disk_walk_ex(visit,ctx,clear,NULL,NULL);
 }
 
 #include "book_card_records.inc"
@@ -306,6 +432,7 @@ esp_err_t book_progress_restore_rewind(uint32_t generation) {
         if((!ok || get32(bytes+4)>generation) && remove(path))return ESP_FAIL;
     }
     book_progress_restore_abort();
+    progress_active_dir_invalidate();
     return book_progress_restore_generation()==generation?ESP_OK:ESP_FAIL;
 }
 
@@ -328,6 +455,7 @@ esp_err_t book_progress_restore_commit(void) {
     FILE *file=fopen(path,"wb");if(!file)return ESP_FAIL;
     bool ok=fwrite(bytes,1,sizeof(bytes),file)==sizeof(bytes)&&fflush(file)==0&&fsync(fileno(file))==0;
     if(fclose(file))ok=false;
+    progress_active_dir_invalidate();
     char active[PROGRESS_ROOT_MAX];uint32_t current=0;
     bool selected=progress_active_dir(active,&current)&&current==id;
     if(!ok || !selected)return ESP_FAIL;
@@ -395,13 +523,19 @@ esp_err_t book_progress_prepare_storage(void) { return disk_prepare(); }
 
 esp_err_t book_progress_restore_record(const char *key, const uint8_t *data, size_t len) {
     if(!progress_key_matches(key,data,len))return ESP_ERR_INVALID_ARG;
-#if KIIKO_PICO_RESCUE_LAYOUT
+#if KIIKO_PICO_RESCUE_LAYOUT || KIIKO_S31_SINGLE_READER
     uint8_t mapped[RECORD_CAP];
     char mapped_key[11];
     if (!strncmp((const char *)data + HEADER_SIZE, "/flash/books/", 13)) {
         memcpy(mapped, data, HEADER_SIZE);
+#if KIIKO_S31_SINGLE_READER
+        if (book_store_migrate_internal_path((const char *)data + HEADER_SIZE,
+                                             (char *)mapped + HEADER_SIZE, PATH_CAP) < 1)
+            return ESP_ERR_INVALID_SIZE;
+#else
         if (!book_card_migrate_path((const char *)data + HEADER_SIZE,
                                     (char *)mapped + HEADER_SIZE, PATH_CAP)) return ESP_ERR_INVALID_SIZE;
+#endif
         const size_t path_len = strlen((char *)mapped + HEADER_SIZE) + 1;
         if (mapped[3] == 1 && path_len > 160) {
             mapped[3] = 2;

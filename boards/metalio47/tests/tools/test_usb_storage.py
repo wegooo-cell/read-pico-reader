@@ -75,6 +75,13 @@ int read_pico_sd_sync(void);
 int read_pico_sd_remount(void);
 bool ttf_font_is_builtin(void);
 int ttf_font_open_builtin(void);
+void ttf_font_close_embedded(void);
+esp_err_t ttf_font_suspend_io(void);
+esp_err_t ttf_font_resume_io(void);
+bool ttf_font_io_pending(void);
+bool app_font_recover_media(void);
+void book_shelf_page_pause(void);
+void book_close(void);
 typedef void *tinyusb_msc_storage_handle_t;
 typedef struct {struct {int auto_mount_off;} user_flags;} tinyusb_msc_driver_config_t;
 typedef struct {struct {sdmmc_card_t *card;} medium;int mount_point;
@@ -99,6 +106,8 @@ static bool mounted=true,host,driver,msc,connected,serial_route;
 static sdmmc_card_t *borrowed;
 static int stage,delete_error,usb_error,msc_error,busy,deletes,remounts,phy_restores,route_error;
 static int raw_release_error;
+static unsigned shelf_pauses,book_closes,font_closes,font_suspends,font_resumes,font_recovers;
+static bool font_io_pending;
 static int failed(int where){return stage==where?ESP_FAIL:ESP_OK;}
 static unsigned ticks,parked,events;
 static bool drain_stalled;
@@ -116,6 +125,13 @@ int read_pico_sd_sync(void){assert(mounted);mounted=false;return ESP_OK;}
 int read_pico_sd_remount(void){assert(!driver&&!borrowed&&!msc&&!host);mounted=true;++remounts;return ESP_OK;}
 bool ttf_font_is_builtin(void){return true;}
 int ttf_font_open_builtin(void){return ESP_OK;}
+void ttf_font_close_embedded(void){++font_closes;}
+esp_err_t ttf_font_suspend_io(void){++font_suspends;return ESP_OK;}
+esp_err_t ttf_font_resume_io(void){++font_resumes;font_io_pending=false;return ESP_OK;}
+bool ttf_font_io_pending(void){return font_io_pending;}
+bool app_font_recover_media(void){++font_recovers;return true;}
+void book_shelf_page_pause(void){++shelf_pauses;}
+void book_close(void){++book_closes;}
 int sdmmc_host_init(void){assert(!mounted&&!host);if(failed(1))return ESP_FAIL;host=true;return ESP_OK;}
 int sdmmc_host_init_slot(int slot,const sdmmc_slot_config_t *c){assert(slot==0&&c->width==4&&c->clk==24&&c->cmd==25&&c->d0==20&&c->d1==21&&c->d2==22&&c->d3==23);return failed(2);}
 void metalio_sd_release_hold(void){}
@@ -159,8 +175,10 @@ static void stopped(void){assert(mounted&&!usb_storage_active()&&!usb_storage_co
 static void retained(void){assert(!mounted&&usb_storage_active()&&!usb_storage_connected()&&s_cleanup_pending&&s_card&&host&&serial_route);assert(usb_storage_start()==ESP_ERR_INVALID_STATE);}
 int main(void){
     usb_storage_phy_init();assert(serial_route);usb_storage_phy_init();assert(serial_route);
-    assert(usb_storage_stop()==ESP_OK);stopped();
+    font_io_pending=true;
+    assert(usb_storage_stop()==ESP_OK&&font_resumes==1&&font_recovers==1&&!font_io_pending);stopped();
     assert(usb_storage_start()==ESP_OK);drain_stalled=true;int before_timeout=remounts;
+    assert(shelf_pauses>0&&book_closes>0&&font_closes>0&&font_suspends>0);
     assert(usb_storage_stop()==ESP_ERR_TIMEOUT&&driver&&borrowed&&connected&&!mounted&&remounts==before_timeout);
     assert(!s_cleanup_pending&&atomic_load(&s_usb_stop_state)==USB_RUNNING);
     assert(deferred);void(*stale)(void*)=deferred;deferred=NULL;stale(NULL);assert(!parked);
@@ -199,11 +217,12 @@ int main(void){
 with tempfile.TemporaryDirectory() as d:
     p = Path(d)
     (p/'usb_stub.h').write_text(STUB)
-    for name in ('ui_avatar.h','book_cover_jobs.h','book_lock_collage.h','metalio_hw.h','esp_err.h','driver/sdmmc_host.h','esp_log.h','esp_private/usb_phy.h',
+    for name in ('app_font_context.h','book_shelf_page_cache.h','book_source.h','ui_avatar.h','book_cover_jobs.h','book_lock_collage.h','metalio_hw.h','esp_err.h','driver/sdmmc_host.h','esp_log.h','esp_private/usb_phy.h',
                  'freertos/FreeRTOS.h','freertos/task.h','read_pico_sd.h','read_pico_sd_msc.h','sdmmc_cmd.h',
                  'device/usbd_pvt.h','tinyusb.h','tinyusb_default_config.h','tinyusb_msc.h','ttf_font.h'):
         header=p/name;header.parent.mkdir(parents=True,exist_ok=True);header.write_text('#include "usb_stub.h"\n')
     (p/'test.c').write_text(UNIT)
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined',
-                    '-fno-omit-frame-pointer',f'-I{p}',f'-I{ROOT / "main/apps"}',str(p/'test.c'),'-o',str(p/'test')],check=True)
+                    '-fno-omit-frame-pointer',f'-I{p}',f'-I{ROOT.parent / "src/main/apps"}',
+                    f'-I{ROOT.parents[2] / "main/apps"}',str(p/'test.c'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)

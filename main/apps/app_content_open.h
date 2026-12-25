@@ -20,7 +20,7 @@ bool app_book_resume_context(char *path, size_t capacity, bool *fullscreen);
 /// 锁屏保存后，当前书的位置已落盘。/ The current book position is durable after the lock save.
 bool app_book_checkpoint_ready(void);
 bool app_image_request_open(const char *path);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 /// Check a prepared shelf index and any legacy removal record.
 bool app_book_shelf_contains_prepared(const char *path);
 typedef const char *(*app_image_path_at_t)(size_t index);
@@ -41,7 +41,7 @@ void app_book_return_from_shelf_style(void);
 bool app_book_reader_body_visible(void);
 void app_book_quick_status(char *chapter, size_t chapter_cap, char *page, size_t page_cap);
 bool app_book_reading_active(void);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 bool app_book_margin_drag_active(void);
 #endif
 void app_book_ticket_sample(int64_t now_ms, bool exposed);
@@ -69,7 +69,7 @@ void app_book_wake_file_failed(app_ctx_t *ctx);
 /// 模式/对比度变化时释放旧格式封面；绘制前由主循环一次调用。/ Drop obsolete cover formats once on mode/contrast changes, before drawing.
 void app_book_cover_mode_changed(void);
 void app_home_cover_mode_changed(void);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 /// 首次阅读画面呈现后通知首页。/ Let Home know when the book's first reading frame is presented.
 void app_home_note_book_opened(const char *path, uint32_t size, uint8_t percent);
 #endif
@@ -80,7 +80,7 @@ void app_home_release_clock_cache(void);
 /// 书架外的主界面空闲时只预热第一页；导航和前台任务可直接取消。
 /// Warm only the first shelf page while another root is idle; navigation and foreground work can cancel.
 void app_book_shelf_prefetch_first(app_ctx_t *ctx);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 void app_book_shelf_prefetch_after_setup(app_ctx_t *ctx);
 #endif
 void app_book_shelf_prefetch_cancel(void);

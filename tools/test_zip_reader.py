@@ -123,18 +123,94 @@ def main():
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w"): pass
         run("empty", buffer.getvalue())
-        for count in (8192, 8193):
+        for count in (8193, 32767, 32768):
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as z:
-                for i in range(count): z.writestr(f"entry{i}.txt", b"")
-            run("empty" if count == 8192 else "reject-open", buffer.getvalue())
-        # ZIP64 扩展不依赖哨兵值也必须拒绝。/ Reject ZIP64 extras even without sentinel sizes.
+                for i in range(count): z.writestr(f"e{i}", b"")
+            run("empty" if count <= 32767 else "reject-open", buffer.getvalue())
+
+        # 有界单盘 ZIP64（EOCD + Locator + 中央目录/本地头 0x0001 扩展）应通过；越界/不一致必须拒绝。
+        # Bounded single-disk ZIP64 (EOCD + Locator + CD/local 0x0001) passes; oversized/mismatched rejects.
+        def with_zip64_eocd(raw, force_sentinels=True, z64_disks=1, z64_count_override=None):
+            eocd_off = raw.rindex(b"PK\x05\x06")
+            disk, cd_disk, n_disk, n_tot, cd_size, cd_off, com_len = struct.unpack_from("<HHHHIIH", raw, eocd_off + 4)
+            z64_off = eocd_off
+            use_cnt = n_tot if z64_count_override is None else z64_count_override
+            z64_eocd = struct.pack("<IQHHIIQQQQ", 0x06064b50, 44, 45, 45, 0, 0, use_cnt, use_cnt, cd_size, cd_off)
+            z64_loc = struct.pack("<IIQI", 0x07064b50, 0, z64_off, z64_disks)
+            new_eocd = struct.pack("<IHHHHIIH", 0x06054b50,
+                                   0xffff if force_sentinels else disk,
+                                   0xffff if force_sentinels else cd_disk,
+                                   0xffff if force_sentinels else n_disk,
+                                   0xffff if force_sentinels else n_tot,
+                                   0xffffffff if force_sentinels else cd_size,
+                                   0xffffffff if force_sentinels else cd_off,
+                                   com_len) + raw[eocd_off + 22:]
+            return raw[:eocd_off] + z64_eocd + z64_loc + new_eocd
+
+        def with_zip64_entry_extra(raw, cd_unp_sentinel=True, cd_pkd_sentinel=True, cd_off_sentinel=False,
+                                   local_sentinel=True, unp_override=None, pkd_override=None):
+            data = bytearray(raw)
+            cd_off = data.index(b"PK\x01\x02")
+            eocd_off = data.rindex(b"PK\x05\x06")
+            pkd = struct.unpack_from("<I", data, cd_off + 20)[0]
+            unp = struct.unpack_from("<I", data, cd_off + 24)[0]
+            loc_off = struct.unpack_from("<I", data, cd_off + 42)[0]
+            u_val = unp if unp_override is None else unp_override
+            p_val = pkd if pkd_override is None else pkd_override
+            if local_sentinel:
+                loc_extra = struct.pack("<HHQQ", 1, 16, u_val, p_val)
+                data = bytearray(with_local_extra(bytes(data), loc_extra))
+                struct.pack_into("<II", data, 18, 0xffffffff, 0xffffffff)
+                cd_off = data.index(b"PK\x01\x02")
+                eocd_off = data.rindex(b"PK\x05\x06")
+            cd_extra_body = b""
+            if cd_unp_sentinel:
+                struct.pack_into("<I", data, cd_off + 24, 0xffffffff)
+                cd_extra_body += struct.pack("<Q", u_val)
+            if cd_pkd_sentinel:
+                struct.pack_into("<I", data, cd_off + 20, 0xffffffff)
+                cd_extra_body += struct.pack("<Q", p_val)
+            if cd_off_sentinel:
+                struct.pack_into("<I", data, cd_off + 42, 0xffffffff)
+                cd_extra_body += struct.pack("<Q", loc_off)
+            if not cd_extra_body:
+                cd_extra_body = struct.pack("<QQ", u_val, p_val)
+            cd_extra = struct.pack("<HH", 1, len(cd_extra_body)) + cd_extra_body
+            name_len, old_extra_len = struct.unpack_from("<HH", data, cd_off + 28)
+            insert_at = cd_off + 46 + name_len + old_extra_len
+            struct.pack_into("<H", data, cd_off + 30, old_extra_len + len(cd_extra))
+            data[insert_at:insert_at] = cd_extra
+            eocd_off += len(cd_extra)
+            old_cd_size = struct.unpack_from("<I", data, eocd_off + 12)[0]
+            struct.pack_into("<I", data, eocd_off + 12, old_cd_size + len(cd_extra))
+            return bytes(data)
+
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            base_z = archive(payload, method)
+            run("read", with_zip64_eocd(base_z, force_sentinels=True), expected=payload)
+            run("read", with_zip64_eocd(base_z, force_sentinels=False), expected=payload)
+            run("read", with_zip64_eocd(with_zip64_entry_extra(base_z, cd_off_sentinel=True)), expected=payload)
+            run("read", with_zip64_entry_extra(base_z, cd_unp_sentinel=False, cd_pkd_sentinel=False, local_sentinel=False), expected=payload)
+        run("reject-open", with_zip64_eocd(good, z64_disks=2))
+        run("reject-open", with_zip64_eocd(good, z64_count_override=32768))
+        run("reject-open", with_zip64_entry_extra(good, unp_override=300 * 1024 * 1024, local_sentinel=False))
+        # Mismatched ZIP64 CD extra without sentinel must still be rejected.
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as z:
             info = zipfile.ZipInfo("entry.txt")
-            info.extra = struct.pack("<HHQQ", 1, 16, 0, 0)
+            info.extra = struct.pack("<HHQQ", 1, 16, 1, 0)
             z.writestr(info, b"")
         run("reject-open", buffer.getvalue())
+        # Duplicate 0-byte directory entries are tolerated; duplicate regular files are rejected.
+        buffer = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(buffer, "w") as z:
+                z.writestr("Images/", b"")
+                z.writestr("Images/", b"")
+                z.writestr("entry.txt", payload)
+        run("read", buffer.getvalue(), expected=payload)
         buffer = io.BytesIO()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)

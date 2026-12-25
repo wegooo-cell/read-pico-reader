@@ -109,9 +109,13 @@ typedef bool (*ttf_face_draw_fn)(void *context);
 /// 绘制期间使用指定字体，随后还原活动槽和字体分段；调用方持有绘制锁。
 /// Use the chosen face for the draw and restore the prior slot and runs. Caller holds the draw lock.
 bool ttf_font_draw_with_path(const char *path, ttf_face_draw_fn draw, void *context);
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
 /// 生成不依赖原文件的系统字形子集。/ Build a standalone system-face subset within the storage budget.
 esp_err_t ttf_font_convert_system(const char *source, const char *destination, size_t limit);
+#endif
+#if defined(ESP_PLATFORM) && KIIKO_S31_SINGLE_READER
+void ttf_draw_ui_text_px(uint8_t *fb, int x, int y, int px, const char *text,
+                         enum EpdFontFlags align, uint8_t fg);
 #endif
 bool ttf_font_is_builtin(void);
 bool ttf_font_path_is_builtin(const char* path);
@@ -151,6 +155,10 @@ void ttf_status_capture(const char *signature, int number_px, int signature_px);
 /// Draw from the status cache without selecting a font or reading the card.
 bool ttf_status_draw(uint8_t *fb, int x, int y, int px, const char *text,
                      enum EpdFontFlags align);
+/// Cache center status text (signature or chapter title) from the chosen system font during reading.
+void ttf_status_prepare_center(const char *path, const char *text, int px);
+/// Measure text strictly from the cached system status glyphs; returns false if any glyph is uncached.
+bool ttf_status_text_width_px(int px, const char *text, int *out_width);
 
 /// 将活动字体的原生字形写入有界覆盖率遮罩，复用现有字形缓存，不切换字库。
 /// Rasterize the active native face into a bounded coverage mask, reusing its glyph cache.
@@ -166,6 +174,11 @@ void ttf_draw_text_px_fitted(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
     int tracking_px, int target_width, uint8_t fg, uint8_t bg
 );
+/// 在下一次正文行绘制时同步记录指定字节区间的真实像素左右边界；slot_widths[i]>0 时跳过原文改用紧凑槽宽占位（供圆形脚注角标）。
+/// Record exact pixel x bounds for byte spans; when slot_widths[i]>0, skip raw glyphs and reserve that compact slot width.
+void ttf_draw_set_span_probe(const size_t* starts, const size_t* ends,
+                             const int* slot_widths,
+                             int* out_x0, int* out_x1, int count);
 /// 覆盖率过半才落墨，像素只有 fg/bg。/ Ink only when coverage is over half; pixels are fg/bg only.
 void ttf_draw_text_px_bw(
     uint8_t* framebuffer, int x, int y, int pixel_height, const char* text,
@@ -247,6 +260,9 @@ void ttf_font_cache_clear(void);
 /// faces loaded; returns the bytes reclaimed. Call it before opening a book: the system face's
 /// cache is the easiest PSRAM to reclaim and embedded faces need exactly that room.
 size_t ttf_font_cache_clear_all(void);
+/// 释放文件字体常驻 PSRAM 的 glyf/gvar 整表映射与分块缓冲，保留字体装载并自动回退流式读取。
+/// Release whole-table glyf/gvar PSRAM maps and block buffers on file-backed slots, keeping faces loaded in streaming mode.
+size_t ttf_font_release_maps(void);
 #if KIIKO_PICO_RESCUE_LAYOUT
 void ttf_font_flush_glyph_cache(void);
 #endif

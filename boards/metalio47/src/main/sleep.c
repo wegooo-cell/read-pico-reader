@@ -62,6 +62,9 @@
 #include "ui_image_dither.h"
 #include "ui_wallpaper.h"
 #include "ui_lock_feedback.h"
+#if KIIKO_S31_SINGLE_READER
+#include "ui_lock_pattern.h"
+#endif
 #include "e0470_epaper_waveform.h"
 #include "ota_online.h"
 
@@ -115,6 +118,7 @@ static esp_err_t lock_resume_media_io(uint32_t wait_ms) {
     if (font == ESP_OK && book == ESP_OK) s_lock_io_pending = false;
     return lock_media_result(font != ESP_OK ? font : book);
 }
+static bool s_boot_from_deep, s_boot_power_wake, s_boot_power_on;
 static void lock_resume_io_service(void) {
     metalio_sleep_report_reset();
     if (s_lock_io_pending && esp_timer_get_time() >= s_lock_io_retry_us) {
@@ -143,11 +147,11 @@ void app_sleep_discard_media_io(void) {
 static bool s_lock_feedback_started;
 static bool s_lock_deep_ready;
 static bool s_lock_frame_cached;
-static bool s_boot_from_deep, s_boot_power_wake, s_boot_power_on;
 void app_lock_capture_boot_wakeup(void) {
     s_boot_power_on=esp_reset_reason()==ESP_RST_POWERON;
     s_boot_from_deep=esp_reset_reason()==ESP_RST_DEEPSLEEP;
-    s_boot_power_wake=s_boot_from_deep && esp_sleep_get_wakeup_cause()==ESP_SLEEP_WAKEUP_EXT1 &&
+    s_boot_power_wake=s_boot_from_deep &&
+        (esp_sleep_get_wakeup_causes() & (1u << ESP_SLEEP_WAKEUP_EXT1)) != 0 &&
         (esp_sleep_get_ext1_wakeup_status() & (UINT64_C(1)<<READ_PICO_IOE_INT_GPIO))!=0;
 }
 static esp_err_t lock_light_sleep_once(sc7a20h_handle_t acc, cst836u_handle_t touch, bool *key_wake, int64_t wake_by, bool off_at_deadline);
@@ -178,7 +182,12 @@ void app_lock_feedback(EpdiyHighlevelState *hl) {
     epd_poweroff();
 }
 
-static bool draw_wallpaper(uint8_t *framebuffer) {
+static bool draw_wallpaper(uint8_t *framebuffer, uint8_t style) {
+#if KIIKO_S31_SINGLE_READER
+    if (ui_lock_pattern_style(style)) return ui_lock_pattern_draw_selected(framebuffer, style);
+#else
+    (void)style;
+#endif
     return app_settings_lock_style() == 1 &&
         ui_wallpaper_prepare_lock(framebuffer, app_settings_wallpaper_path());
 }
@@ -246,7 +255,7 @@ static void lock_resume_service(void) {
         if(style==3)return;
         epd_hl_set_all_white(hl);
         app_lock_font_t saved;app_font_begin_lock(&saved);
-        bool drawn=style==0?book_ticket_draw(fb,false):style==2?book_lock_collage_prepare(fb):draw_wallpaper(fb);
+        bool drawn=style==0?book_ticket_draw(fb,false):style==2?book_lock_collage_prepare(fb):draw_wallpaper(fb, style);
         app_font_end_lock(&saved);
         if(!drawn)return;
     }
@@ -352,6 +361,12 @@ static void lock_hint_end(void) {
 
 // 锁屏策略可保持浅睡或到时关机；USB/输入和交接失败保持锁定。
 // Lock policy may remain in light sleep or power off on deadline; failed handoffs retain the gate.
+static app_sleep_mode_t lock_target_host_sleep_mode(void) {
+    const app_lock_sleep_mode_t mode = app_settings_lock_sleep_mode();
+    return (mode == APP_LOCK_SLEEP_TIMED || mode == APP_LOCK_SLEEP_DEEP_NOW)
+        ? APP_SLEEP_DEEP : APP_SLEEP_OFF;
+}
+
 app_wake_source_t app_light_sleep_wait_timed(sc7a20h_handle_t acc,uint32_t timeout_ms) {
     if (!(book_cover_jobs_quiesce(2000) && ui_avatar_quiesce(2000))) return APP_WAKE_TIMEOUT;
     const int64_t start=esp_timer_get_time();
@@ -364,6 +379,7 @@ app_wake_source_t app_light_sleep_wait_timed(sc7a20h_handle_t acc,uint32_t timeo
     metalio_frontlight(0,50);
     app_wake_source_t wake=APP_WAKE_NONE;
     bool usb_was_blocked=metalio_usb_blocks_sleep();
+    const app_sleep_mode_t target_sleep = lock_target_host_sleep_mode();
     const int64_t off_delay=app_settings_keep_light_sleep()?0:
         app_settings_staged_shutdown()?APP_LOCK_OFF_AFTER_US:1;
     int64_t off_at=s_lock_sleep_touch&&!timeout_ms&&off_delay ? start+off_delay : 0;
@@ -392,11 +408,11 @@ app_wake_source_t app_light_sleep_wait_timed(sc7a20h_handle_t acc,uint32_t timeo
                     frame_mark_attempted=true;
                     frame_marked=pico_boot_mark_frame_cached()==ESP_OK;
                 }
-                esp_err_t err=app_enter_host_sleep(APP_SLEEP_OFF);
-                // 关机未完成仍保持锁定；30秒后重试，不因卡未挂载永远禁用关机。
-                // A failed power-off stays locked and retries after30s, without requiring a mounted card.
+                esp_err_t err=app_enter_host_sleep(target_sleep);
+                // 休眠/关机未完成仍保持锁定；30秒后重试，不因卡未挂载永远禁用。
+                // A failed deep/off handoff stays locked and retries after 30s, without requiring a mounted card.
                 off_retry_at=esp_timer_get_time()+INT64_C(30000000);
-                ESP_LOGW(TAG,"S31 lock power-off deferred: %s; retry_ms=30000",esp_err_to_name(err));
+                ESP_LOGW(TAG,"S31 lock host sleep(%d) deferred: %s; retry_ms=30000",(int)target_sleep,esp_err_to_name(err));
             }
             if((!s_lock_io_pending || s_lock_sd_parked) && esp_timer_get_time()>=light_retry_at) {
                 bool key=false;
@@ -506,6 +522,21 @@ static esp_err_t lock_power_off_parked(void) {
     vTaskDelay(pdMS_TO_TICKS(1000));
     return ESP_ERR_TIMEOUT; // 实际断电不返回。/ An actual power cut never returns.
 }
+
+static esp_err_t lock_deep_sleep_parked(void) {
+    esp_err_t rtc = app_sync_time_to_pmu();
+    if (rtc != ESP_OK && rtc != ESP_ERR_INVALID_STATE) {
+        vTaskDelay(pdMS_TO_TICKS(20)); rtc = app_sync_time_to_pmu();
+    }
+    if (rtc != ESP_OK) ESP_LOGW(TAG, "S31 parked deep RTC: %s; keep existing time", esp_err_to_name(rtc));
+    if (metalio_usb_blocks_sleep() || metalio_confirm_power_key() || read_pico_ioe_int_level() == 0)
+        return ESP_ERR_INVALID_STATE;
+    metalio_frontlight(0, 50);
+    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    metalio_hold_for_deep_sleep();
+    esp_deep_sleep_start();
+    return ESP_ERR_TIMEOUT;
+}
 static esp_err_t lock_light_sleep_once(sc7a20h_handle_t acc,cst836u_handle_t touch,bool *key_wake,int64_t wake_by,bool off_at_deadline) {
     *key_wake=false;
     if (!touch || metalio_usb_blocks_sleep() || usb_storage_active() || pico_online_busy())
@@ -589,9 +620,10 @@ static esp_err_t lock_light_sleep_once(sc7a20h_handle_t acc,cst836u_handle_t tou
         power_confirmed=metalio_confirm_power_key();
         if(power_confirmed)key_irq=true;
         else {
-            err=lock_power_off_parked();
-            // 断电未完成才恢复外设，仍保持锁屏；交接期间的新按键继续保留。
-            // Only a failed cut restores peripherals, retaining the lock and new physical input.
+            err = lock_target_host_sleep_mode() == APP_SLEEP_DEEP
+                ? lock_deep_sleep_parked() : lock_power_off_parked();
+            // 深睡/断电未完成才恢复外设，仍保持锁屏；交接期间的新按键继续保留。
+            // Only a failed handoff restores peripherals, retaining the lock and new physical input.
             power_confirmed=metalio_confirm_power_key();
             if(power_confirmed)key_irq=true;
         }
@@ -708,16 +740,17 @@ esp_err_t app_enter_host_sleep(app_sleep_mode_t mode) {
     app_lock_font_t saved_font = {0};
     app_font_begin_lock(&saved_font);
     (void)ttf_font_open_builtin();
-    if(mode==APP_SLEEP_DEEP) {
+    if(mode==APP_SLEEP_DEEP && !s_lock_sd_parked) {
         read_pico_sd_info_t info = {0};
         (void)read_pico_sd_get_info(&info);
         if (!s_lock_io_pending) s_lock_io_no_media = !info.mounted;
         s_lock_io_pending=true;
-        err=ttf_font_suspend_io();
-    }
-    if (err == ESP_OK) {
-        err = read_pico_sd_sync();
-        if (err == ESP_OK) s_lock_sd_parked = true;
+        err = book_suspend_io();
+        if (err == ESP_OK) err=ttf_font_suspend_io();
+        if (err == ESP_OK) {
+            err = read_pico_sd_sync();
+            if (err == ESP_OK) s_lock_sd_parked = true;
+        }
     }
     if (err != ESP_OK) {
         if (mode == APP_SLEEP_DEEP) {
@@ -744,6 +777,7 @@ esp_err_t app_enter_host_sleep(app_sleep_mode_t mode) {
         if(err==ESP_OK && (metalio_usb_blocks_sleep() || read_pico_ioe_int_level()==0)) err=ESP_ERR_INVALID_STATE;
         if(err==ESP_OK) { rails_cut=true;err=metalio_sleep_cut_rails(&saved_rails); }
         if(err==ESP_OK) {
+            (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
             metalio_hold_for_deep_sleep();
             esp_deep_sleep_start();
         }
@@ -865,6 +899,14 @@ static void lock_clear_wake_target(EpdiyHighlevelState *hl) {
     memset(epd_hl_get_framebuffer(hl), 0xFF, (size_t)(epd_width() / 2) * epd_height());
 }
 
+#if KIIKO_S31_SINGLE_READER
+bool app_book_render_lock_background(uint8_t *fb);
+static void draw_reader_lock_background(EpdiyHighlevelState *hl) {
+    uint8_t *framebuffer = epd_hl_get_framebuffer(hl);
+    if (!app_book_render_lock_background(framebuffer)) display_copy_visible_canvas(hl);
+}
+#endif
+
 void enter_lock_and_sleep(
     EpdiyHighlevelState* hl, int64_t* ignore_until_ms, sc7a20h_handle_t acc, cst836u_handle_t touch,
     bool reader_background
@@ -896,17 +938,30 @@ void enter_lock_and_sleep(
     // 仅清目标内存，旧页面在拼贴准备期间仍留在屏幕；不提前清白物理面板。
     // Clear only target memory; retain the old physical page until the complete collage is ready.
     epd_poweroff();
-    uint8_t lock_style = app_settings_lock_style();
+#if KIIKO_S31_SINGLE_READER
+    const uint8_t lock_style = ui_lock_pattern_effective_style(reader_background);
+    const bool keep_reader_bg = reader_background && (lock_style == 0 || lock_style == 3);
+#else
+    const uint8_t lock_style = app_settings_lock_style();
+#endif
     // 壁纸先在内存准备完整画面，再从真实back一次全像素GC48；不提前推白，也不伪造白底历史。
     // 票根/拼贴保留既有擦白；透明PNG仍先从最后成功帧合成，再由图片出口清理物理旧态。
     // Prepare wallpaper in memory and present once with full-pixel GC48 from actual back history.
     // Retain ticket/collage whitening and transparent-PNG composition/optical cleanup.
+#if KIIKO_S31_SINGLE_READER
+    if ((lock_style == 0 && !keep_reader_bg) || lock_style == 2) guard_draw_result(hl, update_display_white(hl));
+    s_lock_frame_cached=false;
+    if (keep_reader_bg) draw_reader_lock_background(hl);
+    else if (lock_style == 3) memcpy(framebuffer, hl->back_fb, (size_t)epd_width() * epd_height() / 2);
+    else epd_hl_set_all_white(hl);
+#else
     if (lock_style == 0 || lock_style == 2) guard_draw_result(hl, update_display_white(hl));
     s_lock_frame_cached=false;
     // 透明书封以最后成功推屏的真实参考作为底图，不取未显示的目标。
     // Overlay the last successfully presented reference, never an uncommitted target.
     if(lock_style==3)memcpy(framebuffer,hl->back_fb,(size_t)epd_width()*epd_height()/2);
     else epd_hl_set_all_white(hl);
+#endif
     bool ticket = lock_style == 0;
     bool system_lock = ticket || lock_style == 2 || lock_pin_enabled();
     app_lock_font_t lock_font = {0};
@@ -916,16 +971,26 @@ void enter_lock_and_sleep(
     bool lock_drawn = ticket
         ? book_ticket_draw(framebuffer, reader_background)
         : lock_style == 2 ? book_lock_collage_prepare(framebuffer) :
-          lock_style == 3 ? book_lock_bookmark_draw(framebuffer,app_settings_bookmark_path()) : draw_wallpaper(framebuffer);
+          lock_style == 3 ? book_lock_bookmark_draw(framebuffer,app_settings_bookmark_path()) : draw_wallpaper(framebuffer, lock_style);
     if (!lock_drawn) {
         ui_lock_fallback_draw(framebuffer);
     }
     const int64_t draw_at = esp_timer_get_time();
+#if KIIKO_S31_SINGLE_READER
+    const bool previous_artwork = display_preserve_artwork(true);
+#endif
     enum EpdDrawError result = lock_present_art(hl,lock_style);
     if (result != EPD_DRAW_SUCCESS) {
         guard_draw_result(hl, result);
         result = lock_present_art(hl,lock_style);
     }
+#if KIIKO_S31_SINGLE_READER
+    if (keep_reader_bg && ticket && lock_drawn && result == EPD_DRAW_SUCCESS) {
+        enum EpdDrawError clean = update_display_ticket_clean(hl);
+        if (clean != EPD_DRAW_SUCCESS) result = clean;
+    }
+    display_preserve_artwork(previous_artwork);
+#endif
     const int64_t presented_at = esp_timer_get_time();
     ESP_LOGI(TAG, "S31 lock style=%u GC48 result=%d transfer_ms=%lld ble_ms=%lld prepare_ms=%lld push_ms=%lld visible_ms=%lld", lock_style,
         (int)result, (long long)((transfer_at - lock_at) / 1000),
@@ -947,7 +1012,11 @@ void enter_lock_and_sleep(
     if (lock_drawn && result == EPD_DRAW_SUCCESS) {
         if (lock_style == 2) book_lock_collage_cache_commit(framebuffer);
         if (lock_style == 1) ui_wallpaper_cache_commit(framebuffer);
+#if KIIKO_S31_SINGLE_READER
+        s_lock_frame_cached = lock_screen_save_context(framebuffer, reader_background, lock_style);
+#else
         s_lock_frame_cached=lock_screen_save(framebuffer);
+#endif
     }
     // 密码启用时即使显示失败也保持验证边界，绝不回到未验证页面。
     // A display failure must never return an unauthenticated page when the PIN is enabled.
@@ -977,6 +1046,7 @@ void enter_lock_and_sleep(
     // Clear only the target canvas, retaining panel/reference history for the next page presentation.
     read_pico_pmu_drain_events();
     lock_clear_wake_target(hl);
+    if (lock_style == 2) display_request_clear_refresh();
     read_pico_pmu_drain_events();
     if (ignore_until_ms) {
         *ignore_until_ms = esp_timer_get_time() / 1000 + APP_LOCK_IGNORE_BOOT_MS;
@@ -991,13 +1061,27 @@ void app_lock_boot_gate(EpdiyHighlevelState *hl, cst836u_handle_t touch, sc7a20h
     if (!lock_pin_enabled()) {
         if(pico_boot_has_resume() || pico_boot_lock_pending()) {
             pico_boot_ready();pico_boot_hold_resume();
-            // 硬件上电且开机时确实采样到电源键按下（长按开机）就直接恢复，不再走单击/双击短按门禁；
-            // 其他复位（软件复位、未确认的深睡唤醒）仍保留解锁门禁，密码验证不受影响。
-            // A hardware power-on with a confirmed power-key press at boot (long-press boot) restores
-            // directly and skips the single/double-click gate; other resets keep the gate and PIN
-            // verification is unaffected.
-            if(!s_boot_power_on || !metalio_boot_power_key()) {
+            // 硬件长按开机或配置为单击唤醒且由深睡电源键中断(EXT1/GPIO2)唤醒时直接恢复；
+            // 若用户开启了双击亮屏解锁或启用了密码，仍保留解锁/验证门禁。
+            const bool direct_power_boot = s_boot_power_on && metalio_boot_power_key();
+            const bool direct_deep_wake = s_boot_power_wake && app_settings_wake_presses() == 1;
+            if (!direct_power_boot && !direct_deep_wake) {
                 lock_wait_for_unlock(NULL);
+            } else if (direct_deep_wake) {
+                app_settings_set_last_wake((uint8_t)APP_WAKE_KEY);
+                for (unsigned i = 0; i < 40 && !s_boot_lock_known && s_boot_lock_hl; ++i) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    lock_resume_service();
+                }
+                if (!s_boot_lock_known) {
+                    epd_poweron();
+                    epd_clear();
+                    epd_hl_set_all_white(hl);
+                }
+                display_request_full_refresh();
+            }
+            if (s_boot_lock_known && app_settings_lock_style() == 2) {
+                display_request_clear_refresh();
             }
         }
         lock_hint_end();
@@ -1018,13 +1102,14 @@ void app_lock_boot_gate(EpdiyHighlevelState *hl, cst836u_handle_t touch, sc7a20h
         if(app_settings_lock_style()==3)memset(fb,255,(size_t)epd_width()*epd_height()/2);
         bool drawn = app_settings_lock_style() == 0 ? book_ticket_draw(fb, false) :
             app_settings_lock_style() == 2 ? book_lock_collage_prepare(fb) :
-            app_settings_lock_style() == 3 ? book_lock_bookmark_draw(fb,app_settings_bookmark_path()) : draw_wallpaper(fb);
+            app_settings_lock_style() == 3 ? book_lock_bookmark_draw(fb,app_settings_bookmark_path()) : draw_wallpaper(fb, app_settings_lock_style());
         if (!drawn) ui_lock_fallback_draw(fb);
         enum EpdDrawError result=lock_present_art(hl,app_settings_lock_style());
         guard_draw_result(hl,result);epd_poweroff();
         if(drawn && result==EPD_DRAW_SUCCESS)(void)lock_screen_save(fb);
     }
     lock_screen_authenticate(hl, touch, acc, true);
+    if (app_settings_lock_style() == 2) display_request_clear_refresh();
     lock_hint_end();
     (void)app_lock_resume_frame(NULL);
     app_font_end_lock(&saved);

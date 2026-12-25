@@ -24,17 +24,30 @@
 #include "read_pico_sd.h"
 #include "transfer_credentials_store.h"
 
+#if KIIKO_BOARD_METALIO47
+#define OTA_PARTIAL "/sdcard/.Metalio-S31-ota-download.bin"
+#define OTA_CHECKPOINT "/sdcard/.Metalio-S31-ota-download.state"
+#else
 #define LOCAL_CONFIG_PATH "/sdcard/Pico-ota-test.txt"
 #define LOCAL_FEED "/update.json"
+#define OTA_PARTIAL "/sdcard/.Pico-ota-download.bin"
+#define OTA_CHECKPOINT "/sdcard/.Pico-ota-download.state"
+#endif
+#if KIIKO_BOARD_METALIO47
+#define FEED_LIMIT S31_OTA_PLATFORM_FEED_MAX
+#else
 #define FEED_LIMIT 8192
+#endif
 #define HTTP_TIMEOUT_MS 12000
 #define DOWNLOAD_MAX_US INT64_C(180000000)
 #define GITHUB_DOWNLOAD_MAX_US INT64_C(600000000)
-#define OTA_PARTIAL "/sdcard/.Pico-ota-download.bin"
-#define OTA_CHECKPOINT "/sdcard/.Pico-ota-download.state"
+// 自建平台经公网/自建线路，弱信号下留足20分钟；1%界面进度让慢速传输可见。
+#define S31_PLATFORM_DOWNLOAD_MAX_US INT64_C(1200000000)
 #define OTA_CHECKPOINT_TEMP OTA_CHECKPOINT ".tmp"
 #define OTA_CHECKPOINT_INTERVAL (128 * 1024)
 static const char *const checkpoint_paths[] = {OTA_CHECKPOINT ".0", OTA_CHECKPOINT ".1"};
+
+static bool https_url(const char *url) { return url && !strncmp(url, "https://", 8); }
 
 static bool station_ready(esp_netif_t *station) {
     esp_netif_ip_info_t ip;
@@ -43,7 +56,10 @@ static bool station_ready(esp_netif_t *station) {
 }
 
 esp_err_t maintenance_online_connect(esp_netif_t *station) {
-    if (station_ready(station)) return ESP_OK;
+    if (station_ready(station)) {
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+        return ESP_OK;
+    }
 
     transfer_credentials_t saved;
     esp_err_t err = load_credentials(&saved);
@@ -61,13 +77,23 @@ esp_err_t maintenance_online_connect(esp_netif_t *station) {
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &config);
     clear_secret(&config, sizeof(config));
+    // 对齐 CloudZao 上游 S31 STA 配置：启动前关闭省电，仅用 b/g/n 自动速率，明确关闭 802.11ax。
+    // 本机实测 11ax 偶发无法关联；切到11n后首次即关联，但TCP吞吐仍约9–12 KB/s，瓶颈不在协议档位。
+    // Match CloudZao upstream STA profile: no modem sleep and 802.11b/g/n only (disable 802.11ax) before start.
+    if (err == ESP_OK) err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err == ESP_OK) err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
     if (err == ESP_OK) err = esp_wifi_start();
     if (err == ESP_OK) err = esp_wifi_connect();
     if (err != ESP_OK) return err;
 
     const int64_t end = esp_timer_get_time() + INT64_C(20000000);
     while (esp_timer_get_time() < end) {
-        if (station_ready(station)) return ESP_OK;
+        if (station_ready(station)) {
+            // 关联完成后再关闭802.11省电；避免小块HTTP读取被DTIM休眠拖到每秒几KB。
+            // Disable modem sleep after association so DTIM wakeups do not throttle small HTTP reads.
+            (void)esp_wifi_set_ps(WIFI_PS_NONE);
+            return ESP_OK;
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     esp_wifi_stop();
@@ -88,6 +114,7 @@ static bool sync_tls_clock(void) {
     return result == ESP_OK && time(NULL) >= 1704067200;
 }
 
+#if !KIIKO_BOARD_METALIO47
 static bool valid_local_origin(const char *origin) {
     if (strncmp(origin, "http://", 7)) return false;
     const char *host = origin + 7;
@@ -130,9 +157,13 @@ static esp_err_t local_config(char *origin, size_t capacity, char digest[68], bo
     return valid ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
+#endif
+
 typedef struct {
+#if !KIIKO_BOARD_METALIO47
     char *url;
     unsigned count;
+#endif
     size_t offset, size;
     unsigned ranges;
     bool range_matches;
@@ -142,11 +173,14 @@ static esp_err_t capture_headers(esp_http_client_event_t *event) {
     ota_headers_t *headers = event->user_data;
     if (!headers || event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value)
         return ESP_OK;
+#if !KIIKO_BOARD_METALIO47
     if (headers->url && !strcasecmp(event->header_key, "Location")) {
         const size_t length = strnlen(event->header_value, PICO_MINDRESET_CDN_URL_MAX);
         if (++headers->count == 1 && length < PICO_MINDRESET_CDN_URL_MAX)
             memcpy(headers->url, event->header_value, length + 1);
-    } else if (headers->offset && !strcasecmp(event->header_key, "Content-Range")) {
+    } else
+#endif
+    if (headers->offset && !strcasecmp(event->header_key, "Content-Range")) {
         char expected[72];
         snprintf(expected, sizeof(expected), "bytes %zu-%zu/%zu", headers->offset, headers->size - 1, headers->size);
         headers->range_matches = ++headers->ranges == 1 && !strcmp(expected, event->header_value);
@@ -187,9 +221,12 @@ static esp_http_client_handle_t open_response(const char *url, bool tls, const c
     if (*result == ESP_OK) {
         *length = esp_http_client_fetch_headers(client);
         const int code = esp_http_client_get_status_code(client);
+#if !KIIKO_BOARD_METALIO47
         if (headers && headers->url) {
             if (code == 302 && headers->count == 1 && pico_mindreset_cdn_url_valid(headers->url)) return client;
-        } else if (headers && headers->offset) {
+        } else
+#endif
+        if (headers && headers->offset) {
             if (code == 206 && *length >= 0 && headers->range_matches) return client;
             if (code == 200) {
                 esp_http_client_cleanup(client);
@@ -208,6 +245,16 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
     *available = false;
     memset(offer, 0, sizeof(*offer));
     offer->source = source;
+#if KIIKO_BOARD_METALIO47
+    // S31 0.5.0 维护程序同时保留 GitHub Pages 官方清单与 Algorithnm OTA 平台两个独立来源。
+    // The S31 single-reader maintenance app keeps GitHub Pages and the Algorithnm OTA platform as independent sources.
+    const char *url;
+    if (source == PICO_UPDATE_SOURCE_GITHUB) url = PICO_OTA_FEED_URL;
+    else if (source == PICO_UPDATE_SOURCE_S31_PLATFORM) url = S31_OTA_PLATFORM_FEED_URL;
+    else return ESP_ERR_NOT_SUPPORTED;
+    const char *request = NULL;
+    esp_err_t err;
+#else
     char origin[40], expected[68], feed[256], body[256];
     const bool dot = source == PICO_UPDATE_SOURCE_MINDRESET;
     const char *url = PICO_MINDRESET_QUERY_URL;
@@ -221,9 +268,12 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
         else snprintf(feed, sizeof(feed), "%s", PICO_OTA_FEED_URL);
         url = feed;
     }
-    if (!offer->local && !sync_tls_clock()) return ESP_ERR_INVALID_STATE;
+    const char *request = dot ? body : NULL;
+#endif
+    const bool tls = https_url(url);
+    if (tls && !sync_tls_clock()) return ESP_ERR_INVALID_STATE;
     int64_t length = 0;
-    esp_http_client_handle_t client = open_response(url, !offer->local, dot ? body : NULL, NULL, &length, &err);
+    esp_http_client_handle_t client = open_response(url, tls, request, NULL, &length, &err);
     if (!client) return err;
     char *json = malloc(FEED_LIMIT + 1);
     if (!json || length > FEED_LIMIT) err = json ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
@@ -237,21 +287,51 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
     if (err == ESP_OK && (!used || used > FEED_LIMIT || !esp_http_client_is_complete_data_received(client)))
         err = ESP_ERR_INVALID_RESPONSE;
     esp_http_client_cleanup(client);
+#if KIIKO_BOARD_METALIO47
+    const bool dot = false;
+    if (err == ESP_OK) {
+        err = source == PICO_UPDATE_SOURCE_S31_PLATFORM
+            ? pico_release_parse_platform(json, used, &offer->release)
+            : pico_release_parse(json, used, &offer->release);
+    }
+#else
     bool need_update = false;
     if (err == ESP_OK) {
         err = dot ? pico_mindreset_parse(json, used, current, &offer->release, &need_update)
                   : pico_release_parse(json, used, &offer->release);
     }
+#endif
     free(json);
     if (err != ESP_OK) return err;
 
     const pico_release_t *release = &offer->release;
+#if !KIIKO_BOARD_METALIO47
     if (dot && !need_update) return ESP_OK;
     if (dot && !release->size) return ESP_ERR_NOT_FOUND;
+#endif
+#if KIIKO_BOARD_METALIO47
+    if (source == PICO_UPDATE_SOURCE_S31_PLATFORM) {
+        // Algorithnm 平台按 publishedAt 排序：回滚重发旧版本也会得到更大的时间戳；没有确认记录时先安装一次并确认。
+        // Algorithnm platform updates are ordered by publishedAt (rollbacks republish older versions with a newer stamp).
+        if (*current) {
+            if (pico_version_compare(release->minimum_base_version, current) > 0) return ESP_ERR_NOT_SUPPORTED;
+            char confirmed[S31_OTA_PLATFORM_STAMP_SIZE];
+            const bool have_confirmed = pico_platform_ota_confirmed_stamp(confirmed);
+            if (have_confirmed && !pico_platform_update_newer(release->published_at, confirmed)) return ESP_OK;
+        }
+    } else {
+        // GitHub Pages 官方清单仍按固件版本判断；其安装不改变 Algorithnm OTA 的已确认时间戳。
+        // GitHub Pages keeps version-based decisions and never alters the Algorithnm platform stamp.
+        if (*current && pico_version_compare(release->version, current) <= 0) return ESP_OK;
+        if (*current && pico_version_compare(release->minimum_base_version, current) > 0) return ESP_ERR_NOT_SUPPORTED;
+    }
+#else
     if (!dot && *current && pico_version_compare(release->version, current) <= 0) return ESP_OK;
     if (!dot && *current && pico_version_compare(release->minimum_base_version, current) > 0)
         return ESP_ERR_NOT_SUPPORTED;
+#endif
 
+#if !KIIKO_BOARD_METALIO47
     if (offer->local) {
         // The TF marker is an explicit opt-in and pins the exact image before local transport is used.
         if (strcasecmp(expected, release->sha256)) return ESP_ERR_INVALID_CRC;
@@ -259,13 +339,14 @@ esp_err_t maintenance_online_check(pico_update_source_t source, const char *curr
         if (!name) return ESP_ERR_INVALID_RESPONSE;
         int written = snprintf(offer->image_url, sizeof(offer->image_url), "%s%s", origin, name);
         if (written <= 0 || (size_t)written >= sizeof(offer->image_url)) return ESP_ERR_INVALID_SIZE;
-    } else {
+    } else
+#endif
         memcpy(offer->image_url, release->url, strlen(release->url) + 1);
-    }
     *available = true;
     return ESP_OK;
 }
 
+#if !KIIKO_BOARD_METALIO47
 // Accept one authenticated HTTPS redirect from the Dot download endpoint to its CDN.
 static esp_http_client_handle_t open_dot_download(const char *url, ota_headers_t *range,
                                                   int64_t *length, esp_err_t *result) {
@@ -287,6 +368,7 @@ static esp_http_client_handle_t open_dot_download(const char *url, ota_headers_t
     free(redirect.url);
     return client;
 }
+#endif
 
 typedef struct {
     uint32_t size, received, generation;
@@ -361,6 +443,7 @@ esp_err_t maintenance_online_download(const maintenance_offer_t *offer, FILE **i
     memcpy(state.sha256, offer->release.sha256, sizeof(state.sha256));
     FILE *file = open_partial(&state);
     if (!file) return ESP_ERR_INVALID_STATE;
+    ESP_LOGI("maintenance_ota", "download start size=%lu existing=%zu source=%d", (unsigned long)state.size, state.received, (int)offer->source);
     char *buffer = malloc(8192);
     if (!buffer) {
         fclose(file);
@@ -368,19 +451,46 @@ esp_err_t maintenance_online_download(const maintenance_offer_t *offer, FILE **i
     }
     size_t total = state.received;
     size_t next_report = total + 512 * 1024;
-    const int64_t deadline = esp_timer_get_time() + (!offer->local && offer->source == PICO_UPDATE_SOURCE_GITHUB
-        ? GITHUB_DOWNLOAD_MAX_US : DOWNLOAD_MAX_US);
     esp_err_t err = ESP_OK;
-    if (progress) progress(total, state.size);
-    if (total) ESP_LOGI("maintenance_ota", "Resuming at %zu/%lu bytes", total, (unsigned long)state.size);
+    bool restart_on_retry = false;
+    int64_t download_limit = DOWNLOAD_MAX_US;
+#if KIIKO_BOARD_METALIO47
+    // 自建平台的 app 直链只返回完整 200（不支持 Range）；断流后备稍后从零下载而不是要求 206。
+    // The platform's app endpoint sends the whole file with 200 and ignores Range; retry from zero.
+    restart_on_retry = offer->source == PICO_UPDATE_SOURCE_S31_PLATFORM;
+    if (!offer->local && offer->source == PICO_UPDATE_SOURCE_GITHUB) download_limit = GITHUB_DOWNLOAD_MAX_US;
+    if (restart_on_retry) download_limit = S31_PLATFORM_DOWNLOAD_MAX_US;
+#else
+    if (!offer->local && offer->source == PICO_UPDATE_SOURCE_GITHUB) download_limit = GITHUB_DOWNLOAD_MAX_US;
+#endif
+    const int64_t deadline = esp_timer_get_time() + download_limit;
+    // 平台不支持续传：旧的部分文件会在首轮从零重建，不能先把旧字节数显示成进度。
+    // The platform is not resumable: stale partial bytes are reset before showing progress.
+    if (progress && !restart_on_retry) progress(total, state.size);
+    if (total && !restart_on_retry) ESP_LOGI("maintenance_ota", "Resuming at %zu/%lu bytes", total, (unsigned long)state.size);
 
     for (unsigned attempt = 0; total < state.size && attempt < 4 && esp_timer_get_time() < deadline; ++attempt) {
-        ota_headers_t range = {.offset = total, .size = state.size};
+        if (restart_on_retry && total) {
+            if (fseek(file, 0, SEEK_SET) || ftruncate(fileno(file), 0) || !save_checkpoint(file, &state, 0)) {
+                err = ESP_FAIL;
+                break;
+            }
+            total = 0;
+            next_report = 512 * 1024;
+            if (progress) progress(0, state.size);
+        }
+        ota_headers_t range = {.offset = restart_on_retry ? 0 : total, .size = state.size};
         int64_t length = 0;
-        esp_http_client_handle_t client = offer->source == PICO_UPDATE_SOURCE_MINDRESET
-            ? open_dot_download(offer->image_url, &range, &length, &err)
-            : open_response(offer->image_url, !offer->local, NULL, &range, &length, &err);
+        esp_http_client_handle_t client;
+        ESP_LOGI("maintenance_ota", "opening app offset=%zu attempt=%u", range.offset, attempt);
+#if !KIIKO_BOARD_METALIO47
+        if (offer->source == PICO_UPDATE_SOURCE_MINDRESET)
+            client = open_dot_download(offer->image_url, &range, &length, &err);
+        else
+#endif
+            client = open_response(offer->image_url, https_url(offer->image_url), NULL, &range, &length, &err);
         if (!client) {
+            ESP_LOGW("maintenance_ota", "open failed err=%d offset=%zu", (int)err, range.offset);
             if (err == ESP_ERR_NOT_SUPPORTED && total) {
                 if (fseek(file, 0, SEEK_SET) || ftruncate(fileno(file), 0) || !save_checkpoint(file, &state, 0)) {
                     err = ESP_FAIL;
@@ -393,11 +503,20 @@ esp_err_t maintenance_online_download(const maintenance_offer_t *offer, FILE **i
             } else if (err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_RESPONSE) break;
             continue;
         }
+        ESP_LOGI("maintenance_ota", "response length=%lld remaining=%zu", (long long)length, state.size - total);
         if (length > 0 && (uint64_t)length != state.size - total) err = ESP_ERR_INVALID_SIZE;
         bool storage_ok = true;
+        bool first_read_logged = false;
         while (err == ESP_OK && total < state.size && esp_timer_get_time() < deadline) {
             const int count = esp_http_client_read(client, buffer, 8192);
-            if (count <= 0) break;
+            if (count <= 0) {
+                ESP_LOGW("maintenance_ota", "read ended count=%d total=%zu", count, total);
+                break;
+            }
+            if (!first_read_logged) {
+                first_read_logged = true;
+                ESP_LOGI("maintenance_ota", "first read=%d", count);
+            }
             if ((size_t)count > state.size - total) {
                 err = ESP_ERR_INVALID_SIZE;
                 break;
@@ -411,6 +530,7 @@ esp_err_t maintenance_online_download(const maintenance_offer_t *offer, FILE **i
                 storage_ok = false;
                 break;
             }
+            if (total >= next_report && progress) ESP_LOGI("maintenance_ota", "progress update at %zu/%lu", total, (unsigned long)state.size);
             if (progress) progress(total, state.size);
             if (total >= next_report || total == state.size) {
                 ESP_LOGI("maintenance_ota", "Downloaded %zu/%lu bytes", total, (unsigned long)state.size);

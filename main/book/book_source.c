@@ -6,10 +6,12 @@
  * Frozen: TXT retains source offsets; EPUB uses cumulative spine HTML bytes; retain plain-text loading; only source-validated derived chapter summaries may be written, never books or progress.
  */
 #include "book_source_internal.h"
-#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#if defined(ESP_PLATFORM) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
 #include "book_cover.h"
 #endif
 #include "book_epub.h"
+#include "book_fb2.h"
+#include "book_mobi.h"
 #include "book_index_cache.h"
 #include "esp_heap_caps.h"
 #include <sys/stat.h>
@@ -20,10 +22,19 @@
 #include <sys/stat.h>
 #else
 #endif
-static book_txt_t s_book;
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+#define S31_SOURCE_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define S31_SOURCE_EXT_BSS
+#endif
+static S31_SOURCE_EXT_BSS book_txt_t s_book;
 static book_epub_t *s_epub;
+static book_fb2_t *s_fb2;
+static book_mobi_t *s_mobi;
+static bool s_mobi_is_azw3;
 #if KIIKO_BOARD_METALIO47
-static char s_io_path[512];
+static S31_SOURCE_EXT_BSS char s_io_path[512];
 static bool s_io_suspended;
 static struct stat s_io_stat;
 #else
@@ -74,6 +85,13 @@ esp_err_t book_open(const char *path) {
     if (ext && !strcasecmp(ext, ".epub")) {
         esp_err_t err=book_epub_open(path,&s_epub);if(err==ESP_OK)chapter_summary_opened(path);return err;
     }
+    if (ext && !strcasecmp(ext, ".fb2")) {
+        esp_err_t err=book_fb2_open(path,&s_fb2);if(err==ESP_OK)chapter_summary_opened(path);return err;
+    }
+    if (ext && (!strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3"))) {
+        s_mobi_is_azw3 = !strcasecmp(ext, ".azw3");
+        esp_err_t err=book_mobi_open(path,&s_mobi);if(err==ESP_OK)chapter_summary_opened(path);return err;
+    }
     if (!ext || strcasecmp(ext, ".txt")) return ESP_ERR_NOT_SUPPORTED;
     esp_err_t err = book_txt_open(&s_book, path);
     if (err != ESP_OK) book_close();
@@ -86,38 +104,59 @@ void book_close(void) {
 #else
 #endif
     book_epub_close(s_epub); s_epub = NULL;
+    book_fb2_close(s_fb2); s_fb2 = NULL;
+    book_mobi_close(s_mobi); s_mobi = NULL; s_mobi_is_azw3 = false;
     book_txt_close(&s_book);
 }
 void book_set_embedded_fonts(bool on) {
     if (s_epub) book_epub_set_fonts_enabled(s_epub, on);
 }
-size_t book_chapter_count(void) { return s_epub ? book_epub_chapter_count(s_epub) : s_book.count; }
+size_t book_chapter_count(void) {
+    if (s_epub) return book_epub_chapter_count(s_epub);
+    if (s_fb2) return book_fb2_chapter_count(s_fb2);
+    if (s_mobi) return book_mobi_chapter_count(s_mobi);
+    return s_book.count;
+}
 size_t book_navigation_count(void) {
-    return s_epub ? book_epub_navigation_count(s_epub) : s_book.nav_count?s_book.nav_count:s_book.count;
+    if (s_epub) return book_epub_navigation_count(s_epub);
+    if (s_fb2) return book_fb2_chapter_count(s_fb2);
+    if (s_mobi) return book_mobi_chapter_count(s_mobi);
+    return s_book.nav_count?s_book.nav_count:s_book.count;
+}
+bool book_navigation_is_fallback(void) {
+    return !s_epub && !s_fb2 && !s_mobi && s_book.count && !s_book.nav_count;
 }
 size_t book_navigation_chapter(size_t position) {
-    return s_epub ? book_epub_navigation_chapter(s_epub, position) :
-                    s_book.nav_count?book_txt_nav_chapter(&s_book,position):position<s_book.count?position:SIZE_MAX;
+    if (s_epub) return book_epub_navigation_chapter(s_epub, position);
+    if (s_fb2) return position < book_fb2_chapter_count(s_fb2) ? position : SIZE_MAX;
+    if (s_mobi) return position < book_mobi_chapter_count(s_mobi) ? position : SIZE_MAX;
+    return s_book.nav_count?book_txt_nav_chapter(&s_book,position):position<s_book.count?position:SIZE_MAX;
 }
 esp_err_t book_navigation_title(size_t position, char *buf, size_t cap) {
     if (s_epub) return book_epub_navigation_title(s_epub, position, buf, cap);
+    if (s_fb2) return book_fb2_chapter_title(s_fb2, position, buf, cap);
+    if (s_mobi) return book_mobi_chapter_title(s_mobi, position, buf, cap);
     return s_book.nav_count?book_txt_title(&s_book,position,true,buf,cap):book_chapter_title(position,buf,cap);
 }
 const char *book_navigation_anchor(size_t position) {
     return s_epub ? book_epub_navigation_anchor(s_epub, position) : NULL;
 }
 size_t book_navigation_source_offset(size_t position) {
-    return s_epub ? book_epub_navigation_source_offset(s_epub, position) :
-        s_book.nav_count?book_txt_nav_source_offset(&s_book,position):SIZE_MAX;
+    if (s_epub) return book_epub_navigation_source_offset(s_epub, position);
+    if (s_fb2 || s_mobi) return SIZE_MAX;
+    return s_book.nav_count?book_txt_nav_source_offset(&s_book,position):SIZE_MAX;
 }
 size_t book_navigation_position(size_t chapter,size_t text_offset) {
-    return s_epub?SIZE_MAX:book_txt_nav_position(&s_book,chapter,text_offset);
+    return (s_epub||s_fb2||s_mobi)?SIZE_MAX:book_txt_nav_position(&s_book,chapter,text_offset);
 }
 size_t book_navigation_volume_count(void) {
-    return s_epub ? book_epub_navigation_volume_count(s_epub) : s_book.volume_count;
+    if (s_epub) return book_epub_navigation_volume_count(s_epub);
+    if (s_fb2 || s_mobi) return 0;
+    return s_book.volume_count;
 }
 bool book_navigation_volume(size_t index,book_volume_t *out) {
     if (s_epub) return book_epub_navigation_volume(s_epub, index, out);
+    if (s_fb2 || s_mobi) return false;
     if(!out || index>=s_book.volume_count)return false;
     const book_txt_volume_t *v=&s_book.volumes[index];
     *out=(book_volume_t){.begin=v->begin,.end=v->end,
@@ -145,13 +184,18 @@ esp_err_t book_navigation_volume_title(size_t index,char *buf,size_t cap) {
 }
 esp_err_t book_chapter_title(size_t i, char *buf, size_t cap) {
     if (s_epub) return book_epub_chapter_title(s_epub, i, buf, cap);
+    if (s_fb2) return book_fb2_chapter_title(s_fb2, i, buf, cap);
+    if (s_mobi) return book_mobi_chapter_title(s_mobi, i, buf, cap);
     return book_txt_title(&s_book,i,false,buf,cap);
 }
 esp_err_t book_chapter_load(size_t i, char **utf8, size_t *len) {
     if (!utf8 || !len) return ESP_ERR_INVALID_ARG;
     *utf8 = NULL; *len = 0;
-    if (s_epub) {
-        html_text_t text = {0}; esp_err_t err = book_epub_load(s_epub, i, &text);
+    if (s_epub || s_fb2 || s_mobi) {
+        html_text_t text = {0};
+        esp_err_t err = s_epub ? book_epub_load(s_epub, i, &text)
+                      : s_fb2  ? book_fb2_load(s_fb2, i, &text)
+                               : book_mobi_load(s_mobi, i, &text);
         if (err != ESP_OK) return err;
         *utf8 = text.utf8; *len = text.len; text.utf8 = NULL;
         html_text_free(&text); return ESP_OK;
@@ -172,6 +216,8 @@ esp_err_t book_chapter_load_blocks_target(size_t i, const char *anchor,
     if(!out)return ESP_ERR_INVALID_ARG;
     if (text_offset) *text_offset = 0;
     if (s_epub) return book_epub_load_target(s_epub, i, anchor, source_offset, text_offset, out);
+    if (s_fb2) return book_fb2_load(s_fb2, i, out);
+    if (s_mobi) return book_mobi_load(s_mobi, i, out);
     memset(out,0,sizeof(*out));
     esp_err_t err = book_txt_load_target(&s_book,i,source_offset,text_offset,&out->utf8,&out->len);
     if (err == ESP_OK) book_txt_heading_blocks(&s_book,out);
@@ -186,6 +232,8 @@ esp_err_t book_chapter_preload(size_t chapter, html_text_t *out, book_chapter_ma
         if (book_epub_chapter_windowed(s_epub, chapter)) return ESP_ERR_NOT_SUPPORTED;
         return book_epub_load(s_epub, chapter, out);
     }
+    if (s_fb2) return book_fb2_load(s_fb2, chapter, out);
+    if (s_mobi) return book_mobi_load(s_mobi, chapter, out);
     if (!s_book.file || chapter >= s_book.count) return ESP_ERR_INVALID_ARG;
     const book_chapter_map_t saved = {
         s_book.mapped_chapter, s_book.mapped_begin, s_book.mapped_end, s_book.mapped_title, s_book.mapped
@@ -209,7 +257,7 @@ esp_err_t book_chapter_preload(size_t chapter, html_text_t *out, book_chapter_ma
     return err;
 }
 void book_chapter_commit_map(const book_chapter_map_t *map) {
-    if (s_epub || !map || !map->mapped || !s_book.file || map->chapter >= s_book.count) return;
+    if (s_epub || s_fb2 || s_mobi || !map || !map->mapped || !s_book.file || map->chapter >= s_book.count) return;
     s_book.mapped = true;
     s_book.mapped_chapter = map->chapter;
     s_book.mapped_begin = map->begin;
@@ -224,11 +272,24 @@ esp_err_t book_chapter_load_part(size_t i, size_t offset, bool last, const char 
     return err;
 }
 
-uint32_t book_total_bytes(void) { return s_epub ? book_epub_total_bytes(s_epub) : s_book.total; }
-uint32_t book_chapter_byte_offset(size_t i) {
-    return s_epub ? book_epub_chapter_byte_offset(s_epub, i) : i < s_book.count ? s_book.entries[i].offset : 0;
+uint32_t book_total_bytes(void) {
+    if (s_epub) return book_epub_total_bytes(s_epub);
+    if (s_fb2) return book_fb2_total_bytes(s_fb2);
+    if (s_mobi) return book_mobi_total_bytes(s_mobi);
+    return s_book.total;
 }
-book_kind_t book_kind(void) { return s_epub ? BOOK_KIND_EPUB : BOOK_KIND_TXT; }
+uint32_t book_chapter_byte_offset(size_t i) {
+    if (s_epub) return book_epub_chapter_byte_offset(s_epub, i);
+    if (s_fb2) return book_fb2_chapter_byte_offset(s_fb2, i);
+    if (s_mobi) return book_mobi_chapter_byte_offset(s_mobi, i);
+    return i < s_book.count ? s_book.entries[i].offset : 0;
+}
+book_kind_t book_kind(void) {
+    if (s_epub) return BOOK_KIND_EPUB;
+    if (s_fb2) return BOOK_KIND_FB2;
+    if (s_mobi) return s_mobi_is_azw3 ? BOOK_KIND_AZW3 : BOOK_KIND_MOBI;
+    return BOOK_KIND_TXT;
+}
 #if KIIKO_BOARD_METALIO47
 int book_chapter_prefetch_step(size_t chapter) {
     return s_epub?book_epub_prefetch_step(s_epub,chapter):-1;
@@ -236,7 +297,7 @@ int book_chapter_prefetch_step(size_t chapter) {
 #else
 #endif
 esp_err_t book_chapter_image(size_t chapter, const char *src, uint8_t **data, size_t *size, bool *png) {
-    if (!s_epub) return ESP_ERR_NOT_SUPPORTED;
+    if (!s_epub && !s_fb2 && !s_mobi) return ESP_ERR_NOT_SUPPORTED;
     size_t budget = 4u * 1024u * 1024u;
 #ifdef ESP_PLATFORM
     // Keep space for the page bitmap, decoder and ZIP workspace before extracting the asset.
@@ -248,14 +309,19 @@ esp_err_t book_chapter_image(size_t chapter, const char *src, uint8_t **data, si
     if (budget > room) budget = room;
     if (budget > contiguous) budget = contiguous;
 #endif
+    if (s_fb2) return book_fb2_image_bounded(s_fb2, src, data, size, png, budget);
+    if (s_mobi) return book_mobi_image_bounded(s_mobi, src, data, size, png, budget);
     return book_epub_image_bounded(s_epub, chapter, src, data, size, png, budget);
 }
 
 esp_err_t book_chapter_image_dimensions(size_t chapter, const char *src, unsigned *width, unsigned *height) {
-    return s_epub ? book_epub_image_dimensions(s_epub, chapter, src, width, height) : ESP_ERR_NOT_SUPPORTED;
+    if (s_epub) return book_epub_image_dimensions(s_epub, chapter, src, width, height);
+    if (s_fb2) return book_fb2_image_dimensions(s_fb2, src, width, height);
+    if (s_mobi) return book_mobi_image_dimensions(s_mobi, src, width, height);
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
-#if defined(ESP_PLATFORM) && !KIIKO_BOARD_METALIO47
+#if defined(ESP_PLATFORM) && (!KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER)
 esp_err_t book_chapter_png_info(size_t chapter, const char *src, size_t *bytes, unsigned *width, unsigned *height) {
     return s_epub ? book_epub_png_open(s_epub, chapter, src, NULL, bytes, width, height) : ESP_ERR_NOT_SUPPORTED;
 }
@@ -327,4 +393,62 @@ uint16_t book_cached_chapter_count(const char *path,uint32_t size,int64_t modifi
     else if(ext&&!strcasecmp(ext,".txt"))count=book_txt_cached_chapter_count(path,size,modified);
     if(count)chapter_summary_save(path,size,modified,count);
     return count;
+}
+
+esp_err_t book_source_search_stream_open(size_t chapter, book_source_search_stream_t **out) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    *out = NULL;
+    if (!s_epub) return ESP_ERR_NOT_SUPPORTED;
+    book_epub_search_t *sc = NULL;
+    esp_err_t err = book_epub_search_open(s_epub, chapter, &sc);
+    if (err == ESP_OK) *out = (book_source_search_stream_t *)sc;
+    return err;
+}
+
+int book_source_search_stream_step(book_source_search_stream_t *stream, size_t max_raw_bytes,
+                                   book_search_chunk_cb_t cb, void *user, size_t *raw_advanced) {
+    if (!stream || !s_epub) {
+        if (raw_advanced) *raw_advanced = 0;
+        return -1;
+    }
+    return book_epub_search_step((book_epub_search_t *)stream, max_raw_bytes,
+                                 (book_epub_search_cb_t)cb, user, raw_advanced);
+}
+
+void book_source_search_stream_close(book_source_search_stream_t *stream) {
+    book_epub_search_close((book_epub_search_t *)stream);
+}
+
+esp_err_t book_source_search_chapter(size_t chapter, book_search_chunk_cb_t cb, void *user,
+                                     size_t *chapter_text_len) {
+    if (chapter_text_len) *chapter_text_len = 0;
+    if (!cb) return ESP_ERR_INVALID_ARG;
+    if (s_epub) return ESP_ERR_NOT_SUPPORTED;
+    if (s_fb2 || s_mobi) {
+        html_text_t text = {0};
+        esp_err_t err = s_fb2 ? book_fb2_load(s_fb2, chapter, &text)
+                              : book_mobi_load(s_mobi, chapter, &text);
+        if (err == ESP_OK) {
+            if (chapter_text_len) *chapter_text_len = text.len;
+            if (text.utf8 && text.len) (void)cb(text.utf8, text.len, NULL, 0, 0, text.len, user);
+            html_text_free(&text);
+        }
+        return err;
+    }
+    return book_txt_search_chapter(&s_book, chapter, cb, user, chapter_text_len);
+}
+
+esp_err_t book_source_search_title(size_t chapter, size_t byte_offset, size_t source_offset,
+                                   char *buf, size_t cap) {
+    if (!buf || !cap) return ESP_ERR_INVALID_ARG;
+    buf[0] = 0;
+    if (s_epub) return book_epub_search_title(s_epub, chapter, source_offset, buf, cap);
+    if (!s_fb2 && !s_mobi && s_book.nav_count) {
+        size_t pos = book_txt_nav_position(&s_book, chapter, byte_offset);
+        if (pos != SIZE_MAX && book_txt_title(&s_book, pos, true, buf, cap) == ESP_OK && buf[0])
+            return ESP_OK;
+    }
+    if (book_chapter_title(chapter, buf, cap) == ESP_OK && buf[0]) return ESP_OK;
+    snprintf(buf, cap, "第 %u 节", (unsigned)chapter + 1);
+    return ESP_OK;
 }

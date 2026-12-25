@@ -9,6 +9,7 @@ import struct
 import os
 import subprocess
 import tempfile
+import warnings
 import zipfile
 from zip_fixture_helpers import with_local_extra
 
@@ -387,8 +388,63 @@ def main():
         case('bad_nul', replace_opf('</package>', '\0</package>'))
         case('bad_xml', replace_opf('</manifest>', '</wrong>'))
         case('bad_multiroot', replace_opf('</package>', '</package><extra/>'))
-        case('bad_spine_limit', replace_opf('<itemref idref="c1"/>', '<itemref idref="c1"/>' * 8193))
+        case('bad_spine_limit', replace_opf('<itemref idref="c1"/>', '<itemref idref="c1"/>' * 16385))
         case('bad_container', lambda f: f.__setitem__('META-INF/container.xml', '<container><rootfile full-path="../../escape.opf"/></container>'))
+
+        # EPUB 3 漫画：spine 直接指向 JPEG/PNG/SVG，含路径大小写差异。
+        # EPUB 3 comic: direct image/jpeg, image/png and image/svg+xml spine items with case-mismatched image path.
+        def comic_direct_image(files):
+            png_bytes = b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR' + struct.pack('>II', 120, 180) + b'\x08\x02\x00\x00\x00\x00\x00\x00\x00'
+            jpg_bytes = b'\xff\xd8\xff\xc0\x00\x0b\x08\x00\xb4\x00\x78\x01\x01\x11\x00\xff\xd9'
+            files.clear()
+            files['META-INF/container.xml'] = '<container><rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+            files['OPS/book.opf'] = (
+                '<package><manifest>'
+                '<item id="p1" href="images/001.jpg" media-type="image/jpeg"/>'
+                '<item id="p2" href="IMAGES/002.PNG" media-type="image/png"/>'
+                '<item id="p3" href="svg/003.svg" media-type="image/svg+xml"/>'
+                '</manifest><spine>'
+                '<itemref idref="p1"/><itemref idref="p2"/><itemref idref="p3"/>'
+                '</spine></package>'
+            )
+            files['OPS/images/001.jpg'] = jpg_bytes
+            files['OPS/images/002.png'] = png_bytes
+            files['OPS/svg/003.svg'] = '<svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="../IMAGES/002.PNG"/></svg>'
+        case('good_comic_direct_image', comic_direct_image)
+
+        # 超 8192 条目的大漫画 EPUB（5000 页 × [xhtml + jpg] = 10000+ 条目），含 ZIP64 EOCD、重复目录项且无 TOC。
+        # Large >8192-entry comic EPUB (5000 pages * 2 files = 10000+ entries) with ZIP64 EOCD, duplicate dir entry, no TOC.
+        big_comic = work / 'good_comic_10000_entries.epub'
+        pages = 5000
+        m_items = ''.join(
+            f'<item id="x{i}" href="h/{i}.xhtml" media-type="application/xhtml+xml"/>'
+            f'<item id="m{i}" href="i/{i}.jpg" media-type="image/jpeg"/>'
+            for i in range(1, pages + 1)
+        )
+        m_spine = ''.join(f'<itemref idref="x{i}"/>' for i in range(1, pages + 1))
+        m_opf = f'<package><manifest>{m_items}</manifest><spine>{m_spine}</spine></package>'
+        jpg_stub = b'\xff\xd8\xff\xc0\x00\x0b\x08\x00\x50\x00\x40\x01\x01\x11\x00\xff\xd9'
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            with zipfile.ZipFile(big_comic, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('mimetype', 'application/epub+zip')
+                archive.writestr('META-INF/container.xml',
+                                 '<container><rootfiles><rootfile full-path="OEBPS/content.opf" '
+                                 'media-type="application/oebps-package+xml"/></rootfiles></container>')
+                archive.writestr('OEBPS/i/', b'')
+                archive.writestr('OEBPS/i/', b'')
+                archive.writestr('OEBPS/content.opf', m_opf)
+                for i in range(1, pages + 1):
+                    archive.writestr(f'OEBPS/h/{i}.xhtml', f'<html><body><img src="../i/{i}.jpg"/></body></html>')
+                    archive.writestr(f'OEBPS/i/{i}.jpg', jpg_stub)
+        raw_comic = big_comic.read_bytes()
+        eocd_off = raw_comic.rindex(b'PK\x05\x06')
+        _, _, n_disk, n_tot, cd_size, cd_off, com_len = struct.unpack_from('<HHHHIIH', raw_comic, eocd_off + 4)
+        z64_eocd = struct.pack('<IQHHIIQQQQ', 0x06064b50, 44, 45, 45, 0, 0, n_tot, n_tot, cd_size, cd_off)
+        z64_loc = struct.pack('<IIQI', 0x07064b50, 0, eocd_off, 1)
+        new_eocd = struct.pack('<IHHHHIIH', 0x06054b50, 0xffff, 0xffff, 0xffff, 0xffff, 0xffffffff, 0xffffffff, com_len) + raw_comic[eocd_off + 22:]
+        big_comic.write_bytes(raw_comic[:eocd_off] + z64_eocd + z64_loc + new_eocd)
+        cases.append(big_comic)
         subprocess.run([str(exe)] + [str(p) for p in sorted((ROOT / 'build/book-fixtures/books').glob('*.epub'))] + [str(p) for p in cases], check=True)
 
         large = work / 'long_5000.epub'

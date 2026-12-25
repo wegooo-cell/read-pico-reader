@@ -115,7 +115,7 @@ static esp_err_t visit_path(const char *path,bool directory,bool verify_type){
   frame_t *frame=&s_frames[++s_depth];frame->dir=dir;memcpy(frame->path,path,strlen(path)+1);return ESP_OK;
  }
  if(!S_ISREG(st.st_mode))return ESP_OK;
- const char *ext=strrchr(path,'.');if(!ext||(strcasecmp(ext,".txt")&&strcasecmp(ext,".epub")))return ESP_OK;
+ const char *ext=strrchr(path,'.');if(!ext||(strcasecmp(ext,".txt")&&strcasecmp(ext,".epub")&&strcasecmp(ext,".mobi")&&strcasecmp(ext,".azw3")&&strcasecmp(ext,".fb2")))return ESP_OK;
  esp_err_t error=book_library_add(path);if(error==ESP_OK)error=remember_hidden(path);if(error==ESP_OK)++s_books;return error;
 }
 esp_err_t book_import_step(unsigned budget){

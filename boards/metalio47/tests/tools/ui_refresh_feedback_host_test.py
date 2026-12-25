@@ -85,6 +85,8 @@ static bool shelf_cover_frame_ready(void){return true;}
 #define READER_PANEL_BACKGROUND_PREVIEW 98
 static const char *app_settings_book_background_path(void){return "";}
 static void ui_reader_background_prepare(const char *path){(void)path;}
+static bool ui_reader_background_matches_loaded(const char *path){(void)path;return false;}
+static void ui_reader_background_release(void){}
 static unsigned test_list_draws,test_prepares;
 static EpdRect paint_list_cover_feedback(app_ctx_t *ctx,int row){(void)ctx;++test_list_draws;return (EpdRect){71,228+row*197,120,164};}
 static EpdRect row_rect(int row){return (EpdRect){42+(row%3)*210,220+(row/3)*272,176,240};}

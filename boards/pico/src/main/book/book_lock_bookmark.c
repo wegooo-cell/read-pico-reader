@@ -470,6 +470,24 @@ bool book_lock_bookmark_draw(uint8_t *fb,const char *path) {
 }
 void book_lock_bookmark_preview_paint(uint8_t *fb,const uint8_t *canvas,EpdRect area) {
     if(!fb||!canvas||area.width<1||area.height<1)return;
-    for(int y=0;y<area.height;++y)for(int x=0;x<area.width;++x)
-        epd_draw_pixel(area.x+x,area.y+y,pixel(canvas,x*684/area.width,y*1216/area.height)&0xf0,fb);
+    for(int y=0;y<area.height;++y){
+        const int y0=y*1216/area.height;
+        int y1=(y+1)*1216/area.height;
+        if(y1<=y0)y1=y0+1;
+        if(y1>1216)y1=1216;
+        for(int x=0;x<area.width;++x){
+            const int x0=x*684/area.width;
+            int x1=(x+1)*684/area.width;
+            if(x1<=x0)x1=x0+1;
+            if(x1>684)x1=684;
+            unsigned sum=0,count=0;
+            for(int sy=y0;sy<y1;++sy)for(int sx=x0;sx<x1;++sx){
+                sum+=pixel(canvas,sx,sy);
+                ++count;
+            }
+            const unsigned avg=(sum+count/2u)/count;
+            const unsigned level=(avg+8u)/17u;
+            epd_draw_pixel(area.x+x,area.y+y,(uint8_t)((level>15u?15u:level)*17u),fb);
+        }
+    }
 }

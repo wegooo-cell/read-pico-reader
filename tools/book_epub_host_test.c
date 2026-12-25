@@ -27,6 +27,45 @@ int main(int argc, char **argv) {
             printf("epub rejection passed: %s\n", argv[a]); continue;
         }
         assert(book_epub_open(argv[a], &book) == ESP_OK && book);
+        if (strstr(argv[a], "good_comic_direct_image")) {
+            assert(book_epub_chapter_count(book) == 3);
+            assert(book_epub_navigation_count(book) == 3);
+            for (size_t i = 0; i < 3; ++i) {
+                html_text_t text = {0};
+                assert(book_epub_load(book, i, &text) == ESP_OK);
+                assert(text.image_count == 1 && text.count >= 1 && text.blocks[0].image == 0);
+                unsigned w = 0, h = 0;
+                assert(book_epub_image_dimensions(book, i, text.images[0], &w, &h) == ESP_OK);
+                assert(w == 120 && h == 180);
+                uint8_t *img = NULL; size_t sz = 0; bool is_png = false;
+                assert(book_epub_image(book, i, text.images[0], &img, &sz, &is_png) == ESP_OK);
+                assert(img && sz > 0 && is_png == (i != 0));
+                free(img);
+                if (i == 1) {
+                    size_t png_bytes = 0;
+                    assert(book_epub_png_open(book, i, text.images[0], NULL, &png_bytes, &w, &h) == ESP_OK);
+                    assert(w == 120 && h == 180 && png_bytes > 0);
+                }
+                html_text_free(&text);
+            }
+            book_epub_close(book);
+            puts("epub direct image/svg spine and case-insensitive lookup passed");
+            continue;
+        }
+        if (strstr(argv[a], "good_comic_10000_entries")) {
+            assert(book_epub_chapter_count(book) == 5000);
+            assert(book_epub_navigation_count(book) == 5000);
+            html_text_t text = {0};
+            assert(book_epub_load(book, 4999, &text) == ESP_OK);
+            assert(text.image_count == 1);
+            unsigned w = 0, h = 0;
+            assert(book_epub_image_dimensions(book, 4999, text.images[0], &w, &h) == ESP_OK);
+            assert(w == 64 && h == 80);
+            html_text_free(&text);
+            book_epub_close(book);
+            puts("epub 10000+-entry ZIP64 no-TOC comic passed");
+            continue;
+        }
         if (strstr(argv[a], "good_heading_flow")) {
             const bool native = strstr(argv[a], "native") != NULL;
             const bool only = strstr(argv[a], "volume_only") != NULL;

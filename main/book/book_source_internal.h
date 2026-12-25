@@ -66,3 +66,7 @@ size_t book_txt_nav_position(const book_txt_t *book,size_t chapter,size_t text_o
 /// 只读与文件身份匹配的已有索引；未知/过期/损坏返回0，不打开或解析书籍。
 /// Read an identity-matching existing index only; unknown/stale/corrupt returns zero without parsing a book.
 uint16_t book_txt_cached_chapter_count(const char *path,uint32_t size,int64_t modified);
+/// 只读扫描单章 TXT UTF-8 并在保持当前章映射恢复前允许回调查询章节名。
+esp_err_t book_txt_search_chapter(book_txt_t *book, size_t chapter,
+                                  book_search_chunk_cb_t cb, void *user,
+                                  size_t *chapter_text_len);

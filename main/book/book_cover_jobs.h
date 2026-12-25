@@ -13,7 +13,7 @@ typedef struct {
     bool artwork_only;
     bool metadata_only,with_chapters; ///< 当前页元数据/相邻页预热 / Visible metadata or neighbor warming
     bool disk_only; ///< 全书库预热：只写TF成品缓存，不进内存缓存 / Library warming: card cache only, never the RAM cache
-#if !KIIKO_BOARD_METALIO47
+#if !KIIKO_BOARD_METALIO47 || KIIKO_S31_SINGLE_READER
     bool internal_cover; ///< Share one native cover between visible shelf and Home jobs.
 #endif
     unsigned width,height,stride,contrast,phase;
@@ -26,6 +26,7 @@ typedef struct {
     /// 由标题生成的默认封面 / A default cover generated from the title.
     bool generated;
     bool metadata;uint16_t chapters; ///< 来源校验后的章节数 / Source-validated chapter total
+    char author[128]; ///< 来源校验后的电子书作者 / Source-validated ebook author
     off_t size;
     int64_t modified;
 } book_cover_result_t;

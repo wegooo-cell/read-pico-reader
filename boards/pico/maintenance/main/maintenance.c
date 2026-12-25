@@ -13,7 +13,9 @@
 #include "esp_event.h"
 #include "esp_check.h"
 #include "esp_flash_partitions.h"
+#if !KIIKO_BOARD_METALIO47
 #include "esp_http_server.h"
+#endif
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -31,10 +33,24 @@
 #include "maintenance_online.h"
 #include "ui_bitmap.h"
 #include "ui_hanzi.h"
+#if KIIKO_BOARD_METALIO47
+#include "metalio_hw.h"
+#endif
 
+#if KIIKO_BOARD_METALIO47
+#define UPDATE_PATH "/sdcard/Metalio-S31-update.bin"
+#define MAINTENANCE_BRAND "KIIKOREAD S31"
+// Algorithnm OTA 下载进度页提示（仅 S31 平台 OTA）。/ Slow-link notice for S31 Algorithnm OTA download progress only.
+#define OTA_SLOW_NOTICE_1 "因设备硬件限制，OTA速度不佳，请耐心等待。"
+#define OTA_SLOW_NOTICE_2 "感谢Algorithnm提供的 OTA 服务。"
+#define UPDATE_CHIP ESP_CHIP_ID_ESP32S31
+#else
 #define UPDATE_PATH "/sdcard/Pico-update.bin"
+#define MAINTENANCE_BRAND "KIIKOREAD PICO"
+#define UPDATE_CHIP ESP_CHIP_ID_ESP32S3
+#endif
 #define UPDATE_CHECKSUM UPDATE_PATH ".sha256"
-#define UPDATE_PROJECT "Read_Pico"
+#define UPDATE_PROJECT PICO_OTA_PROJECT
 #define MAIN_OFFSET 0x1A0000
 #define MAIN_SIZE 0x760000
 #define RESCUE_OFFSET 0x20000
@@ -46,7 +62,6 @@
 #define MENU_TOP 526
 #define MENU_STEP 108
 #define MENU_HEIGHT 98
-#define MENU_ROWS 5
 #define PROGRESS_X 80
 #define PROGRESS_Y 420
 #define PROGRESS_WIDTH 512
@@ -55,13 +70,29 @@
 static const char *const TAG = "maintenance";
 static uint8_t s_buffer[IO_BYTES], s_image_header[IO_BYTES];
 static read_pico_handle_t s_hw;
-static bool s_display, s_ap_ready;
+static bool s_display;
+static esp_netif_t *s_station;
+#if !KIIKO_BOARD_METALIO47
+static bool s_ap_ready;
 static char s_password[17];
 static httpd_handle_t s_server;
-static esp_netif_t *s_ap, *s_station;
+static esp_netif_t *s_ap;
+#endif
 static maintenance_offer_t s_offer;
 static bool s_ota_ready;
-typedef enum { MENU_TF, MENU_DOT, MENU_GITHUB, MENU_AP, MENU_READER } menu_action_t;
+typedef enum {
+    MENU_TF,
+#if !KIIKO_BOARD_METALIO47
+    MENU_DOT,
+#endif
+    MENU_GITHUB,
+#if KIIKO_BOARD_METALIO47
+    MENU_S31_PLATFORM,
+#else
+    MENU_AP,
+#endif
+    MENU_READER, MENU_ROWS
+} menu_action_t;
 static bool s_network_initialized, s_wifi_initialized;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_busy;
@@ -106,7 +137,7 @@ static bool image_matches(const uint8_t *bytes, size_t size) {
     esp_app_desc_t desc;
     memcpy(&image, bytes, sizeof(image));
     memcpy(&desc, bytes + offset, sizeof(desc));
-    return image.magic == ESP_IMAGE_HEADER_MAGIC && image.chip_id == 9 && image.hash_appended &&
+    return image.magic == ESP_IMAGE_HEADER_MAGIC && image.chip_id == UPDATE_CHIP && image.hash_appended &&
            desc.magic_word == ESP_APP_DESC_MAGIC_WORD &&
            !strncmp(desc.project_name, UPDATE_PROJECT, sizeof(desc.project_name));
 }
@@ -134,9 +165,12 @@ static bool parse_digest(const char *text, uint8_t digest[DIGEST_BYTES]) {
 static int file_read(void *source, uint8_t *data, size_t size) {
     return (int)fread(data, 1, size, source);
 }
+#if !KIIKO_BOARD_METALIO47
 static int request_read(void *source, uint8_t *data, size_t size) {
     return httpd_req_recv(source, (char *)data, size);
 }
+
+#endif
 
 static bool read_exact(update_read_t read, void *source, uint8_t *data, size_t size) {
     while (size) {
@@ -320,34 +354,62 @@ static void render_screen(const char *title, const char *detail, bool buttons, b
     ESP_LOGI(TAG, "%s %s", title, detail);
     if (!s_display) return;
     epd_hl_set_all_white(&s_hw.hl);
-    draw_text(48, 91, 3, "KIIKOREAD PICO");
+    draw_text(48, 91, 3, MAINTENANCE_BRAND);
     draw_hanzi(45, 142, 56, "维护模式", 0);
     epd_fill_rect((EpdRect){48, 224, 588, 2}, 0, s_hw.framebuffer);
 
     epd_fill_rect((EpdRect){48, 266, 588, 236}, 0xee, s_hw.framebuffer);
     epd_fill_rect((EpdRect){48, 266, 5, 236}, 0x55, s_hw.framebuffer);
     draw_hanzi(73, 282, 36, title, 0);
-    draw_hanzi(73, 330, 27, detail, 0x44);
+#if KIIKO_BOARD_METALIO47
+    if (progress && !strcmp(detail, OTA_SLOW_NOTICE_1)) {
+        draw_hanzi(73, 330, 27, detail, 0);
+        draw_hanzi(73, 368, 27, OTA_SLOW_NOTICE_2, 0);
+    } else
+#endif
+        draw_hanzi(73, 330, 27, detail, 0x44);
     if (progress) {
         epd_fill_rect((EpdRect){PROGRESS_X, PROGRESS_Y, PROGRESS_WIDTH, PROGRESS_HEIGHT}, 0xff, s_hw.framebuffer);
         epd_draw_rect((EpdRect){PROGRESS_X - 2, PROGRESS_Y - 2, PROGRESS_WIDTH + 4, PROGRESS_HEIGHT + 4}, 0,
                       s_hw.framebuffer);
     }
+#if !KIIKO_BOARD_METALIO47
     if (s_ap_ready && buttons) {
         draw_text(75, 379, 2, "KIIKOREAD-RECOVERY");
         draw_text(75, 413, 2, "192.168.4.1");
         draw_hanzi(73, 451, 26, "密码", 0x44);
         draw_text(133, 456, 3, s_password);
     }
+#endif
     if (buttons) {
         const char *const labels[] = {
             "TF 卡升级",
+#if !KIIKO_BOARD_METALIO47
             s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_MINDRESET ? "确认 OTA 安装" : "Dot OTA",
+#endif
+#if KIIKO_BOARD_METALIO47
             s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_GITHUB ? "确认 OTA 安装" : "GitHub OTA",
-            "热点上传", "返回阅读器",
+            s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "确认 OTA 安装" : "Algorithnm OTA",
+#else
+            s_ota_ready && s_offer.source == PICO_UPDATE_SOURCE_GITHUB ? "确认 OTA 安装" : "GitHub OTA",
+#endif
+#if !KIIKO_BOARD_METALIO47
+            "热点上传",
+#endif
+            "返回阅读器",
         };
-        const char *const help[] = {"使用卡根目录的升级包", "连接已保存的网络并检查更新", "连接已保存的网络并检查更新",
-                                    "连接本机热点后在浏览器安装", "退出维护并启动系统"};
+        const char *const help[] = {"使用卡根目录的升级包",
+#if !KIIKO_BOARD_METALIO47
+                                    "连接已保存的网络并检查更新",
+#endif
+                                    "连接已保存的网络并检查更新",
+#if KIIKO_BOARD_METALIO47
+                                    "连接已保存的网络并检查更新",
+#endif
+#if !KIIKO_BOARD_METALIO47
+                                    "连接本机热点后在浏览器安装",
+#endif
+                                    "退出维护并启动系统"};
         for (int i = 0; i < MENU_ROWS; ++i) {
             const EpdRect row = menu_rect(i);
             epd_fill_rect(row, 0xf2, s_hw.framebuffer);
@@ -376,7 +438,8 @@ static void begin_progress(const char *title, const char *detail) {
 
 static void update_progress(size_t done, size_t total) {
     if (!s_display || !total) return;
-    const unsigned percent = done >= total ? 100 : (unsigned)(done * 10 / total) * 10;
+    // 1% 粒度更新，避免慢速网络在前 10% 长时间显示 0%。/ Update every 1% so slow links do not sit at 0% for the first tenth.
+    const unsigned percent = done >= total ? 100 : (unsigned)((uint64_t)done * 100 / total);
     if (percent == s_progress) return;
     const int old_width = PROGRESS_WIDTH * s_progress / 100;
     const int new_width = PROGRESS_WIDTH * percent / 100;
@@ -404,6 +467,7 @@ static const char *update_error(esp_err_t error) {
     }
 }
 
+#if !KIIKO_BOARD_METALIO47
 extern const char update_page[] asm("_binary_update_html_start");
 
 static esp_err_t home_get(httpd_req_t *req) {
@@ -441,6 +505,8 @@ static esp_err_t install_post(httpd_req_t *req) {
     return ESP_OK;
 }
 
+#endif
+
 static esp_err_t initialize_network(void) {
     if (!s_network_initialized) {
         esp_err_t err = esp_netif_init();
@@ -459,6 +525,7 @@ static esp_err_t initialize_network(void) {
     return esp_wifi_set_storage(WIFI_STORAGE_RAM);
 }
 
+#if !KIIKO_BOARD_METALIO47
 static esp_err_t start_ap(void) {
     if (s_server) return ESP_OK;
     ESP_RETURN_ON_ERROR(initialize_network(), TAG, "network");
@@ -493,22 +560,33 @@ static esp_err_t start_ap(void) {
     return err;
 }
 
+#endif
+
 static esp_err_t connect_for_ota(void) {
     ESP_RETURN_ON_ERROR(initialize_network(), TAG, "network");
+#if !KIIKO_BOARD_METALIO47
     if (s_server) {
         httpd_stop(s_server);
         s_server = NULL;
         s_ap_ready = false;
         (void)esp_wifi_stop();
     }
+#endif
     if (!s_station) s_station = esp_netif_create_default_wifi_sta();
     if (!s_station) return ESP_ERR_NO_MEM;
     return maintenance_online_connect(s_station);
 }
 
 static const char *ota_source_label(void) {
+#if !KIIKO_BOARD_METALIO47
     if (s_offer.local) return "本地测试源";
-    return s_offer.source == PICO_UPDATE_SOURCE_MINDRESET ? "Dot 更新源" : "GitHub 更新源";
+    if (s_offer.source == PICO_UPDATE_SOURCE_MINDRESET) return "Dot 更新源";
+#endif
+#if KIIKO_BOARD_METALIO47
+    return s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "Algorithnm OTA" : "GitHub 更新源";
+#else
+    return "GitHub 更新源";
+#endif
 }
 
 static esp_err_t check_ota(pico_update_source_t source) {
@@ -527,8 +605,15 @@ static esp_err_t check_ota(pico_update_source_t source) {
     result = maintenance_online_check(source, current, &s_offer, &s_ota_ready);
     if (result == ESP_OK) {
         if (s_ota_ready) {
-            const char *title = s_offer.local ? "发现本地 OTA" :
-                source == PICO_UPDATE_SOURCE_MINDRESET ? "发现 Dot OTA" : "发现 GitHub OTA";
+#if KIIKO_BOARD_METALIO47
+            const char *title = source == PICO_UPDATE_SOURCE_S31_PLATFORM ? "发现 Algorithnm OTA" : "发现 GitHub OTA";
+#else
+            const char *title = "发现 GitHub OTA";
+#endif
+#if !KIIKO_BOARD_METALIO47
+            if (s_offer.local) title = "发现本地 OTA";
+            else if (source == PICO_UPDATE_SOURCE_MINDRESET) title = "发现 Dot OTA";
+#endif
             screen(title, s_offer.release.version, true);
         }
         else
@@ -542,7 +627,11 @@ static esp_err_t install_ota(void) {
         read_pico_sd_start_probe();
         return ESP_ERR_INVALID_STATE;
     }
+#if KIIKO_BOARD_METALIO47
+    begin_progress("正在下载 OTA", s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM ? OTA_SLOW_NOTICE_1 : ota_source_label());
+#else
     begin_progress("正在下载 OTA", ota_source_label());
+#endif
     esp_err_t result = connect_for_ota();
     if (result != ESP_OK) return result;
 
@@ -566,7 +655,19 @@ static esp_err_t install_ota(void) {
         if (!parse_digest(release->sha256, digest) || fseek(image, 0, SEEK_SET) != 0) result = ESP_ERR_INVALID_CRC;
         else {
             ESP_LOGI(TAG, "下载完成，正在检查完整性");
-            result = install_checked_file(image, release->size, digest);
+#if KIIKO_BOARD_METALIO47
+            // 平台 OTA 在写入唯一的阅读器分区前记录待确认时间戳与版本；安装失败则清除待确认。
+            // Remember the platform stamp/version before touching the only reader slot; drop it on failure.
+            if (s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                result = pico_platform_ota_mark_pending(release->published_at, release->version);
+#endif
+            if (result == ESP_OK) result = install_checked_file(image, release->size, digest);
+#if KIIKO_BOARD_METALIO47
+            if (result == ESP_OK && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                result = pico_platform_ota_confirm_install(release->published_at);
+            if (result != ESP_OK && s_offer.source == PICO_UPDATE_SOURCE_S31_PLATFORM)
+                (void)pico_platform_ota_clear_pending();
+#endif
         }
     }
     fclose(image);
@@ -590,6 +691,9 @@ void app_main(void) {
     psa_crypto_init();
     // Maintenance never erases the device settings on an NVS initialization error.
     (void)nvs_flash_init();
+#if KIIKO_BOARD_METALIO47
+    metalio_usb_serial_startup();
+#endif
     // Nonblocking USB stdin needs the JTAG driver's receive ring buffer.
     usb_serial_jtag_driver_config_t console = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     if (usb_serial_jtag_is_driver_installed() || usb_serial_jtag_driver_install(&console) == ESP_OK)
@@ -597,8 +701,20 @@ void app_main(void) {
     fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
     s_display = read_pico_init(&s_hw) == ESP_OK;
     if (s_display && s_hw.pmu_ready) {
+#if KIIKO_BOARD_METALIO47
+        uint16_t vcom_mv = 1500;
+        nvs_handle_t hw;
+        if (nvs_open("metalio_hw", NVS_READONLY, &hw) == ESP_OK) {
+            uint16_t saved;
+            if (nvs_get_u16(hw, "vcom_mv", &saved) == ESP_OK &&
+                saved >= 900 && saved <= 4000 && saved % 10 == 0) vcom_mv = saved;
+            nvs_close(hw);
+        }
+        epd_set_vcom(vcom_mv);
+#else
         int vcom_mv;
         if (read_pico_pmu_vcom_get(&vcom_mv) == ESP_OK) epd_set_vcom((uint16_t)vcom_mv);
+#endif
     }
     if (s_display) {
         epd_poweron();
@@ -606,8 +722,16 @@ void app_main(void) {
         epd_poweroff();
     }
     screen("请选择操作", "升级会保留设置和书籍", true);
-    ESP_LOGI(TAG, "TF: %s plus %s. USB console: T card, O Dot OTA, G GitHub OTA, W access point, R reader.",
+#if KIIKO_BOARD_METALIO47
+    ESP_LOGI(TAG, "TF: %s plus %s. USB console: T card, G GitHub OTA, A Algorithnm OTA, R reader.",
              UPDATE_PATH, UPDATE_CHECKSUM);
+#else
+    ESP_LOGI(TAG, "TF: %s plus %s. USB console: T card, G GitHub OTA, R reader.",
+             UPDATE_PATH, UPDATE_CHECKSUM);
+#endif
+#if !KIIKO_BOARD_METALIO47
+    ESP_LOGI(TAG, "O Dot OTA, W access point");
+#endif
     bool down = false;
     for (;;) {
         int action = -1;
@@ -624,23 +748,38 @@ void app_main(void) {
         const int ch = getchar();
         if (ch == EOF) clearerr(stdin);
         if (ch == 't' || ch == 'T') action = MENU_TF;
+#if !KIIKO_BOARD_METALIO47
         else if (ch == 'o' || ch == 'O') action = MENU_DOT;
+#endif
         else if (ch == 'g' || ch == 'G') action = MENU_GITHUB;
+#if KIIKO_BOARD_METALIO47
+        else if (ch == 'a' || ch == 'A') action = MENU_S31_PLATFORM;
+#else
         else if (ch == 'w' || ch == 'W') action = MENU_AP;
+#endif
         else if (ch == 'r' || ch == 'R') action = MENU_READER;
         if (action >= 0 && claim()) {
             esp_err_t err = ESP_OK;
-            const pico_update_source_t source = action == MENU_DOT ? PICO_UPDATE_SOURCE_MINDRESET :
-                action == MENU_GITHUB ? PICO_UPDATE_SOURCE_GITHUB : PICO_UPDATE_SOURCE_NONE;
+#if KIIKO_BOARD_METALIO47
+            pico_update_source_t source = action == MENU_GITHUB ? PICO_UPDATE_SOURCE_GITHUB :
+                action == MENU_S31_PLATFORM ? PICO_UPDATE_SOURCE_S31_PLATFORM : PICO_UPDATE_SOURCE_NONE;
+#else
+            pico_update_source_t source = action == MENU_GITHUB ? PICO_UPDATE_SOURCE_GITHUB : PICO_UPDATE_SOURCE_NONE;
+#endif
+#if !KIIKO_BOARD_METALIO47
+            if (action == MENU_DOT) source = PICO_UPDATE_SOURCE_MINDRESET;
+#endif
             const bool installing_ota = source != PICO_UPDATE_SOURCE_NONE && s_ota_ready && source == s_offer.source;
             if (!installing_ota) s_ota_ready = false;
             if (action == MENU_TF) {
                 err = install_from_card();
             } else if (source != PICO_UPDATE_SOURCE_NONE) {
                 err = installing_ota ? install_ota() : check_ota(source);
+#if !KIIKO_BOARD_METALIO47
             } else if (action == MENU_AP) {
                 err = start_ap();
                 if (err == ESP_OK) screen("热点已开启", "连接热点并打开浏览器", true);
+#endif
             } else {
                 const esp_partition_t *target = main_partition();
                 esp_app_desc_t main_desc;
@@ -655,7 +794,10 @@ void app_main(void) {
             }
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Maintenance action %d failed: %s", action, esp_err_to_name(err));
-                const char *detail = action == MENU_AP ? "热点开启失败，请重试" :
+                const char *detail =
+#if !KIIKO_BOARD_METALIO47
+                                     action == MENU_AP ? "热点开启失败，请重试" :
+#endif
                                      action == MENU_READER ? "主程序不可用，请先安装固件" :
                                      source != PICO_UPDATE_SOURCE_NONE ? ota_error(err, installing_ota) : update_error(err);
                 screen("操作未完成", detail, true);

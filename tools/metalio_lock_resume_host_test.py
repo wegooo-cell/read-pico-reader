@@ -8,6 +8,9 @@ import subprocess,tempfile
 from home_cover_cache_host_test import function
 ROOT=Path(__file__).resolve().parents[1]
 S=ROOT/'main/sleep.c';B=ROOT/'main/app_main.c'
+if not S.exists():
+ S=ROOT/'boards/metalio47/src/main/sleep.c'
+ B=ROOT/'boards/metalio47/src/main/app_main.c'
 unit=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -15,6 +18,7 @@ unit=r'''
 #include <stdio.h>
 #include <string.h>
 #define BYTES (684u*1216u/2u)
+#define ESP_OK 0
 #define ESP_ERR_NOT_FINISHED 1
 #define EPD_DRAW_SUCCESS 0
 #define ESP_LOGI(...) ((void)0)
@@ -40,7 +44,7 @@ static void epd_hl_set_all_white(EpdiyHighlevelState *h){assert(h->back_fb==back
 static bool draw(uint8_t *fb,unsigned expected){assert(style==expected);++draws;memset(fb,0x10+style,BYTES);return draw_ok;}
 static bool book_ticket_draw(uint8_t *fb,bool bg){assert(!bg);return draw(fb,0);}
 static bool book_lock_collage_prepare(uint8_t *fb){return draw(fb,2);}
-static bool draw_wallpaper(uint8_t *fb){return draw(fb,1);}
+static bool draw_wallpaper(uint8_t *fb,uint8_t s){assert(s==style);return draw(fb,1);}
 static bool display_system_binary_set(bool enabled){bool old=system_binary;system_binary=enabled;return old;}
 static enum EpdDrawError update_display_full(EpdiyHighlevelState *h){assert(h->back_fb==back);if(style==1)assert(!system_binary);++scans;if(!scan_ok)return EPD_BAD;memcpy(panel,front,BYTES);memcpy(back,front,BYTES);return EPD_OK;}
 static enum EpdDrawError update_display_image_gray(EpdiyHighlevelState *h){assert(style==3);++clears;return update_display_full(h);}
@@ -52,8 +56,10 @@ static bool lock_screen_save(const uint8_t *fb){assert(fb==front&&scan_ok&&(!dra
 static int pico_boot_mark_frame_cached(void){++marks;return 0;}
 static void epd_poweron(void){++power;}static void epd_clear(void){++clears;memset(panel,255,BYTES);}
 static void read_pico_i2c_census_take(void){++censuses;}
-static void draw_startup_frame(uint8_t *fb){memset(fb,0x40,BYTES);}
 static void ui_lock_fallback_draw(uint8_t *fb){++fallback;memset(fb,255,BYTES);}
+static bool app_setup_english(void){return false;}
+static int ttf_font_open_builtin(void){return 0;}
+static void ui_boot_progress_show(EpdiyHighlevelState *h,bool animate,const char *label){(void)h;(void)animate;(void)label;++white_push;memcpy(panel,front,BYTES);}
 static void update_display_from_white(EpdiyHighlevelState *h){(void)h;++white_push;memcpy(panel,front,BYTES);}
 '''
 for name,path in [('lock_present_art',S),('lock_resume_service',S),('app_lock_resume_frame',S),('prepare_startup_frame',B)]:unit+=function(name,path)+'\n'
@@ -67,18 +73,18 @@ static void reset(void){
 int main(void){EpdiyHighlevelState hl={back};
  for(style=0;style<4;++style)for(unsigned password=0;password<1;++password){
   pin=password;reset();remaining=450;
-  assert(!prepare_startup_frame(&hl,front,true,true));assert(probes==1&&!reads&&!scans&&!fallback&&!clears);
+  assert(!prepare_startup_frame(&hl,front,true,true,false));assert(probes==1&&!reads&&!scans&&!fallback&&!clears);
   s_boot_lock_draw=true;
   for(unsigned n=0;n<449;++n){lock_resume_service();assert(!reads&&!scans&&panel[0]==0x10+style&&!s_lock_hint_hl);}
   lock_resume_service();assert(reads==1&&s_boot_lock_known&&s_lock_hint_hl==&hl);
   assert(!memcmp(front,back,BYTES)&&!memcmp(front,panel,BYTES)&&!scans&&!draws&&!saves);
   unsigned done=probes;for(unsigned n=0;n<100;++n)lock_resume_service();assert(probes==done);
-  reset();cached=false;assert(prepare_startup_frame(&hl,front,true,true));assert(scans==1&&saves==1&&marks==1);
-  reset();remaining=500;assert(!prepare_startup_frame(&hl,front,true,true));
+  reset();cached=false;assert(prepare_startup_frame(&hl,front,true,true,false));assert(scans==1&&saves==1&&marks==1);
+  reset();remaining=500;assert(!prepare_startup_frame(&hl,front,true,true,false));
   (void)app_lock_resume_frame(NULL);unsigned before=probes;lock_resume_service();assert(before==probes&&!s_boot_lock_active&&!s_boot_lock_hl);
  }
  for(style=0;style<4;++style){reset();valid=false;
-  assert(!prepare_startup_frame(&hl,front,true,true));assert(!draws&&!scans&&panel[0]==0x10+style);
+  assert(!prepare_startup_frame(&hl,front,true,true,false));assert(!draws&&!scans&&panel[0]==0x10+style);
   s_boot_lock_draw=true;lock_resume_service();
   assert(draws==(style!=3)&&scans==(style!=3)&&saves==(style!=3)&&marks==saves);
   assert(s_boot_lock_known==(style!=3)&&panel[0]==0x10+style&&!fallback);
@@ -88,7 +94,7 @@ int main(void){EpdiyHighlevelState hl={back};
   (void)app_lock_resume_frame(&hl);s_boot_lock_draw=true;lock_resume_service();
   assert(!s_boot_lock_known&&!s_lock_hint_hl&&!saves&&!marks&&!fallback);
  }
- reset();assert(!prepare_startup_frame(&hl,front,false,true));assert(power==1&&clears==1&&censuses==1&&white_push==1&&!reads&&!fallback);
+ reset();assert(!prepare_startup_frame(&hl,front,false,true,true));assert(power==1&&clears==1&&censuses==1&&white_push==1&&!reads&&!fallback);
  puts("PASS: four S31 non-PIN deep-lock styles survive slow mounts without panel replacement, trusted cache hits need zero scans; stale/corrupt cache regeneration, transparent physical retention, failures, one-press cancellation and cold splash retain boundaries");
 }
 '''

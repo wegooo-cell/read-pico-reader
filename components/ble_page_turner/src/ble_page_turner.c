@@ -147,13 +147,19 @@ typedef struct {
     volatile uint8_t head, tail;
 } raw_ring_t;
 
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+#define S31_BLE_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define S31_BLE_EXT_BSS
+#endif
 static key_ring_t s_keys;
-static raw_ring_t s_raws;
+static S31_BLE_EXT_BSS raw_ring_t s_raws;
 static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* ---- 模块状态 / Module state ---- */
 
-static ble_pt_device_t s_devices[BLE_PT_MAX_DEVICES];
+static S31_BLE_EXT_BSS ble_pt_device_t s_devices[BLE_PT_MAX_DEVICES];
 static uint8_t s_device_count;
 static ble_pt_bond_t s_bonds[BLE_PT_MAX_BONDS];
 static uint8_t s_bond_count;

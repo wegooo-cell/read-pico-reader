@@ -111,6 +111,7 @@ static int esp_vfs_fat_sdmmc_mount(const char* p,const sdmmc_host_t* h,const sdm
 static int esp_vfs_fat_sdcard_unmount(const char* p,sdmmc_card_t* c){(void)p;assert(c==&mock_card);unmounts++;return unmount_fail ? ESP_FAIL : ESP_OK;}
 static int esp_vfs_fat_sdcard_format(const char* p,sdmmc_card_t* c){(void)p;(void)c;formats++;return 0;}
 static void metalio_sd_release_hold(void){}
+static void metalio_sd_wait_rail_settled(void){}
 static void metalio_usb_serial_reconnect(void){}
 static int mock_mkdir(const char* p,int mode){
     (void)mode;

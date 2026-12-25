@@ -38,7 +38,7 @@
 /// The calibrated VCOM lives in local NVS; the 3000 mV default comes from Moku's comparison and
 /// is not a measurement of this unit.
 #define KIIKO_BOARD_VCOM_IN_NVS 1
-#define KIIKO_BOARD_VCOM_DEFAULT_MV 3000
+#define KIIKO_BOARD_VCOM_DEFAULT_MV 1500
 
 /* ---- 硬件能力 / Hardware capabilities ---- */
 /// Front light (brightness + warmth) driven over I2C; haptics through a GPIO-driven motor.
@@ -63,7 +63,11 @@
 #define KIIKO_BOARD_HAS_LOCK_SLEEP_POLICY 1
 /// Reader turn effect adds a fast monochrome mode on this panel.
 /// 本板面板另提供一档速读黑白翻页效果。
+#if KIIKO_S31_SINGLE_READER
+#define KIIKO_BOARD_READER_TURN_EFFECT_MAX 1
+#else
 #define KIIKO_BOARD_READER_TURN_EFFECT_MAX 2
+#endif
 
 /* ---- 备份与设备名 / Backup and device name ---- */
 /// Values kept byte-identical to the standalone test31-test36 firmware so existing backups
@@ -76,9 +80,8 @@
 /// One epd_clear_checked baseline instead of the Pico blind-repair cycles.
 /// 用一次 epd_clear_checked 白底基线，不做 Pico 那种盲刷多轮。
 #define KIIKO_BOARD_HAS_PANEL_BLIND_REPAIR 0
-/// Power the rails down right after every output instead of an idle timeout
-/// (the 2e1e4e2 fix: white turns grey under strong light if the rails stay up).
-/// 每次输出后立即断电，不做空闲延时（对应修复：屏轨常上电会让白底在强光下发灰）。
+/// 每次输出后立即断轨并校验关电，避免强光/静置下 HV 轨常通导致白底发灰（恢复 2e1e4e2 修复）。
+/// Power the rails down right after every output instead of an idle timeout (2e1e4e2 fix: white turns grey under strong light if the rails stay up).
 #define KIIKO_BOARD_RAILS_IDLE_TIMEOUT_MS 0
 /// Vendor 2.0.76 full GL48 waveform, untrimmed.
 /// 厂家 2.0.76 完整 GL48 波形，不裁剪。

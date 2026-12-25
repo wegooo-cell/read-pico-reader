@@ -72,8 +72,14 @@ static const char *file_item_name(const file_item_t *item) {
 // 列表这类大数组没必要跟它抢。
 // The file list lives in PSRAM. Internal RAM is already around 90% statically used and the BLE
 // controller can only use internal RAM, so a list this big has no business holding any of it.
+#if defined(ESP_PLATFORM) && KIIKO_BOARD_METALIO47
+#include "esp_attr.h"
+#define S31_FILES_EXT_BSS EXT_RAM_BSS_ATTR
+#else
+#define S31_FILES_EXT_BSS
+#endif
 static file_item_t *s_files;
-static char s_book_action_path[288];
+static S31_FILES_EXT_BSS char s_book_action_path[288];
 static bool s_book_action_move,s_book_action_active;
 bool app_files_request_book_action(const char *path,bool move){
     if(!path||strncmp(path,"/sdcard/",8)||strlen(path)>=sizeof(s_book_action_path))return false;
@@ -91,7 +97,7 @@ static int s_count, s_folder, s_page;
 static int s_requested_folder = -1;
 static uint8_t s_requested_image_picker, s_image_picker;
 static bool s_resume_image_folder;
-static struct {
+static S31_FILES_EXT_BSS struct {
     int folder, page;
     uint8_t picker;
     char dir[288], query[65];
@@ -144,7 +150,7 @@ static file_view_t s_view;
 static bool s_file_grid;
 static char s_file_query[65],s_query_draft[65];
 static file_search_t *s_file_search;
-static char s_search_root[288];
+static S31_FILES_EXT_BSS char s_search_root[288];
 static unsigned s_search_matches,s_search_errors;
 static int64_t s_search_painted_ms;
 static bool file_storage_root(void) {
@@ -180,11 +186,11 @@ static EpdRect file_entry_rect(int row){
 }
 static int file_entry_hit(int x,int y){for(int row=0;row<(s_file_grid?9:UI_FILES_ROWS);++row)if(ui_rect_hit(file_entry_rect(row),x,y))return row;return -1;}
 
-static file_item_t s_selected;
+static S31_FILES_EXT_BSS file_item_t s_selected;
 static file_item_t *s_batch;
 static unsigned s_batch_count, s_batch_index, s_batch_ok, s_batch_failed;
 static bool s_file_selecting, s_batch_running, s_batch_move;
-static char s_batch_target[288];
+static S31_FILES_EXT_BSS char s_batch_target[288];
 static int s_file_sort;
 static bool s_file_desc;
 static unsigned file_selected_count(void) {
@@ -206,8 +212,8 @@ static void file_selection_restore(void) {
 
 static bool s_delete_confirm;
 static int s_move_origin_folder, s_move_origin_page;
-static char s_move_origin_dir[288];
-static char s_editor[256], s_editor_ext[16], s_editor_notice[96];
+static S31_FILES_EXT_BSS char s_move_origin_dir[288];
+static S31_FILES_EXT_BSS char s_editor[256], s_editor_ext[16], s_editor_notice[96];
 static ui_text_edit_t s_editor_input;
 static void scan_folder(int folder);
 static void rescan_current(void);
@@ -232,7 +238,7 @@ static void file_management_button(uint8_t *fb,EpdRect rect,const char *label,bo
 static void files_navigation(uint8_t *fb) {
     if ((s_view == FILE_VIEW_RENAME || s_view == FILE_VIEW_SEARCH) && ui_keyboard_visible()) return;
     if(s_file_selecting && s_view==FILE_VIEW_LIST){
-        ui_fill_rect_fast((EpdRect){0,1096,684,120},0xe0,fb);ui_hairline(fb,1096,0,684,0xa0);
+        ui_fill_rect_fast((EpdRect){0,1096,684,120},UI_SURFACE_SHADE(0xe0),fb);ui_hairline(fb,1096,0,684,0xa0);
         const char *labels[]={"本页全选","移动至","删除","取消"};
         const ui_icon_t icons[]={UI_ICON_COPY,UI_ICON_FOLDER_INPUT,UI_ICON_TRASH,UI_ICON_X};
         for(int i=0;i<4;++i){EpdRect r=ui_files_batch_rect(i);int cx=r.x+r.width/2;
@@ -346,7 +352,9 @@ static void copy_utf8(char *dst, size_t cap, const char *src) {
 
 static bool is_book_path(const char *path) {
     const char *ext = strrchr(path, '.');
-    return ext && (!strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt"));
+    return ext && (!strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt") ||
+                   !strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3") ||
+                   !strcasecmp(ext, ".fb2"));
 }
 
 // 列表只取简短书名和作者，非书籍与详情继续用原基名；没有额外TF读取。
@@ -625,7 +633,7 @@ static app_redraw_t file_batch_tick(void) {
     return APP_REDRAW_PAGE;
 }
 static void render_file_batch_confirmation(uint8_t *fb) {
-    EpdRect panel={36,300,612,580};ui_fill_round_rect(fb,panel,26,0xe8);
+    EpdRect panel={36,300,612,580};ui_fill_round_rect(fb,panel,26,UI_SURFACE_SHADE(0xe8));
     char title[64];snprintf(title,sizeof(title),"删除所选 %u 项？",file_selected_count());
     ui_text_vc(fb,64,352,31,title,EPD_DRAW_ALIGN_LEFT,false);
     ui_text_vc(fb,64,412,20,"文件将从存储卡删除，无法撤销",EPD_DRAW_ALIGN_LEFT,false);
@@ -637,7 +645,7 @@ static void render_file_batch_confirmation(uint8_t *fb) {
     ui_draw_button(fb,(EpdRect){354,760,270,76},"确认删除",true);
 }
 static void render_file_sort(uint8_t *fb) {
-    EpdRect panel={36,230,612,710};ui_fill_round_rect(fb,panel,26,0xe8);
+    EpdRect panel={36,230,612,710};ui_fill_round_rect(fb,panel,26,UI_SURFACE_SHADE(0xe8));
     ui_text_vc(fb,64,286,31,"排列文件",EPD_DRAW_ALIGN_LEFT,false);
     const char *labels[]={"名称","文件时间","文件大小"};
     for(int i=0;i<3;++i){EpdRect r=file_sort_rect(i);ui_text_vc(fb,r.x+8,r.y+45,28,labels[i],EPD_DRAW_ALIGN_LEFT,false);
@@ -662,7 +670,9 @@ static bool supported(int folder, const char *name) {
     if (!name[0] || name[0] == '.' || !strncmp(name, "._", 2)) return false;
     const char *ext = strrchr(name, '.');
     if (!ext) return false;
-    if (folder == 0) return !strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt");
+    if (folder == 0) return !strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt") ||
+                            !strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3") ||
+                            !strcasecmp(ext, ".fb2");
     if (folder == 1) return !strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".png") || !strcasecmp(ext, ".webp") || !strcasecmp(ext, ".xth");
     return is_font_extension(ext);
 }
@@ -1020,7 +1030,7 @@ static void render_actions(uint8_t *fb) {
     // S03：保留当前目录作背景，只叠加文件操作底部面板。/ S03: keep the directory visible and overlay a file-action sheet.
     EpdRect sheet = {20, 430+offset, 644, 626};
     ui_fill_round_rect(fb, sheet, 28, UI_GRAY_WHITE);
-    ui_fill_round_rect(fb, (EpdRect){604, 454+offset, 38, 38}, 19, 0xe0);
+    ui_fill_round_rect(fb, (EpdRect){604, 454+offset, 38, 38}, 19, UI_SURFACE_SHADE(0xe0));
     ui_text_vc(fb, 623, 473+offset, 24, "×", EPD_DRAW_ALIGN_CENTER, false);
     char name[128]; copy_utf8(name, sizeof(name), file_item_name(&s_selected)); fit_name(name, 28, 540);
     file_icon(fb, 48, 467+offset, &s_selected);
@@ -1040,12 +1050,12 @@ static void render_actions(uint8_t *fb) {
         static const char *labels[] = {"重命名", "复制", "移动", "删除"};
         for (int i = 0; i < 4; ++i) {
             EpdRect button = {40 + (i % 2) * 312, 648 + (i / 2) * 122, 292, 100};
-            ui_fill_round_rect(fb, button, 20, 0xe8);
+            ui_fill_round_rect(fb, button, 20, UI_SURFACE_SHADE(0xe8));
             ui_draw_control_frame(fb, button, 20, 0x60);
             ui_text_vc(fb, button.x + button.width / 2, button.y + 50, 25,
                        labels[i], EPD_DRAW_ALIGN_CENTER, false);
         }
-        ui_fill_round_rect(fb, (EpdRect){40, 930+offset, 604, 76}, 26, 0xe0);
+        ui_fill_round_rect(fb, (EpdRect){40, 930+offset, 604, 76}, 26, UI_SURFACE_SHADE(0xe0));
         ui_text_vc(fb, 342, 968+offset, 23, "取消", EPD_DRAW_ALIGN_CENTER, false);
     }
 }
@@ -1206,7 +1216,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     }
     if(s_view==FILE_VIEW_DIR_OPTIONS){
         s_view=FILE_VIEW_LIST;render(ctx,fb);s_view=FILE_VIEW_DIR_OPTIONS;
-        EpdRect panel={36,370,612,440};ui_fill_round_rect(fb,panel,26,0xe8);
+        EpdRect panel={36,370,612,440};ui_fill_round_rect(fb,panel,26,UI_SURFACE_SHADE(0xe8));
         ui_text_box(fb,(EpdRect){60,392,564,70},29,"当前文件夹用途",EPD_DRAW_ALIGN_CENTER,false);
         const char *options[]={"设为书籍目录","设为字体目录","取消"};
         for(int i=0;i<3;++i)file_management_button(fb,(EpdRect){60,490+i*100,564,76},options[i],false);
@@ -1226,7 +1236,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
             EpdRect tile = r;
             tile.y += 4;
             tile.height -= 8;
-            ui_fill_round_rect(fb, tile, 18, item->selected ? 0xd0 : 0xf0);
+            ui_fill_round_rect(fb, tile, 18, item->selected ? UI_SURFACE_SHADE(0xd0) : 0xf0);
             if(grid)ui_draw_icon(fb,r.x+r.width/2,r.y+53,58,file_item_icon(item),0x30);
             else file_icon(fb,48,r.y+25,item);
             char name[128],author[128],detail[192],size[32];file_display_name(item,name,author);
@@ -1261,7 +1271,7 @@ static void render_content(app_ctx_t *ctx, uint8_t *fb) {
     if(s_view==FILE_VIEW_LIST&&s_folder>=0){
         if (file_storage_root()) draw_file_capacity(fb);
         ui_draw_icon(fb,616,112,36,s_file_grid?UI_ICON_LIST:UI_ICON_LAYOUT_GRID,0x30);
-        EpdRect search=file_search_rect();ui_fill_round_rect(fb,search,18,0xe8);
+        EpdRect search=file_search_rect();ui_fill_round_rect(fb,search,18,UI_SURFACE_SHADE(0xe8));
         ui_draw_icon(fb,66,search.y+32,28,UI_ICON_SEARCH,0x60);
         ui_text_box(fb,(EpdRect){96,search.y+8,492,48},24,s_file_query[0]?s_file_query:s_image_picker?"搜索图片":"搜索文件",EPD_DRAW_ALIGN_LEFT,false);
         if(s_file_query[0])ui_draw_icon(fb,620,search.y+32,24,UI_ICON_X,0x60);
@@ -1465,7 +1475,9 @@ static app_redraw_t open_selected(app_ctx_t *ctx) {
         } else snprintf(s_message, sizeof(s_message), "无法打开图片，请重试");
     } else if (s_image_picker) {
         snprintf(s_message, sizeof(s_message), "请选择图片");
-    } else if (!strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt")) {
+    } else if (!strcasecmp(ext, ".epub") || !strcasecmp(ext, ".txt") ||
+               !strcasecmp(ext, ".mobi") || !strcasecmp(ext, ".azw3") ||
+               !strcasecmp(ext, ".fb2")) {
         extern const app_desc_t app_book;
         if (app_book_request_open(s_selected.path)) ctx->request_app = &app_book;
     } else if (is_font_extension(ext)) {
@@ -1588,6 +1600,12 @@ static app_redraw_t rename_paint(app_ctx_t *ctx, bool field) {
     return ui_keyboard_update_pending(&update) ? APP_REDRAW_AREA : APP_REDRAW_NONE;
 }
 static bool files_present(app_ctx_t *ctx, app_redraw_t redraw) {
+#if KIIKO_S31_SINGLE_READER
+    if (redraw == APP_REDRAW_PAGE && display_main_root_switch_active()) {
+        const EpdRect modules = {0, 174, UI_LOCK_WIDTH, UI_FILES_TRANSFER_TOP + 408 - 174};
+        display_main_transition_gray_bands(&modules, 1);
+    }
+#endif
     if (s_summary_dirty.width) {
         const EpdRect area = s_summary_dirty;
         s_summary_dirty = (EpdRect){0};

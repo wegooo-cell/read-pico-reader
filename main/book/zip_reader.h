@@ -5,18 +5,20 @@
  * EPUB 使用的只读、有界 ZIP 条目访问。
  * Read-only, bounded ZIP entry access for EPUB.
  *
- * 冻结：最多 8192 条目，单次解压最多 8 MiB；大于解压上限的未使用资源可留在书内。
- * Frozen: at most 8192 entries and 8 MiB per extraction; unused larger resources may remain in a book.
- * 为兼容大 EPUB 调整容量决策；仍不写文件、不支持加密或 ZIP64。
- * Capacity policy updated for large EPUBs; still no writes, encryption or ZIP64.
+ * 冻结：最多 32767 条目，单次整块解压最多 8 MiB，流式读取最多 32 MiB；大于上限的未使用资源可留在书内。
+ * Frozen: at most 32767 entries, 8 MiB per full extraction, 32 MiB per stream; unused larger resources may remain in a book.
+ * 为兼容 250MB 级漫画 EPUB 调整容量并支持有界 ZIP64；仍不写文件、不支持加密或多磁盘。
+ * Capacity policy and bounded ZIP64 support updated for large comic EPUBs; still no writes, encryption or multi-disk archives.
  */
 #pragma once
 #include <stddef.h>
 #include "esp_err.h"
 
-#define ZIP_ENTRY_MAX 8192
+#define ZIP_ENTRY_MAX 32767
 #define ZIP_OUTPUT_MAX (8U * 1024U * 1024U)
 #define ZIP_INPUT_MAX (ZIP_OUTPUT_MAX + 65536U)
+#define ZIP_STREAM_MAX (32U * 1024U * 1024U)
+#define ZIP_STREAM_INPUT_MAX (ZIP_STREAM_MAX + 65536U)
 
 /// 持有文件与 PSRAM 目录；由 zip_close 释放。/ Owns the file and PSRAM directory; released by zip_close.
 typedef struct zip_reader zip_reader_t;
@@ -33,6 +35,8 @@ esp_err_t zip_resume_io(zip_reader_t *reader, const char *path);
 #endif
 /// 按精确路径查找，未找到返回 -1。/ Find an exact path, returning -1 if absent.
 int zip_find(const zip_reader_t* reader, const char* name);
+/// 不区分 ASCII 大小写查找，优先精确匹配，未找到返回 -1。/ Case-insensitive ASCII fallback lookup.
+int zip_find_ci(const zip_reader_t* reader, const char* name);
 /// 已验证条目的借用路径；读者关闭后失效。/ Borrowed validated entry path, valid until close.
 const char* zip_entry_name(const zip_reader_t* reader, int index);
 size_t zip_entry_count(const zip_reader_t* reader);

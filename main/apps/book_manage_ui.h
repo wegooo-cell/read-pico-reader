@@ -575,7 +575,7 @@ static void draw_bulk(uint8_t *fb,int leaf){
         epd_draw_circle(mx,my,grid?9:10,ink,fb);if(selected||disabled)epd_fill_circle(mx,my,grid?4:5,disabled?0xb0:0,fb);
     }
     if(!s_visible_count)ui_text_box(fb,(EpdRect){52,450,580,100},26,s_scan_pending?"正在加载书籍…":s_shelf_warning[0]?s_shelf_warning:s_message[0]?s_message:"当前筛选没有图书",EPD_DRAW_ALIGN_CENTER,false);
-#if KIIKO_BOARD_METALIO47
+#if KIIKO_BOARD_METALIO47 && !KIIKO_S31_SINGLE_READER
     char page[64];snprintf(page,sizeof(page),"第%d页 / 共%d页",leaf+1,leaves());
     int pressed=s_pressed_control>=100&&s_pressed_control<=103?s_pressed_control-100:UI_PAGER_NONE;
     ui_pager_draw_at(fb,page,leaf,leaves(),false,pressed,s_import_candidates?1028:1006);

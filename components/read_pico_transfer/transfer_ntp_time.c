@@ -14,9 +14,9 @@
 esp_err_t transfer_sync_time_ntp_cancelable(uint32_t *utc_seconds, bool (*cancelled)(void)) {
     if(!utc_seconds) return ESP_ERR_INVALID_ARG;
     *utc_seconds=0;
-    // 原厂MetalioRtc使用time.windows.com；国内公网源作为单次请求备用。
-    // The reference MetalioRtc uses time.windows.com; retain public fallback sources.
-    static const char *const servers[]={"time.windows.com","ntp.aliyun.com","time.cloud.tencent.com"};
+    // 国内低延迟公网源优先，海外 time.windows.com 兜底，避免 UDP/123 丢包时拖慢对时与云绑定。
+    // Prefer low-latency domestic NTP sources before time.windows.com so UDP/123 drops fall back quickly.
+    static const char *const servers[]={"ntp.aliyun.com","time.cloud.tencent.com","time.windows.com"};
     esp_err_t result=ESP_ERR_TIMEOUT;
     for(unsigned source=0;source<sizeof(servers)/sizeof(servers[0]);source++) {
         if (cancelled && cancelled()) return ESP_ERR_INVALID_STATE;
@@ -55,14 +55,14 @@ esp_err_t transfer_sync_time_ntp_cancelable(uint32_t *utc_seconds, bool (*cancel
             do {
                 if (cancelled && cancelled()) {close(fd);return ESP_ERR_INVALID_STATE;}
                 bytes=recv(fd,reply,sizeof(reply),0);
-            } while (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR) && esp_timer_get_time()-started<2000000);
+            } while (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR) && esp_timer_get_time()-started<600000);
             if (cancelled && cancelled()) {close(fd);return ESP_ERR_INVALID_STATE;}
             int64_t elapsed=esp_timer_get_time()-started;
             uint32_t utc=0;
             if(bytes>=0 && transfer_ntp_reply(reply,(size_t)bytes,request+40,&utc)) {
                 uint64_t micros=(uint64_t)utc*1000000+
                     ((uint64_t)transfer_ntp_u32(reply+44)*1000000>>32);
-                if(elapsed>0 && elapsed<=2000000) micros+=(uint64_t)elapsed/2;
+                if(elapsed>0 && elapsed<=600000) micros+=(uint64_t)elapsed/2;
                 struct timeval tv={.tv_sec=(time_t)(micros/1000000),.tv_usec=(suseconds_t)(micros%1000000)};
                 close(fd);
                 if(settimeofday(&tv,NULL)) return ESP_FAIL;

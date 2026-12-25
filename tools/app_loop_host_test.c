@@ -3,6 +3,7 @@
  * English: Run the real loop with deterministic touch and task-delay exit.
  */
 #include "app_loop.h"
+#include "storage_repair.h"
 #include "ui_gesture.h"
 #include "ui_menu.h"
 #include "ui_power_dialog.h"
@@ -13,7 +14,9 @@ void pico_boot_ready(void) {}
 void app_book_cover_mode_changed(void) {}
 void app_home_cover_mode_changed(void) {}
 static bool test_storage_repair_busy;
+static storage_repair_phase_t test_storage_repair_phase;
 bool app_storage_repair_busy(void) { return test_storage_repair_busy; }
+storage_repair_status_t app_storage_repair_status(void) { return (storage_repair_status_t){.phase = test_storage_repair_phase}; }
 static bool resume_checkpoint_live,resume_checkpoint_saved;
 esp_err_t pico_boot_save_resume(const pico_resume_t *resume) { (void)resume; resume_checkpoint_live=resume_checkpoint_saved=true; return ESP_OK; }
 void pico_boot_clear_resume(void) { resume_checkpoint_live=false; }

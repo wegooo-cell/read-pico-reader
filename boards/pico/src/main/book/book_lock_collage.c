@@ -166,7 +166,9 @@ static void cover_refresh_download(lock_book_t *book) {
 static bool collect_book(lock_library_t *library, const char *path,
                           const struct stat *st, const book_progress_t *saved) {
     const char *ext = strrchr(path, '.');
-    if (!ext || (strcasecmp(ext, ".epub") && strcasecmp(ext, ".txt")) ||
+    if (!ext || (strcasecmp(ext, ".epub") && strcasecmp(ext, ".txt") &&
+                 strcasecmp(ext, ".mobi") && strcasecmp(ext, ".azw3") &&
+                 strcasecmp(ext, ".fb2")) ||
         !S_ISREG(st->st_mode) || st->st_size < 0 || (uint64_t)st->st_size > UINT32_MAX ||
         strlen(path) >= BOOK_STORE_PATH_MAX || hidden_book(library->hidden, path)) return false;
     // Cache only the most recent covers while counting every eligible book.
@@ -733,7 +735,8 @@ static bool sticker_draw(uint8_t *fb, const char *text, int px, const char *unit
 static bool captions_draw(uint8_t *fb, unsigned count) {
     char name[64], title[96], number[16];
     const int title_px = ttf_em_height_px(48), unit_px = ttf_em_height_px(27);
-    const char *device = app_settings_device_name();
+    const char *custom = app_settings_collage_name();
+    const char *device = custom[0] ? custom : app_settings_device_name();
     snprintf(name, sizeof(name), "%s", device[0] ? device : "我");
     do {
         snprintf(title, sizeof(title), "%s的书架", name);
@@ -751,7 +754,9 @@ static bool collage_draw(uint8_t *fb, bool defer_cache) {
     if (!fb || !ttf_font_ready()) return false;
     lock_library_t *library = library_load();
     if (!library) return false;
-    uint64_t key = hash_text(UINT64_C(14695981039346656037), app_settings_device_name());
+    const char *custom = app_settings_collage_name();
+    uint64_t key = hash_text(UINT64_C(14695981039346656037),
+                             custom[0] ? custom : app_settings_device_name());
     key = file_key(key, library->font_path, library->font_stat_valid ? &library->font_stat : NULL);
     int weight = library->font_weight, rotation = epd_get_rotation();
     key = hash_bytes(key, &weight, sizeof(weight)); key = hash_bytes(key, &rotation, sizeof(rotation));
