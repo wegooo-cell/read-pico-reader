@@ -6,7 +6,7 @@ The public project name is **kiikoread**. The website calls the device an ink-sc
 Official firmware binaries are stored in [GitHub Releases](https://github.com/wegooo-cell/read-pico-reader/releases). The verified site staging step retrieves the matching assets; do not publish the raw flash directory. New firmware checks the existing GitHub Pages OTA feed first and retains the official website fallback; already-published clients keep their built-in order. Stage the primary site with `python3 tools/stage_public_flash.py _site --ota-origin https://kiikoread.com`; keep the default origin for GitHub Pages.
 
 
-[简体中文](README.zh-CN.md) · [日本語](README.ja-JP.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[简体中文](README.zh-CN.md) · [日本語](README.ja-JP.md) · [Credits / 特别鸣谢](CREDITS.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 An independent reading firmware with publicly available source for the **MindReset RDP-G01-W** ESP32-S3 e-paper board. It is based on [MindReset's official demo firmware](https://github.com/MindReset/read_pico_firmware), but is **not an official MindReset release**. Licenses apply by scope as described above.
 
@@ -130,6 +130,8 @@ The current source integrates PR #32–#34; release attachments remain tied to t
 For persistent black or white stripes after a power cut during a refresh, tap **Settings → Upgrade and recovery → Panel repair**. It performs several full-screen black/white drives and restores the current page including navigation. It runs only on an explicit tap and preserves normal reading rules, waveform tables and VCOM calibration. A failed final output reports failure and allows retry.
 
 ## Licenses and credit
+
+Special thanks to **Moku Yui ([@MokuMMk](https://github.com/MokuMMk))**, **Algorithnm** (Metalio S31 online OTA service), early upstream founders **Zhang Rui ([@evnydd0f](https://github.com/evnydd0f))** & **[@UNSaWEN](https://github.com/UNSaWEN)**, **Bryan Zhang ([@zhubeilife](https://github.com/zhubeilife))**, **damo ([@ismoss](https://github.com/ismoss))**, **hiki ([@mrrobot97](https://github.com/mrrobot97))**, and **[@cj3513](https://github.com/cj3513)** — see the full [Credits page](CREDITS.md) (also on [kiikoread.com/credits](https://kiikoread.com/credits)).
 
 The [license policy](LICENSE) introduces a **personal-study, noncommercial license** only for explicitly marked new original material first published after its adoption. The custom license is source-available, not an OSI-approved open-source license. Existing Apache-2.0 grants, historical releases and contributors' rights remain intact; the [original Apache-2.0 text](licenses/Apache-2.0.txt) is preserved. Lucide icons retain **ISC**, the modified epdiy driver retains **LGPL-3.0-or-later**, and pypinyin dictionary data retains **MIT**. See [Third-party notices](THIRD_PARTY_NOTICES.md) and component directories. The new policy does not make all existing firmware noncommercial.
 

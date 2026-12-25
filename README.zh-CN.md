@@ -6,7 +6,7 @@
 正式固件 Bin 统一保存到 [GitHub Releases](https://github.com/wegooo-cell/read-pico-reader/releases)，网站构建按清单下载并校验，不直接发布原始 flash 目录。新固件优先读取既有 GitHub Pages OTA 清单，官网作为备用；已发布客户端沿用各自内置顺序。主站使用 `python3 tools/stage_public_flash.py _site --ota-origin https://kiikoread.com`；GitHub Pages 使用默认参数，保留旧固件可识别的升级地址。
 
 
-[English](README.md) · [日本語](README.ja-JP.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[English](README.md) · [日本語](README.ja-JP.md) · [特别鸣谢](CREDITS.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 这是为 **MindReset RDP-G01-W** 墨水屏开发板制作的独立阅读固件，源码公开，许可按上述范围分别适用。项目基于 [MindReset 官方示例固件](https://github.com/MindReset/read_pico_firmware) 开发，**并非 MindReset 官方发布**。
 
@@ -164,6 +164,8 @@ EPUB 正文每章从新页开始，章节标题与正文开头同页；同一正
 若刷新中断电后留下持续的黑白条纹，可进入「设置 → 升级和恢复 → 屏幕修复」单击执行。修复会进行多轮整屏黑白驱动，结束后恢复当前画面和底栏；仅在主动点击时运行，不改变日常翻页规则、波形表或 VCOM 标定。若报告输出未完成，可稍后重试。
 
 ## 许可与致谢
+
+特别感谢 **Moku Yui（[@MokuMMk](https://github.com/MokuMMk)）**、提供 Metalio S31 在线 OTA 服务的 **Algorithnm**、早期上游框架奠基作者 **Zhang Rui（[@evnydd0f](https://github.com/evnydd0f)）** 与 **[@UNSaWEN](https://github.com/UNSaWEN)**，以及 **Bryan Zhang（[@zhubeilife](https://github.com/zhubeilife)）**、**damo（[@ismoss](https://github.com/ismoss)）**、**hiki（[@mrrobot97](https://github.com/mrrobot97)）** 与 **[@cj3513](https://github.com/cj3513)** 的开源贡献，完整名单与贡献说明见 [特别鸣谢（CREDITS.md）](CREDITS.md)（同步展示于官网 [kiikoread.com/credits](https://kiikoread.com/credits)）。
 
 [许可政策](LICENSE)仅对政策实施后首次发布、且明确标注的新增原创内容采用**个人学习、禁止商用**条款；这是自定义的源码可见许可，不属于 OSI 开源许可证。历史版本、既有 Apache-2.0 授权及其他贡献者的权利不变，[原 Apache-2.0 全文](licenses/Apache-2.0.txt)完整保留。界面图标来自 **Lucide**，保留 **ISC** 声明；epdiy 驱动适用 **LGPL-3.0-or-later**，拼音字典数据适用 **MIT**。各许可分别适用于对应材料，不能将现有固件全部称为“禁止商用”。细节见 [第三方许可说明](THIRD_PARTY_NOTICES.md)。
 
