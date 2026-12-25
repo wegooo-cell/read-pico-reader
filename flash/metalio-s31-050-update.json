@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.5.0-beta.6",
+  "version": "0.6.0-beta.1",
   "project": "Kiikoread_Metalio_S31",
   "board": "Metalio-EINK4-Plus-S31",
   "layout": "metalio-s31-single-main-v1",
   "minimum_base_version": "0.5.0-beta.1",
-  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.5.0-beta.6.bin",
-  "size": 5405152,
-  "sha256": "be7249788443b9aa7d61a459cf4ca0ea42a539fff4f66e9aef4a70b772e4d068",
-  "notes": "S31 0.5.0-beta.6：修复深睡唤醒挂载失败与误全刷；提速背景翻页；移除触控音效释放内存修复Wi-Fi登录（保留震动）；优化进出书缓存并缩短星瞳云校时卡顿。"
+  "url": "https://wegooo-cell.github.io/read-pico-reader/Metalio-S31-update-0.6.0-beta.1.bin",
+  "size": 5430896,
+  "sha256": "12bf8fbbc8b96d4ea6a80262b247470b482743c70c07286d857173e70bbf7ac7",
+  "notes": "S31 0.6.0-beta.1：目录新增全书搜索与定位预览条（未确认不覆写原进度）；优化目录百分比跳转实时切页；支持250MB漫画EPUB，修复大书背景内存不足及长章重启丢进度；维护模式新增Algorithnm双来源OTA。"
 }
